@@ -206,6 +206,7 @@ def test_linux_backend_registers_the_bundled_font_for_this_process():
     """真机验证 Linux 后端：注册后 fontconfig 必须能把 MiSans 解析到这一份文件。
 
     走的是与 Tk/Xft 完全相同的 fontconfig 默认配置（进程内，不动系统字体目录）。
+    系统已自带 MiSans 时跳过最后一条断言（同族并列时 fontconfig 优先系统字体集）。
     """
     import ctypes
 
@@ -239,6 +240,22 @@ def test_linux_backend_registers_the_bundled_font_for_this_process():
     assert fontconfig.FcPatternGetString(
         ctypes.c_void_p(matched), b"file", 0, ctypes.byref(value)
     ) == 0
-    assert Path(value.value.decode()).resolve() == FONT_FILE.resolve(), (
+    matched_path = Path(value.value.decode()).resolve()
+
+    # 系统已有 MiSans 时，fontconfig 在同分候选里优先系统字体集 —— 应用字体集
+    # 只是追加（FcConfigAppFontAddFile 不覆盖系统字体集），"必须解析到随包这份"
+    # 在这种机器上无法成立。判据要求匹配结果确实是 MiSans 家族，避免把"什么都没
+    # 匹配到"（例如注册失效）误判成环境不满足。
+    matched_family = ctypes.c_char_p()
+    family_is_misans = (
+        fontconfig.FcPatternGetString(
+            ctypes.c_void_p(matched), b"family", 0, ctypes.byref(matched_family)
+        ) == 0
+        and matched_family.value == b"MiSans"
+    )
+    if matched_path != FONT_FILE.resolve() and family_is_misans:
+        pytest.skip(f"系统已安装 MiSans（{matched_path}），无法验证随包字体是否优先")
+
+    assert matched_path == FONT_FILE.resolve(), (
         "MiSans 没有解析到随包的那一份字体文件"
     )
