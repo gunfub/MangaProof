@@ -87,6 +87,9 @@ def plan_numbering(
 
     同时收集「标记未通过、但没有任何问题」的图层（``reset_layers``）：
     方案只记录待撤销的图层，由主线程写回任务。
+
+    顺序上「撤销在前、编号在后」：编号只对撤销后仍然存在的问题计算，不基于
+    撤销前的快照（撤销可能连带删除问题）。
     """
     files = list(task.files)
     file_rank = {rec.relative_path: idx for idx, rec in enumerate(files)}
@@ -115,10 +118,18 @@ def plan_numbering(
             f"检查问题编号（{i + 1}/{len(files)}）：{record.file_name}",
         )
         # 标记未通过但没有注明问题的图层：收集起来，由主线程改回未监制
+        revoked_here: set = set()
         for lid in layer_ids_by_file.get(rel, []):
             if task.status_of(rel, lid) == FAILED and (rel, lid) not in issue_layers:
                 reset_layers.append((rel, lid))
-        items = grouped.get(rel, [])
+                revoked_here.add(lid)
+        # 先撤销、再编号：编号只建立在「撤销后仍存在」的问题上。撤销会连带删除
+        # 被撤销图层的问题（见 set_status），拿撤销前的快照编号会把已删的问题
+        # 重新写回任务。
+        items = [
+            issue for issue in grouped.get(rel, [])
+            if issue.layer_id not in revoked_here
+        ]
         if not items:
             continue
         ranks = layer_rank.get(rel)
