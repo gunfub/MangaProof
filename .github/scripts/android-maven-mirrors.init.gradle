@@ -1,0 +1,25 @@
+// Resolve Maven Central artifacts from Google's GCS mirrors first, then fall
+// back to the repositories declared by python-for-android's generated
+// build.gradle (google() + mavenCentral()).
+//
+// The Android workflow copies this file to <GRADLE_USER_HOME>/init.d/ before
+// invoking p4a. The `beforeProject` hook runs before the project build script,
+// so these repositories are added to both the buildscript classpath and the
+// app dependency list ahead of google()/mavenCentral().
+
+def mavenCentralMirrors = [
+    'https://maven-central-asia.storage-download.googleapis.com/maven2/',
+    'https://maven-central-eu.storage-download.googleapis.com/maven2/',
+    'https://maven-central.storage-download.googleapis.com/maven2/',
+]
+
+gradle.beforeProject { project ->
+    [project.buildscript.repositories, project.repositories].each { repositories ->
+        mavenCentralMirrors.eachWithIndex { mirrorUrl, index ->
+            repositories.maven {
+                name = "gcsMavenCentral${index + 1}"
+                url = mirrorUrl
+            }
+        }
+    }
+}

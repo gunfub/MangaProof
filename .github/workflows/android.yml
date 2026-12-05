@@ -288,6 +288,18 @@ jobs:
           chmod +x "$SRC/configure" 2>/dev/null || true
           echo "P4A_FREETYPE_DIR=$SRC" >> "$GITHUB_ENV"
 
+      # Maven Central 偶发 429：先走 GCS 镜像，镜像未命中再回落到 p4a 模板里的
+      # google()/mavenCentral()。两个 ABI 的 matrix 任务都会执行本步骤。
+      - name: Configure Gradle Maven Central mirrors
+        shell: bash
+        run: |
+          set -euo pipefail
+          GRADLE_HOME="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$GRADLE_HOME/init.d"
+          cp .github/scripts/android-maven-mirrors.init.gradle "$GRADLE_HOME/init.d/"
+          test -f "$GRADLE_HOME/init.d/android-maven-mirrors.init.gradle"
+          echo "Gradle init script: $GRADLE_HOME/init.d/android-maven-mirrors.init.gradle"
+
       # ---------- 构建 ----------
       - name: Build APK
         id: build
