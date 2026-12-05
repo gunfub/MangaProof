@@ -515,19 +515,113 @@ def test_check_issue_numbers_workflow() -> None:
         saved = persistence.load_task(window.progress_file_path())
         assert [i.issue_no for i in saved.issues] == [1, 2, 3]
 
-        # 再次检查：编号已连续 → 只给状态栏提示，不再弹结果框
+        # 再次检查：编号已连续 → 仍然弹「检查结果」，不再写状态栏
+        window.statusBar().clearMessage()
         with patch.object(
             QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
         ) as info2:
             window.check_issue_numbers()
             _wait_for_numbering(window)
-            assert not info2.called, "无需调整时不应弹结果提示"
-        assert "无需调整" in window.statusBar().currentMessage()
+            assert info2.called, "无需调整时也应给出「检查结果」"
+        assert info2.call_args[0][1] == "检查结果"
+        text = info2.call_args[0][2]
+        assert text.startswith("问题总数：")
+        assert "\n　" not in text and "\n " not in text, "正文不应有缩进"
+        assert "编号已连续，无需调整" in text
+        assert "未发现需要撤销标记的图层" in text
+        assert window.statusBar().currentMessage() == ""
 
         _close_window(window)
         app.processEvents()
 
     print("PASS test_check_issue_numbers_workflow")
+
+
+def test_check_resets_failed_layers_without_issues() -> None:
+    """检查问题编号：标记未通过但未注明问题的图层改回未监制（按 PSD 去重列出）。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        folder = _copy_fixtures(root / "chapter01")
+        window = MainWindow(SettingsManager(root / "settings.json"))
+        window.resize(1200, 800)
+        window.show()
+        app.processEvents()
+        with patch.object(
+            QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
+        ):
+            window.open_folder(folder)
+        _wait_for_task(window)
+
+        ids = window._layer_ids_by_file["001.psd"]
+        names = window._layer_names_by_file["001.psd"]
+        # 先全部通过，再制造两个「只标未通过、没有注明问题」的空壳图层，
+        # 以及一个「未通过且有问题」的图层（后者不应被撤销）
+        for lid in ids:
+            window.task.set_status("001.psd", lid, PASSED)
+        window.task.set_status("001.psd", ids[1], FAILED)
+        window.task.set_status("001.psd", ids[2], FAILED)
+        window.task.set_status("001.psd", ids[3], FAILED)
+        window.task.add_issue(
+            "001.psd", ids[3], names[3], "漏字", "", (10, 10, 50, 50)
+        )
+        window._refresh_all_panels()
+        window._mark_dirty()
+        assert window.task.file_status("001.psd", ids) == FAILED
+
+        with patch.object(
+            QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
+        ) as info:
+            window.check_issue_numbers()
+            _wait_for_numbering(window)
+            assert info.called, "有图层被撤销标记时应给出检查结果"
+
+        assert info.call_args[0][1] == "检查结果"
+        text = info.call_args[0][2]
+        assert "撤销“未通过图层”标记：2" in text
+        assert "撤销涉及文件：" in text
+        assert text.count("001.psd") == 1, "同一 PSD 只列一次"
+        assert "未注明问题的图层，其“未通过”标记已被撤销，请重新监制" in text
+
+        # 空壳图层改回未监制；有问题 / 已通过的图层不受影响
+        assert window.task.status_of("001.psd", ids[1]) == UNREVIEWED
+        assert window.task.status_of("001.psd", ids[2]) == UNREVIEWED
+        assert window.task.status_of("001.psd", ids[3]) == FAILED
+        assert window.task.status_of("001.psd", ids[0]) == PASSED
+        # 文件级状态变「部分监制」→ 文件列表橙色 ●
+        assert window.task.file_status("001.psd", ids) == PARTIAL
+        row = next(
+            i for i in range(window.file_panel.list_widget.count())
+            if "001.psd" in window.file_panel.list_widget.item(i).text()
+        )
+        assert window.file_panel.list_widget.item(row).text().startswith("●")
+
+        # 幂等：再查一次没有可撤销的图层
+        with patch.object(
+            QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
+        ) as info2:
+            window.check_issue_numbers()
+            _wait_for_numbering(window)
+        assert "未发现需要撤销标记的图层" in info2.call_args[0][2]
+        assert window.task.status_of("001.psd", ids[1]) == UNREVIEWED
+
+        # 删掉最后一个问题后状态仍停在未通过 → 再检查同样撤销；
+        # 任务里没有问题也要能跑（不再提前返回）
+        window.task.remove_issue(window.task.issues[0].issue_id)
+        window._refresh_all_panels()
+        with patch.object(
+            QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
+        ) as info3:
+            window.check_issue_numbers()
+            _wait_for_numbering(window)
+        text3 = info3.call_args[0][2]
+        assert text3.startswith("问题总数：0")
+        assert "撤销“未通过图层”标记：1" in text3
+        assert window.task.status_of("001.psd", ids[3]) == UNREVIEWED
+
+        _close_window(window)
+        app.processEvents()
+
+    print("PASS test_check_resets_failed_layers_without_issues")
 
 
 def test_report_worker() -> None:

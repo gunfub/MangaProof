@@ -15,6 +15,9 @@
 
 重排只在用户显式触发时执行（见主窗口「检查问题编号」按钮）：新增/删除问题
 时不做编号维护，避免每次标记都全量重排。
+
+同一次检查还会撤销「标记为未通过、但没有注明任何问题」的图层状态（改回未
+监制）：这类图层在返修单里没有任何明细可列，状态悬在「未通过」没有意义。
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
 from mangaproof.review.issue import Issue
-from mangaproof.review.state import TaskState
+from mangaproof.review.state import FAILED, UNREVIEWED, TaskState
 
 log = logging.getLogger("mangaproof.review.numbering")
 
@@ -37,17 +40,28 @@ _RANK_MISSING = 1 << 30
 
 @dataclass
 class NumberingPlan:
-    """编号方案（不修改任务本身）。"""
+    """检查方案（不修改任务本身）。"""
 
     entries: List[Tuple[Issue, int]] = field(default_factory=list)  # (问题, 新编号)
     total: int = 0          # 问题总数
     fixed: int = 0          # 编号需要变更的问题数
     orphans: int = 0        # 所属 PSD/图层已不存在的问题数（排在最后）
     files: int = 0          # 参与排序的 PSD 数
+    reset_layers: List[Tuple[str, str]] = field(default_factory=list)  # (PSD, 图层 id)
+
+    @property
+    def reset(self) -> int:
+        """需要撤销「未通过」标记的图层数。"""
+        return len(self.reset_layers)
+
+    @property
+    def reset_files(self) -> List[str]:
+        """撤销涉及的 PSD（按文档顺序去重）。"""
+        return list(dict.fromkeys(rel for rel, _ in self.reset_layers))
 
     @property
     def changed(self) -> bool:
-        return self.fixed > 0 or self.orphans > 0
+        return self.fixed > 0 or self.reset > 0
 
 
 def _emit(
@@ -70,6 +84,9 @@ def plan_numbering(
 
     只有「确实有问题」的 PSD 才建立图层顺序索引（大任务下避免为整本书
     建表），因此开销与问题数量成正比而非与书页数成正比。
+
+    同时收集「标记未通过、但没有任何问题」的图层（``reset_layers``）：
+    方案只记录待撤销的图层，由主线程写回任务。
     """
     files = list(task.files)
     file_rank = {rec.relative_path: idx for idx, rec in enumerate(files)}
@@ -87,6 +104,9 @@ def plan_numbering(
     total_steps = len(files) + 1
     ordered: List[Issue] = []
     orphans: List[Issue] = []
+    # 有问题标记的图层：撤销「未通过」标记时跳过这些图层（集合查询，O(1)）
+    issue_layers = {(issue.file, issue.layer_id) for issue in task.issues}
+    reset_layers: List[Tuple[str, str]] = []
 
     for i, record in enumerate(files):
         rel = record.relative_path
@@ -94,6 +114,10 @@ def plan_numbering(
             progress_cb, i, total_steps,
             f"检查问题编号（{i + 1}/{len(files)}）：{record.file_name}",
         )
+        # 标记未通过但没有注明问题的图层：收集起来，由主线程改回未监制
+        for lid in layer_ids_by_file.get(rel, []):
+            if task.status_of(rel, lid) == FAILED and (rel, lid) not in issue_layers:
+                reset_layers.append((rel, lid))
         items = grouped.get(rel, [])
         if not items:
             continue
@@ -137,20 +161,27 @@ def plan_numbering(
         fixed=fixed,
         orphans=len(orphans),
         files=len(files),
+        reset_layers=reset_layers,
     )
 
 
 def apply_numbering(task: TaskState, plan: NumberingPlan) -> int:
-    """把编号方案写回任务（主线程调用，返回修正的编号数量）。
+    """把方案写回任务（主线程调用，返回修正的编号数量）。
 
-    同时把 ``task.issues`` 调整为方案顺序，保证「列表顺序 = 编号顺序」，
+    先把「标记未通过但没有注明问题」的图层改回未监制，再把
+    ``task.issues`` 调整为方案顺序，保证「列表顺序 = 编号顺序」，
     便于阅读与持久化。
     """
+    for rel, lid in plan.reset_layers:
+        # set_status 会一并清掉该图层的问题；这类图层本就没有问题，空操作
+        task.set_status(rel, lid, UNREVIEWED)
     for issue, number in plan.entries:
         issue.issue_no = number
     task.issues = [issue for issue, _ in plan.entries]
     log.info(
-        "问题编号重排完成：共 %d 个，修正 %d 个，归属不明 %d 个",
+        "问题编号重排完成：共 %d 个，修正 %d 个，归属不明 %d 个；"
+        "撤销未通过标记 %d 个图层（%d 个 PSD）",
         plan.total, plan.fixed, plan.orphans,
+        plan.reset, len(plan.reset_files),
     )
     return plan.fixed

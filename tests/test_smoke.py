@@ -1114,6 +1114,50 @@ def test_issue_numbering_orphans_and_progress():
         print("问题编号归属不明 OK：保留问题并排在最后")
 
 
+def test_check_resets_failed_layers_without_issues():
+    """检查编号：标记未通过但没有注明问题的图层改回未监制（按 PSD 去重）。"""
+    import tempfile
+
+    from mangaproof.review.numbering import apply_numbering, plan_numbering
+    from mangaproof.review.state import PARTIAL, UNREVIEWED
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = _copy_fixtures(Path(tmp) / "chapter01")
+        files = sorted(folder.glob("*.psd"))
+        task, _ = persistence.create_task_folder(folder, files)
+        layer_ids = {
+            p.name: [i.id for i in PSDDocument(folder / p.name).layers] for p in files
+        }
+        ids1 = layer_ids["001.psd"]
+
+        # 全部通过 → 制造两个空壳未通过图层 + 一个「未通过且有问题」的图层
+        for lid in ids1:
+            task.set_status("001.psd", lid, PASSED)
+        task.set_status("001.psd", ids1[1], FAILED)
+        task.set_status("001.psd", ids1[2], FAILED)
+        task.set_status("001.psd", ids1[3], FAILED)
+        task.add_issue("001.psd", ids1[3], "dialogue_01", "漏字", "", (0, 0, 10, 10))
+        assert task.file_status("001.psd", ids1) == FAILED
+
+        plan = plan_numbering(task, layer_ids)
+        assert plan.reset_layers == [("001.psd", ids1[1]), ("001.psd", ids1[2])]
+        assert plan.reset == 2
+        assert plan.reset_files == ["001.psd"], "同一 PSD 应去重"
+        assert plan.changed
+
+        apply_numbering(task, plan)
+        assert task.status_of("001.psd", ids1[1]) == UNREVIEWED
+        assert task.status_of("001.psd", ids1[2]) == UNREVIEWED
+        assert f"001.psd|{ids1[1]}" not in task.reviews, "状态记录应删除"
+        assert task.status_of("001.psd", ids1[3]) == FAILED, "有问题的不应被撤销"
+        assert task.file_status("001.psd", ids1) == PARTIAL
+
+        # 幂等：再检查一次没有可撤销的图层
+        again = plan_numbering(task, layer_ids)
+        assert again.reset == 0 and not again.changed
+        print("未通过标记撤销 OK：空壳图层改回未监制并按 PSD 去重")
+
+
 def test_report_groups_issues_by_page_and_compression():
     """同一 PSD 的问题合并到同一明细页（共用页面图像）；图片压缩可选。
 

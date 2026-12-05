@@ -65,7 +65,7 @@ from mangaproof.report.generator import (
 )
 from mangaproof.review import navigator, persistence
 from mangaproof.review.issue import Issue
-from mangaproof.review.numbering import apply_numbering
+from mangaproof.review.numbering import NumberingPlan, apply_numbering
 from mangaproof.review.persistence import (
     backup_progress_file,
     progress_path_for_folder,
@@ -117,6 +117,9 @@ from mangaproof.ui.widgets import NoWheelComboBox
 log = logging.getLogger("mangaproof.ui.main_window")
 
 AUTOSAVE_DEBOUNCE_MS = 1500
+
+# 「检查结果」弹窗最多列出的 PSD 数（超出部分汇总成一行）
+_NUMBERING_REPORT_FILES = 20
 
 _REBIND_WARNING = (
     "⚠ 重要提醒\n\n"
@@ -336,7 +339,8 @@ class MainWindow(QMainWindow):
         )
         self.action_renumber.setToolTip(
             "按 PSD / 图层顺序检查并重排问题编号\n"
-            "（修正删除问题、回头补问题造成的空号/跳号；显式触发，不影响标记性能）"
+            "（修正删除问题、回头补问题造成的空号/跳号；显式触发，不影响标记性能）\n"
+            "同时把标记未通过但未注明问题的图层改回未监制"
         )
         self.action_report = self._add_tool_action(
             toolbar, "生成返修单", "Ctrl+R", self.generate_report_dialog
@@ -2531,16 +2535,15 @@ class MainWindow(QMainWindow):
         会造成空号/跳号，红框徽标与问题面板的 #编号看起来就不对。这里按
         文档顺序重排为 1..N，扫描过程在后台线程执行（进度框，界面不卡死），
         结果回主线程一次性写回并立即保存。
+
+        同一次检查还会把「标记未通过但未注明问题」的图层改回未监制。
+        结果统一用弹窗呈现（不写状态栏）。
         """
         if self.task is None:
             QMessageBox.information(self, "检查问题编号", "请先打开 PSD 或文件夹。")
             return
         if self._numbering_worker is not None:
             # 上一轮仍在进行（或结果尚未处理）→ 忽略重复请求
-            self.statusBar().showMessage("正在检查问题编号…", 3000)
-            return
-        if not self.task.issues:
-            self.statusBar().showMessage("当前任务没有问题，无需检查编号", 3000)
             return
 
         self._autosave_timer.stop()   # 避免与重排后的保存交错
@@ -2604,33 +2607,47 @@ class MainWindow(QMainWindow):
     def _on_numbering_finished(self, result) -> None:
         self._close_numbering_ui()
         if result.kind == NUMBERING_CANCELLED:
-            self.statusBar().showMessage("已取消检查问题编号", 3000)
             return
         plan = result.plan
         apply_numbering(self.task, plan)
+        if plan.changed:
+            # 图层可能被改回未监制：允许下次真正完成时重新走完成流程
+            self._completion_announced = False
         self._refresh_all_panels()
         self._refresh_viewer_issues()
-        self.save_task()      # 编号已变更：立即落盘（不等防抖）
-
-        if plan.changed:
-            lines = [
-                "问题编号已按 PSD / 图层顺序重排：",
-                f"　问题总数：{plan.total}",
-                f"　修正编号：{plan.fixed}",
-            ]
-            if plan.orphans:
-                lines.append(
-                    f"　归属不明：{plan.orphans}（所属 PSD / 图层已不存在，已排在最后）"
-                )
-            QMessageBox.information(self, "检查问题编号", "\n".join(lines))
-        else:
-            self.statusBar().showMessage(
-                f"问题编号检查完成：{plan.total} 个编号已连续，无需调整", 5000
-            )
+        self.save_task()      # 编号 / 状态已变更：立即落盘（不等防抖）
+        QMessageBox.information(self, "检查结果", self._numbering_report(plan))
         log.info(
-            "问题编号检查完成：共 %d 个，修正 %d 个，归属不明 %d 个",
-            plan.total, plan.fixed, plan.orphans,
+            "问题编号检查完成：共 %d 个，修正 %d 个，归属不明 %d 个，"
+            "撤销未通过标记 %d 个图层",
+            plan.total, plan.fixed, plan.orphans, plan.reset,
         )
+
+    def _numbering_report(self, plan: NumberingPlan) -> str:
+        """「检查结果」弹窗正文：编号修正 + 未通过标记撤销（正文顶格，不缩进）。"""
+        lines = [f"问题总数：{plan.total}"]
+        if plan.fixed:
+            lines.append(f"修正编号：{plan.fixed}")
+        else:
+            lines.append("编号已连续，无需调整")
+        if plan.orphans:
+            lines.append(
+                f"归属不明：{plan.orphans}（所属 PSD / 图层已不存在，已排在最后）"
+            )
+        lines.append("=================")
+        if plan.reset:
+            lines.append(f"撤销“未通过图层”标记：{plan.reset}")
+            lines.append("撤销涉及文件：")
+            files = plan.reset_files
+            lines.extend(files[:_NUMBERING_REPORT_FILES])
+            if len(files) > _NUMBERING_REPORT_FILES:
+                lines.append(f"…等{len(files)}个PSD")
+            lines.append(
+                "未注明问题的图层，其“未通过”标记已被撤销，请重新监制"
+            )
+        else:
+            lines.append("未发现需要撤销标记的图层")
+        return "\n".join(lines)
 
     def toggle_redraw_mode(self) -> None:
         if self.task is None or self.current_doc is None:
