@@ -735,6 +735,19 @@ def _pdf_page_objects(raw: bytes) -> list:
     return [int(n) for n in re.findall(rb"(\d+) 0 R", kids.group(1))]
 
 
+def _pdf_page_sizes(raw: bytes):
+    """按页面树顺序返回每页 (宽, 高)（pt）——明细页尺寸随图幅变化，需按页取。"""
+    import re
+
+    objs = _pdf_objects(raw)
+    sizes = []
+    for obj in _pdf_page_objects(raw):
+        m = re.search(rb"/MediaBox \[\s*([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+)", objs.get(obj, b""))
+        assert m is not None, f"页对象 {obj} 缺少 MediaBox"
+        sizes.append((float(m.group(3)), float(m.group(4))))
+    return sizes
+
+
 def _pdf_object_stream(raw: bytes, obj: int) -> bytes:
     """取对象的内容流（已解压）。"""
     import re
@@ -846,9 +859,17 @@ def _pdf_text_fonts(raw: bytes) -> set:
 
 
 def test_pdf_badge_number_outside_rect():
-    """回归：PDF 徽标必须含纯数字且位于红框外侧（需求 §52/§53）。"""
+    """回归：PDF 徽标必须是纯数字、位于红框外侧上方，且字号按图幅缩放。
+
+    夹具 001.psd 为 1024×1536（竖图）→ 图像 210×315mm，叠加系数 1.0，
+    所以徽标数字字号正好是 ``BADGE_NUM_SIZE``（12pt），基线落在红框顶边之上。
+    """
     import re
     import tempfile
+
+    import pytest
+
+    from mangaproof.report import detail_page as dp
 
     with tempfile.TemporaryDirectory() as tmp:
         folder = _copy_fixtures(Path(tmp) / "chapter01")
@@ -875,40 +896,21 @@ def test_pdf_badge_number_outside_rect():
         assert annotated is not None, "未找到带红框与徽标的页面流"
 
         text = annotated.decode("latin-1")
-        # 徽标数字：纯 ASCII "(1)"，7pt（字体资源名为子集形式，如 /F2+0）
-        assert re.search(r"/F[^\s/]+ 7 Tf", text)
-        # 红框矩形与徽标数字基线位置（PDF y 轴向上：数字基线应在红框顶边之上）
-        m_rect = re.search(
-            r"([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) re S", text
-        )
+        m_rect = re.search(r"([\d.]+) ([\d.]+) ([\d.]+) ([\d.]+) re S", text)
         m_num = re.search(
-            r"([\d.]+) ([\d.]+) Tm /F[^\s/]+ 7 Tf[^\n]*\(1\) Tj", text
+            r"([\d.]+) ([\d.]+) Tm /F[^\s/]+ ([\d.]+) Tf[^\n]*\(1\) Tj", text
         )
         assert m_rect and m_num, "未解析到红框或徽标文本"
         rx, ry, rw, rh = (float(v) for v in m_rect.groups())
         num_y = float(m_num.group(2))
-        # 徽标位置有两条既定分支（见 AnnotatedPageFlowable.draw，需求 §53）：
-        #   1) 框外上方：rect_top + gap + badge_h 仍在本 Flowable 内 →
-        #      徽标基线落在红框顶边之上；
-        #   2) 空间不足（问题框贴近页面/Flowable 顶边，真实大尺寸夹具常见）→
-        #      退回框内左上角。
-        # 断言真正的不变量：徽标整体不越出红框所在区域，且必落在其中一条
-        # 分支上——而不是写死「永远在框外」（那只是小尺寸占位夹具的巧合）。
-        from reportlab.lib.units import mm
+        num_size = float(m_num.group(3))
 
-        badge_h = 6 * mm
-        gap = 1.2 * mm
-        margin = 3.0  # 允许的浮点/换算误差（pt）
-        if num_y > ry + rh:
-            # 分支 1：框外上方
-            assert abs(num_y - (ry + rh + gap + badge_h / 2.0 - 2.4)) < margin, (
-                f"框外徽标偏移异常：基线 y={num_y}，红框顶边 y={ry + rh}"
-            )
-        else:
-            # 分支 2：框内左上角
-            assert ry + rh - 2 * badge_h < num_y < ry + rh, (
-                f"框内徽标越界：基线 y={num_y}，红框区间 [{ry}, {ry + rh}]"
-            )
+        assert num_size == pytest.approx(dp.BADGE_NUM_SIZE, abs=0.01), num_size
+        expected = (ry + rh + dp.BADGE_GAP + dp.BADGE_H / 2.0
+                    - dp.BADGE_NUM_SIZE * 0.34)
+        assert num_y == pytest.approx(expected, abs=0.6), (
+            f"徽标应在框外上方：基线 y={num_y}，红框顶边 y={ry + rh}"
+        )
         print("PDF badge OK：徽标基线", num_y, "红框顶边", ry + rh)
 
 
@@ -917,8 +919,8 @@ def test_report_uses_misans_font(monkeypatch):
 
     - 正文/徽标字体名均切到 MiSans，唯一内嵌字体为 MiSans 子集；
     - 页面上实际绘制文本的字体（逐页解析资源字典）只有 MiSans；
-    - 画布文本（徽标数字）显式 setFont("MiSans", 7)；
-    - ①～⑳ 中字体未覆盖的编号回退 (11) 写法，不出现空白方块。
+    - 画布文本（徽标数字）显式 setFont("MiSans", 12)（叠加系数 1.0 时）；
+    - 条带内的编号也用同一字体（红底白数字，不依赖 ①～⑩ 是否覆盖）。
     """
     import re
     import tempfile
@@ -952,12 +954,14 @@ def test_report_uses_misans_font(monkeypatch):
             image_provider=lambda rel: PSDDocument(folder / rel),
         )
 
+        from mangaproof.report import detail_page as dp
+
         assert gen.ZH_FONT == "MiSans", gen.ZH_FONT
-        assert gen.BADGE_FONT == "MiSans", gen.BADGE_FONT
-        # 徽标（画布文本）显式使用 MiSans 7pt；reportlab 表格机制另有
-        # Helvetica 10pt 的空 setFont（绘制 Paragraph 单元格前的默认状态），
-        # 不绘制字形——「实际使用字体」由下面的逐页解析与内嵌字体校验覆盖。
-        assert ("MiSans", 7.0) in setfont_calls, setfont_calls
+        # 徽标（画布文本）用 MiSans + 加大的 12pt（夹具竖图 → 叠加系数 1.0）；
+        # reportlab 表格机制另有 Helvetica 10pt 的空 setFont（绘制 Paragraph
+        # 单元格前的默认状态），不绘制字形——「实际使用字体」由下面的逐页
+        # 解析与内嵌字体校验覆盖。
+        assert ("MiSans", dp.BADGE_NUM_SIZE) in setfont_calls, setfont_calls
 
         raw = out.read_bytes()
         assert b"STSong" not in raw and b"Helvetica-Bold" not in raw
@@ -975,16 +979,11 @@ def test_report_uses_misans_font(monkeypatch):
         assert fonts, "未解析到文本字体"
         assert all("MiSans" in name for name in fonts), fonts
 
-        # MiSans 覆盖 ①～⑩；⑪ 起回退 (11) 写法（缺字不出现空白）
-        assert gen._circled_max == 10, gen._circled_max
-        assert [gen.circled_number(n) for n in (1, 2, 10, 11, 20, 21)] == [
-            "①", "②", "⑩", "(11)", "(20)", "(21)"
-        ]
-        print("PDF 字体 OK：MiSans 子集内嵌，正文与徽标同字体；缺字回退 (11)")
+        print("PDF 字体 OK：MiSans 子集内嵌，正文/徽标/条带编号同字体")
 
 
 def test_report_font_fallback(monkeypatch):
-    """MiSans 缺失时回退内置 CID 宋体 + Helvetica-Bold，PDF 仍可生成。"""
+    """MiSans 缺失时回退内置 CID 宋体，PDF 仍可生成（徽标改用纯数字，不依赖字形）。"""
     import tempfile
 
     from mangaproof.report import generator as gen
@@ -992,8 +991,6 @@ def test_report_font_fallback(monkeypatch):
     monkeypatch.setattr("mangaproof.fonts.find_font_path", lambda: None)
     monkeypatch.setattr(gen, "_font_ready", False)
     monkeypatch.setattr(gen, "ZH_FONT", gen.ZH_FONT_FALLBACK)
-    monkeypatch.setattr(gen, "BADGE_FONT", gen.BADGE_FONT_FALLBACK)
-    monkeypatch.setattr(gen, "_circled_max", 10)
 
     with tempfile.TemporaryDirectory() as tmp:
         folder = _copy_fixtures(Path(tmp) / "chapter01")
@@ -1011,11 +1008,11 @@ def test_report_font_fallback(monkeypatch):
         )
 
         assert gen.ZH_FONT == gen.ZH_FONT_FALLBACK
-        assert gen.BADGE_FONT == gen.BADGE_FONT_FALLBACK
         raw = out.read_bytes()
-        assert b"STSong-Light" in raw and b"Helvetica-Bold" in raw
+        assert b"STSong-Light" in raw
+        assert b"Helvetica-Bold" not in raw, "徽标已改纯数字，不再需要 Helvetica"
         assert out.stat().st_size > 1000
-        print("PDF 字体回退 OK：CID 宋体 + Helvetica-Bold")
+        print("PDF 字体回退 OK：CID 宋体")
 
 
 def test_issue_numbering_check_and_renumber():
@@ -1291,12 +1288,13 @@ def test_report_overview_hide_clean_files():
 
 
 def test_report_toc_and_bookmarks():
-    """PDF 目录 + 书签：页码按实际落页回填，明细列表自动换页也不错位。
+    """PDF 目录 + 书签：页码按实际落页回填；明细页一页一个 PSD（不再续页）。
 
-    构造「001.psd 明细列表溢出到多页」的场景，验证：
-    - PDF 含书签（大纲）与目录页，条目覆盖目录 / PSD 总览 / 每个 PSD（含图层子项）；
-    - 目录印出的页码 == 书签目标页 == 实际落页；
-    - 后面的 PSD 页码把前面明细溢出占用的额外页算进去（不会少算一页）。
+    构造「001.psd 36 条长批注」的场景：新版式不再把清单挤到后续页，而是
+    把批注条加宽成多列（页面变宽）。因此：
+    - 每个 PSD 恰好占一页；书签 = 目录印出的页码；
+    - 001.psd 的页面明显比 002.psd 宽（条带加列）；
+    - 不再有「图层：」子条目（版式已不显示图层名）。
     """
     import tempfile
 
@@ -1306,13 +1304,13 @@ def test_report_toc_and_bookmarks():
         docs = {p.name: PSDDocument(folder / p.name) for p in sorted(folder.glob("*.psd"))}
         layer_ids = {p.name: [i.id for i in docs[p.name].layers]
                      for p in sorted(folder.glob("*.psd"))}
-        # 001.psd：3 个图层 × 12 条长批注 → 清单必然溢出到后续页
+        # 001.psd：3 个图层 × 12 条长批注 → 36 条，条带必然加列
         for n, lid in enumerate(layer_ids["001.psd"][:3]):
             task.set_status("001.psd", lid, FAILED)
             for k in range(12):
                 task.add_issue("001.psd", lid, f"layer_{n}", "漏字",
                                "批注内容" * 6, (10 + k, 10, 40, 40))
-        # 002.psd：1 条（应排在 001.psd 占用的所有页之后）
+        # 002.psd：1 条（应紧跟在 001.psd 之后的那一页）
         task.set_status("002.psd", layer_ids["002.psd"][1], FAILED)
         task.add_issue("002.psd", layer_ids["002.psd"][1], "dialogue_01",
                        "居中错误", "", (10, 10, 40, 40))
@@ -1329,21 +1327,25 @@ def test_report_toc_and_bookmarks():
         first = next((t, p) for t, p in entries if t.startswith("001.psd"))
         second = next((t, p) for t, p in entries if t.startswith("002.psd"))
         overview_page = next(p for t, p in entries if t == "PSD 总览")
-        layer_pages = [p for t, p in entries if t.startswith("图层：")]
+        assert not [t for t in titles if t.startswith("图层：")], titles
 
-        assert overview_page == 2 + 1, "封面=1、目录=2，总览应为第 3 页"
-        assert first[1] == overview_page + 1
-        # 关键回归：001.psd 明细溢出到多页 → 002.psd 必须排在其占用的全部页之后
-        assert second[1] > first[1] + 1, (first, second)
+        assert overview_page == 3, "封面=1、目录=2，总览应为第 3 页"
+        assert first[1] == overview_page + 1 == 4
+        # 新版式：一页一个 PSD，清单靠加列消化，不占后续页
+        assert second[1] == first[1] + 1, (first, second)
         assert second[1] == len(_pdf_page_objects(raw)), "最后一页应是 002.psd 明细"
-        assert layer_pages == sorted(layer_pages)
-        assert first[1] <= min(layer_pages) and max(layer_pages) < second[1]
 
         # 目录印出的页码与书签（= 实际落页）完全一致（目录自身不进目录）
         printed = _pdf_toc_page_numbers(raw)
         assert printed == [p for t, p in entries if t != "目录"], (printed, entries)
+
+        # 001.psd（36 条）的页面比 002.psd（1 条）宽：条带加列换来的
+        sizes = _pdf_page_sizes(raw)
+        assert sizes[first[1] - 1][0] > sizes[second[1] - 1][0] + 40, sizes
+        # 明细页仍以图像起点为左边界（图像满幅），比 A4 宽但高度按图幅
+        assert sizes[first[1] - 1][1] > 700, sizes
         print(f"PDF 目录/书签 OK：总览 p{overview_page}、001.psd p{first[1]}"
-              f"（清单溢出）、002.psd p{second[1]}")
+              f"（宽 {sizes[first[1]-1][0]:.0f}pt）、002.psd p{second[1]}")
 
 
 def test_report_toc_skipped_without_issues():

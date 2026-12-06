@@ -6,8 +6,11 @@
 - 使用纯 Python PDF 库（reportlab），与 GUI、任务逻辑完全解耦（需求 §47）；
 - 字体与界面一致：优先内嵌程序自带的 MiSans（font/MiSans-Medium.ttf，
   与 Qt 界面同一份文件），字体缺失时回退 reportlab 内置 CID 宋体；
+- **前几页固定 A4**：封面 → 目录 → PSD 总览；
+- **明细页整页版式**（见 :mod:`mangaproof.report.detail_page`）：问题页图像
+  满幅占页，批注条沿图像长边（超宽横图在下、其余在右），页面尺寸随图幅变化；
 - PDF 红框由 PDF 矢量矩形绘制，绝不截图 GUI（需求 §52）；
-- 问题编号 ①②③ 与正文一一对应（需求 §53）；
+- 问题编号（红底白数字）与正文一一对应（需求 §53）；
 - 未完成时明确标注「任务状态：未完成」（需求 §54）；
 - 可选 progress_cb(done, total, message) 汇报页面级进度，供 GUI 进度框
   显示（大任务不阻塞界面）；回调内抛出 ReportCancelled 即中断生成，
@@ -30,8 +33,11 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    Flowable,
+    BaseDocTemplate,
+    Frame,
+    NextPageTemplate,
     PageBreak,
+    PageTemplate,
     Paragraph,
     SimpleDocTemplate,
     Spacer,
@@ -39,7 +45,7 @@ from reportlab.platypus import (
     TableStyle,
 )
 from reportlab.platypus.tableofcontents import TableOfContents
-from reportlab.lib.utils import ImageReader
+from reportlab.pdfgen import canvas as rl_canvas
 
 try:  # reportlab >= 5
     from reportlab.pdfbase.cidfonts import UnicodeCIDFont
@@ -52,6 +58,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from mangaproof.review.state import PASSED, FAILED, TaskState
 from mangaproof.utils.task_naming import task_display_name
 from mangaproof.report import templates as T
+from mangaproof.report.detail_page import DetailPageFlowable
 
 log = logging.getLogger("mangaproof.report.generator")
 
@@ -61,17 +68,8 @@ log = logging.getLogger("mangaproof.report.generator")
 MISANS_NAME = "MiSans"
 ZH_FONT_FALLBACK = "STSong-Light"
 ZH_FONT = ZH_FONT_FALLBACK
-# 徽标数字字体：CID 字体在 canvas 路径下编码不可靠（① 等字符异常），
-# 回退时保持标准 Helvetica-Bold；MiSans 可用时一并切换为 MiSans。
-BADGE_FONT_FALLBACK = "Helvetica-Bold"
-BADGE_FONT = BADGE_FONT_FALLBACK
 
-# ①～⑳ 在当前字体中的覆盖上限（MiSans 只覆盖 ①～⑩，其余回退 (11) 写法，
-# 避免 PDF 中出现缺字空白；CID 宋体按 GB 字符集同样保守取 10）
-_circled_max = 10
 _font_ready = False
-
-_page_w, _page_h = A4
 
 # 进度回调：(已完成步数, 总步数, 阶段说明)
 ProgressCb = Callable[[int, int, str], None]
@@ -114,11 +112,38 @@ class _BookmarkParagraph(Paragraph):
 
 
 class ReportDocTemplate(SimpleDocTemplate):
-    """返修单文档模板：构建时收集目录条目 + 写入 PDF 书签（大纲）。
+    """返修单文档模板：前几页 A4、明细页逐页自定义尺寸 + 目录/书签登记。
 
-    目录页码来自 afterFlowable（flowable 真正绘制完成之后），配合 multiBuild
-    反复排版直到目录稳定：内容变长自动换页、目录本身占页变化都不会错位。
+    - 目录页码来自 afterFlowable（flowable 真正绘制完成之后），配合 multiBuild
+      反复排版直到目录稳定；
+    - 明细页的页面尺寸随图幅变化（图像满幅 + 批注条），所以在 ``build()`` 里
+      为每一页明细注册一个 ``PageTemplate(pagesize=...)``，story 用
+      ``NextPageTemplate`` 切换——reportlab 会在每页开始时 setPageSize。
     """
+
+    def __init__(self, *args, detail_sizes=(), **kwargs):
+        super().__init__(*args, **kwargs)
+        self.detail_sizes = [(float(w), float(h)) for w, h in detail_sizes]
+
+    def build(self, flowables, canvasmaker=rl_canvas.Canvas):
+        """重建页面模板树（multiBuild 会多次调用，必须先清空旧模板）。"""
+        self._calc()
+        frame = Frame(self.leftMargin, self.bottomMargin,
+                      self.width, self.height, id="normal")
+        templates = [
+            PageTemplate(id="First", frames=frame, pagesize=self.pagesize),
+            PageTemplate(id="Later", frames=frame, pagesize=self.pagesize),
+        ]
+        for i, (w, h) in enumerate(self.detail_sizes):
+            zero = Frame(0, 0, w, h, id=f"detail-{i}",
+                         leftPadding=0, rightPadding=0,
+                         topPadding=0, bottomPadding=0)
+            templates.append(
+                PageTemplate(id=f"Detail{i}", frames=zero, pagesize=(w, h))
+            )
+        self.pageTemplates = []
+        self.addPageTemplates(templates)
+        BaseDocTemplate.build(self, flowables, canvasmaker=canvasmaker)
 
     def afterFlowable(self, flowable) -> None:
         key = getattr(flowable, "bookmark_key", "")
@@ -170,8 +195,8 @@ def _register_fonts() -> None:
 
 
 def _register_misans() -> bool:
-    """注册 MiSans 并切换正文/徽标字体；成功返回 True。"""
-    global ZH_FONT, BADGE_FONT, _circled_max
+    """注册 MiSans 并切换正文字体；成功返回 True。"""
+    global ZH_FONT
 
     from mangaproof.fonts import find_font_path
 
@@ -181,25 +206,13 @@ def _register_misans() -> bool:
         return False
     try:
         pdfmetrics.registerFont(TTFont(MISANS_NAME, str(path)))
-        face = pdfmetrics.getFont(MISANS_NAME).face
     except Exception:
         log.warning("MiSans 字体注册失败（%s），返修单回退内置宋体", path, exc_info=True)
         return False
 
     ZH_FONT = MISANS_NAME
-    BADGE_FONT = MISANS_NAME
-    _circled_max = _covered_circled_max(face)
-    log.info("返修单 PDF 使用 MiSans 字体：%s（①～⑳ 覆盖到 %d）", path, _circled_max)
+    log.info("返修单 PDF 使用 MiSans 字体：%s", path)
     return True
-
-
-def _covered_circled_max(face) -> int:
-    """字体实际覆盖到的 ①～⑳ 上限（缺字时回退 (11) 写法，不出现空白方块）。"""
-    char_to_glyph = getattr(face, "charToGlyph", None) or {}
-    for n in range(20, 0, -1):
-        if char_to_glyph.get(0x2460 + n - 1):
-            return n
-    return 0
 
 
 def _zh_style(size: float, leading: Optional[float] = None) -> ParagraphStyle:
@@ -209,14 +222,6 @@ def _zh_style(size: float, leading: Optional[float] = None) -> ParagraphStyle:
         fontSize=size,
         leading=leading if leading is not None else size * 1.4,
     )
-
-
-def circled_number(n: int) -> str:
-    """① ② ③ …，超出当前字体覆盖范围时用 (11) 形式。"""
-    base = 0x2460
-    if 1 <= n <= _circled_max:
-        return chr(base + n - 1)
-    return f"({n})"
 
 
 def _encode_page_image(
@@ -291,8 +296,8 @@ def generate_report(
     hide_clean_files：PSD 总览表是否隐藏「全部通过且无问题」的页（默认隐藏，
     表下会注明隐藏数量；未通过 / 未监制的页始终保留）。
 
-    问题明细页按 PSD（页）合并：同一页的所有问题共用一张页面图像，
-    按图层分组列在图像下方，不再「一个问题一张图/一页」。
+    问题明细页按 PSD（页）合并：同一页的所有问题共用一张页面图像（整页满幅），
+    批注条沿图像长边排列，不再「一个问题一张图/一页」。
     """
     # 进度步数：准备 1 步 + 封面/总览 1 步 + 每个问题明细页 1 步 + 写入 PDF 1 步
     detail_pages = _collect_failed_pages(task, layer_ids_by_file)
@@ -305,15 +310,6 @@ def generate_report(
     all_counts = task.count_all(layer_ids_by_file)
     complete = all_counts["unreviewed"] == 0
 
-    doc = ReportDocTemplate(
-        str(report_path),
-        pagesize=A4,
-        rightMargin=15 * mm,
-        leftMargin=15 * mm,
-        topMargin=15 * mm,
-        bottomMargin=15 * mm,
-        title=T.REPORT_TITLE,
-    )
     story = []
 
     # ---- 首页（需求 §51.1） ----
@@ -336,11 +332,41 @@ def generate_report(
 
     # ---- PSD 总览（需求 §51.2） ----
     story.extend(_build_overview(task, layer_ids_by_file, hide_clean_files))
-    story.append(PageBreak())
 
-    # ---- 问题明细（需求 §51.3、§52、§53）：最耗时的一步（提取 merged +
-    #      编码图片），按 PSD 页上报进度，取消请求在页边界生效 ----
-    if not detail_pages:
+    # ---- 问题明细（需求 §51.3、§52、§53） ----
+    # 最耗时的一步（提取 merged + 编码图片），按 PSD 页上报进度；每页的
+    # 页面尺寸要先算出来（build 时为它注册一个 PageTemplate），所以先建
+    # flowable、后建文档模板。
+    detail_flows: List[DetailPageFlowable] = []
+    for i, (rel_path, _layer_groups, page_issues) in enumerate(detail_pages):
+        _emit(
+            progress_cb,
+            2 + i,
+            total_steps,
+            "生成问题明细页"
+            f"（{i + 1}/{len(detail_pages)}）：{rel_path}"
+            f"　—　{T.LABEL_ISSUES} {len(page_issues)} 处",
+        )
+        detail_flows.append(
+            _build_detail_flowable(
+                rel_path, page_issues, image_provider,
+                image_format, image_quality, page_index=i,
+            )
+        )
+
+    doc = ReportDocTemplate(
+        str(report_path),
+        pagesize=A4,
+        rightMargin=15 * mm,
+        leftMargin=15 * mm,
+        topMargin=15 * mm,
+        bottomMargin=15 * mm,
+        title=T.REPORT_TITLE,
+        detail_sizes=[(f.plan.page_w, f.plan.page_h) for f in detail_flows],
+    )
+
+    if not detail_flows:
+        story.append(PageBreak())
         story.append(
             Paragraph(
                 "本任务暂无未通过问题。",
@@ -348,23 +374,10 @@ def generate_report(
             )
         )
     else:
-        for i, (rel_path, layer_groups, page_issues) in enumerate(detail_pages):
-            _emit(
-                progress_cb,
-                2 + i,
-                total_steps,
-                "生成问题明细页"
-                f"（{i + 1}/{len(detail_pages)}）：{rel_path}"
-                f"　—　{T.LABEL_ISSUES} {len(page_issues)} 处",
-            )
-            if i > 0:
-                story.append(PageBreak())
-            story.extend(
-                _build_page_detail_page(
-                    rel_path, layer_groups, page_issues, image_provider,
-                    image_format, image_quality, page_index=i,
-                )
-            )
+        for i, flow in enumerate(detail_flows):
+            story.append(NextPageTemplate(f"Detail{i}"))
+            story.append(PageBreak())
+            story.append(flow)
 
     # ---- 写入 PDF（reportlab 一次性落盘，中途不打断，避免半成品文件） ----
     # multiBuild：目录页码来自实际落页，需多次排版直到条目与页码稳定
@@ -549,164 +562,42 @@ def _collect_failed_pages(task: TaskState, layer_ids_by_file: Dict[str, List[str
     return result
 
 
-def _build_page_detail_page(
+def _build_detail_flowable(
     rel_path: str,
-    layer_groups,
     page_issues,
     image_provider,
     image_format: str = "png",
     image_quality: int = 80,
     page_index: int = 0,
-):
-    """单 PSD（页）问题明细：一张页面图像 + 全部红框 + 按图层分组的问题列表。
+) -> DetailPageFlowable:
+    """单 PSD（页）问题明细：整页图像 + 全部红框 + 批注条。
 
-    编号在页内连续（① ② ③ …，顺序与图层组一致），与红框徽标一一对应
-    （需求 §52、§53）；同一页的多个图层共用这一张图，避免重复占页。
+    版面细节见 :mod:`mangaproof.report.detail_page`：图像满幅占页、批注条沿
+    图像长边（超宽横图在下、其余在右）、条带宽度按内容自适应；页内编号
+    （红底白数字）与红框徽标一一对应（需求 §52、§53）。
     """
-    layer_count = len(layer_groups)
-    header = (
-        f"{rel_path}　—　{T.LABEL_ISSUES} {len(page_issues)} 处"
-        + (f"　·　{layer_count} 个图层" if layer_count > 1 else "")
-    )
-    story = [
-        _BookmarkParagraph(
-            header,
-            _zh_style(14, 18),
-            bookmark_key=f"page-{page_index}",
-            bookmark_title=f"{rel_path}（{T.LABEL_ISSUES} {len(page_issues)} 处）",
-        ),
-        Spacer(1, 4 * mm),
-    ]
-
-    # ---- 图像 + 红框矢量图（自定义 Flowable 直接绘制，需求 §52） ----
-    annotated = AnnotatedPageFlowable(
-        page_issues, image_provider, rel_path, image_format, image_quality
-    )
-    if annotated.image_available:
-        story.append(annotated)
-        story.append(Spacer(1, 5 * mm))
-
-    # ---- 问题编号列表（需求 §53 一一对应）：按图层分组，编号页内连续 ----
-    number = 0
-    for layer_id, layer_name, issues in layer_groups:
-        if layer_count > 1:
-            story.append(
-                Spacer(1, 1 * mm)
-                if number == 0
-                else Spacer(1, 3 * mm)
-            )
-            story.append(
-                _BookmarkParagraph(
-                    f"{T.LAYER_LABEL}：{layer_name}",
-                    _zh_style(12, 16),
-                    bookmark_key=f"page-{page_index}-layer-{number}",
-                    bookmark_title=f"{T.LAYER_LABEL}：{layer_name}",
-                    bookmark_level=1,
-                )
-            )
-        for issue in issues:
-            number += 1
-            label = f"{circled_number(number)} {T.TYPE_LABEL}：{issue.type}"
-            story.append(Paragraph(label, _zh_style(12, 17)))
-            if issue.comment:
-                story.append(
-                    Paragraph(
-                        f"　　{T.COMMENT_LABEL}：{issue.comment}",
-                        _zh_style(11, 16),
-                    )
-                )
-            story.append(Spacer(1, 2 * mm))
-
-    return story
-
-
-class AnnotatedPageFlowable(Flowable):
-    """「页面图像 + PDF 矢量红框 + 问题编号」Flowable（需求 §52、§53）。
-
-    直接使用 PDF 自身的矢量矩形与字体，绝不截图 GUI。
-    图像为 PSD 自带 merged image（与红框世界坐标同坐标系）；
-    传入的问题顺序即页内编号顺序（1 起）。
-    """
-
-    def __init__(
-        self,
-        issues,
-        image_provider,
-        rel_path: str,
-        image_format: str = "png",
-        image_quality: int = 80,
-    ):
-        super().__init__()
-        self.issues = list(issues)
-        self.rel_path = rel_path
-        self.width = 120 * mm
-        self.height = 170 * mm
-        self.hAlign = "CENTER"
-        self.image_available = False
-        self._image_bytes: Optional[bytes] = None
-        self._img_w = 0
-        self._img_h = 0
-
-        doc_obj = None
+    image_bytes: Optional[bytes] = None
+    image_size = (0, 0)
+    doc_obj = None
+    try:
+        doc_obj = image_provider(rel_path)
+    except Exception:
+        log.exception("读取 PSD 图像失败：%s", rel_path)
+    if doc_obj is not None:
         try:
-            doc_obj = image_provider(rel_path)
+            merged = doc_obj.merged_np()
+            image_size = (int(merged.shape[1]), int(merged.shape[0]))
+            image_bytes = _encode_page_image(merged, image_format, image_quality)
         except Exception:
-            log.exception("读取 PSD 图像失败：%s", rel_path)
-        if doc_obj is not None:
-            try:
-                merged = doc_obj.merged_np()
-                self._image_bytes = _encode_page_image(
-                    merged, image_format, image_quality
-                )
-                self._img_w, self._img_h = merged.shape[1], merged.shape[0]
-                self.image_available = True
-            except Exception:
-                log.exception("提取 merged image 失败：%s", rel_path)
+            log.exception("提取 merged image 失败：%s", rel_path)
 
-    def wrap(self, availWidth, availHeight):
-        return (self.width, self.height)
-
-    def draw(self) -> None:
-        c = self.canv
-        img_w, img_h = self._img_w, self._img_h
-        if self._image_bytes is None or img_w <= 0 or img_h <= 0:
-            return
-        scale = min(self.width / img_w, self.height / img_h)
-        draw_w, draw_h = img_w * scale, img_h * scale
-        # drawOn 已 translate 到本 Flowable 原点
-        off_x = (self.width - draw_w) / 2.0
-        off_y = (self.height - draw_h) / 2.0
-
-        c.drawImage(ImageReader(BytesIO(self._image_bytes)), off_x, off_y, draw_w, draw_h)
-
-        # PDF 矢量红框（需求 §52）：世界坐标 → PDF 坐标（y 轴向上）
-        for idx, issue in enumerate(self.issues):
-            x, y, w, h = issue.rect
-            if w <= 0 or h <= 0:
-                continue
-            px = off_x + x * scale
-            py = off_y + (img_h - y - h) * scale
-            rect_top = off_y + (img_h - y) * scale
-            c.setStrokeColor(colors.HexColor("#E53935"))
-            c.setLineWidth(2.0)
-            c.rect(px, py, w * scale, h * scale, stroke=1, fill=0)
-
-            # 问题编号徽标（需求 §53）：红底圆角矩形 + 白色数字，
-            # 与 UI Viewer 一致放在红框左上角外侧；空间不足时退到框内。
-            n = idx + 1
-            badge_w, badge_h, badge_r = 8 * mm, 6 * mm, 1.2 * mm
-            gap = 1.2 * mm
-            bx = max(off_x + 0.5 * mm, min(px, off_x + self.width - badge_w - 0.5 * mm))
-            if rect_top + gap + badge_h <= off_y + self.height - 0.5 * mm:
-                by = rect_top + gap          # 框外上方（与 UI 一致）
-            else:
-                by = rect_top - badge_h - gap  # 空间不足 → 框内左上角
-            c.setFillColor(colors.HexColor("#E53935"))
-            c.roundRect(bx, by, badge_w, badge_h, badge_r, stroke=0, fill=1)
-            # 纯数字 + 当前字体（MiSans 可用时与正文一致；回退到 CID 宋体时
-            # canvas 路径下 ① 等字符编码不可靠，故用标准 Helvetica-Bold）。
-            c.setFillColor(colors.white)
-            c.setFont(BADGE_FONT, 7)
-            c.drawCentredString(
-                bx + badge_w / 2.0, by + badge_h / 2.0 - 2.4, str(n)
-            )
+    count = len(page_issues)
+    return DetailPageFlowable(
+        page_issues,
+        image_bytes,
+        image_size,
+        rel_path,
+        ZH_FONT,
+        bookmark_key=f"page-{page_index}",
+        bookmark_title=f"{rel_path}（{T.LABEL_ISSUES} {count} 处）",
+    )
