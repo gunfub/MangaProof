@@ -33,11 +33,12 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from mangaproof import APP_NAME, __version__
+from mangaproof.config.issue_schemes import OFFICIAL_SCHEMES
 from mangaproof.config.settings import (
     CORE_SHORTCUT_LABELS,
-    DEFAULT_ISSUE_TYPES,
     DEFAULT_KEYBINDINGS,
     SettingsManager,
+    reserved_core_shortcuts,
     shortcut_conflicts,
 )
 from mangaproof.review import persistence
@@ -270,7 +271,9 @@ def test_close_task_entry_points_and_shortcut() -> None:
         path = root / "settings.json"
         assert DEFAULT_KEYBINDINGS["close_task"] == "Ctrl+W"
         assert CORE_SHORTCUT_LABELS["close_task"] == "关闭当前任务"
-        assert shortcut_conflicts(DEFAULT_KEYBINDINGS, DEFAULT_ISSUE_TYPES) == {}
+        for scheme_types in OFFICIAL_SCHEMES.values():
+            assert shortcut_conflicts(DEFAULT_KEYBINDINGS, scheme_types) == {}
+        assert reserved_core_shortcuts(DEFAULT_KEYBINDINGS) == {}
 
         window = MainWindow(SettingsManager(path))
         window.show()

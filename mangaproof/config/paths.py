@@ -48,10 +48,18 @@ def settings_path() -> Path:
 # 最近打开记录：与 settings.json 同级但独立成文件（见 config/recent.py）
 RECENT_FILE_NAME = "recent.json"
 
+#: 问题类型快捷键方案目录（与 settings.json 同级，一个方案一个 JSON 文件）
+ISSUE_SCHEMES_DIR_NAME = "issue_schemes"
+
 
 def recent_paths_path() -> Path:
     """recent.json 的完整路径（程序目录下）。"""
     return get_app_dir() / RECENT_FILE_NAME
+
+
+def issue_schemes_dir() -> Path:
+    """问题类型快捷键方案目录的完整路径（程序目录下）。"""
+    return get_app_dir() / ISSUE_SCHEMES_DIR_NAME
 
 
 def logs_dir() -> Path:

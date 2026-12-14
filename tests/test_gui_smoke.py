@@ -948,7 +948,8 @@ def test_full_workflow() -> None:
         assert "/" in window.issue_panel.fail_btn.text()
         assert "Ctrl+Return" in window.issue_panel.custom_btn.text()
         assert "R" in window.issue_panel.add_btn.text()
-        assert "居中错误" in window.issue_panel.add_btn.toolTip()
+        assert "居中" in window.issue_panel.add_btn.toolTip()
+        assert "常见问题" in window.issue_panel.add_btn.toolTip()
         assert "Enter" in window.hint_label.text() and "↑/↓" in window.hint_label.text()
         window.settings.keybindings["pass_layer"] = "Ctrl+P"
         window.settings.keybindings["fail_layer"] = "F2"
@@ -1030,16 +1031,16 @@ def test_full_workflow() -> None:
         assert len(window.viewer._issues) == 1  # Overlay 已挂到 Viewer
 
         # 方式 A：快捷键类型 → pending → 拖框 → 问题入库（需求 §35、§37）
-        window._on_issue_key("漏字")
-        assert window.viewer.pending_type == "漏字"
+        window._on_issue_key("居中")
+        assert window.viewer.pending_type == "居中"
         with patch.object(
             IssueDialog, "exec", return_value=IssueDialog.DialogCode.Accepted
         ), patch.object(
-            IssueDialog, "result_values", return_value=("漏字", "")
+            IssueDialog, "result_values", return_value=("居中", "")
         ):
-            window._on_issue_drawn("漏字", 60, 240, 140, 60)
+            window._on_issue_drawn("居中", 60, 240, 140, 60)
         assert len(window.task.issues) == 2
-        assert window.task.issues[1].type == "漏字"
+        assert window.task.issues[1].type == "居中"
 
         # Enter on FAILED → 保持未通过，跳到下一个未监制（需求 §38）
         window.mark_pass()
@@ -1371,11 +1372,10 @@ def test_split_mode_workflow() -> None:
 
 
 def test_settings_keybindings_subdialog() -> None:
-    """快捷键子对话框：独立编辑/恢复默认；主对话框 OK 才写回。"""
+    """核心功能快捷键子对话框：只编辑核心功能；恢复默认不含问题类型方案。"""
     from PySide6.QtGui import QKeySequence
 
     from mangaproof.config.settings import (
-        DEFAULT_ISSUE_TYPES,
         DEFAULT_KEYBINDINGS,
         DEFAULT_WHEEL_MODE,
         Settings,
@@ -1388,29 +1388,32 @@ def test_settings_keybindings_subdialog() -> None:
     dlg.apply_to(s)
     assert s.keybindings["prev_psd"] == "Up"
 
-    # 子对话框编辑并应用
+    # 子对话框只包含核心功能（含自定义批注），不再有问题类型表
     kb = KeybindingsDialog(s)
+    assert not hasattr(kb, "issue_table")
+    assert "custom_comment" in kb._core_edits
     kb._core_edits["prev_psd"].setKeySequence(QKeySequence("F1"))
-    kb._issue_edits[0].setKeySequence(QKeySequence(""))
     kb.apply_to(s)
     assert s.keybindings["prev_psd"] == "F1"
-    assert s.issue_types[0]["key"] == ""
+    assert s.issue_scheme == "常见问题"
 
     # 子对话框内恢复默认快捷键
     kb._reset_defaults()
     kb.apply_to(s)
     assert s.keybindings["prev_psd"] == DEFAULT_KEYBINDINGS["prev_psd"]
-    assert s.issue_types[0]["key"] == DEFAULT_ISSUE_TYPES[0]["key"]
-    assert s.custom_comment_key == DEFAULT_KEYBINDINGS["custom_comment"]
+    assert s.keybindings["custom_comment"] == DEFAULT_KEYBINDINGS["custom_comment"]
 
-    # 主对话框"恢复默认设置"→ apply 后快捷键回默认
+    # 主对话框"恢复默认设置"→ apply 后核心快捷键回默认、方案回到默认官方方案
     s2 = Settings()
     s2.keybindings["prev_psd"] = "F2"
+    s2.keybindings["custom_comment"] = "F4"
+    s2.issue_scheme = "问题大类"
     dlg2 = SettingsDialog(s2)
     dlg2._reset_defaults()
     dlg2.apply_to(s2)
     assert s2.keybindings["prev_psd"] == DEFAULT_KEYBINDINGS["prev_psd"]
-    assert s2.custom_comment_key == DEFAULT_KEYBINDINGS["custom_comment"]
+    assert s2.keybindings["custom_comment"] == DEFAULT_KEYBINDINGS["custom_comment"]
+    assert s2.issue_scheme == "常见问题"
 
     # 主对话框接受过子对话框 → apply 写回子对话框修改
     s3 = Settings()
@@ -2293,15 +2296,18 @@ def test_all_default_shortcuts_fire() -> None:
     from PySide6.QtGui import QKeySequence
     from PySide6.QtTest import QTest
 
+    from mangaproof.config.issue_schemes import OFFICIAL_SCHEMES
     from mangaproof.config.settings import (
-        DEFAULT_ISSUE_TYPES,
         DEFAULT_KEYBINDINGS,
+        reserved_core_shortcuts,
         shortcut_conflicts,
     )
 
     # 1) 默认配置自身零冲突
     assert DEFAULT_KEYBINDINGS["redraw_mode"] == "R", "红框模式应保持 R"
-    assert shortcut_conflicts(DEFAULT_KEYBINDINGS, DEFAULT_ISSUE_TYPES) == {}
+    for types in OFFICIAL_SCHEMES.values():
+        assert shortcut_conflicts(DEFAULT_KEYBINDINGS, types) == {}
+    assert reserved_core_shortcuts(DEFAULT_KEYBINDINGS) == {}
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2326,7 +2332,7 @@ def test_all_default_shortcuts_fire() -> None:
         assert duplicates == {}, f"存在同键多绑（Qt 会判歧义）: {duplicates}"
 
         expected = set(DEFAULT_KEYBINDINGS.values()) | {
-            t["key"] for t in DEFAULT_ISSUE_TYPES if t["key"]
+            t["key"] for t in window._active_scheme_types() if t["key"]
         }
         missing = expected - set(groups)
         assert missing == set(), f"这些默认快捷键没有绑定：{sorted(missing)}"
@@ -2391,117 +2397,80 @@ def test_all_default_shortcuts_fire() -> None:
     print("PASS test_all_default_shortcuts_fire")
 
 
-def test_shortcut_conflict_detection_and_fixes() -> None:
-    """冲突检测（配置期 + 运行期提示）与旧配置自动修复。"""
-    import json
-
+def test_shortcut_conflict_detection_and_reserved_keys() -> None:
+    """快捷键冲突检测（配置期 + 运行期）与核心快捷键保留键 1~6。"""
     from PySide6.QtGui import QKeySequence
     from PySide6.QtTest import QTest
 
     from mangaproof.config.settings import (
-        DEFAULT_ISSUE_TYPES,
         DEFAULT_KEYBINDINGS,
-        ISSUE_TYPES_VERSION,
         Settings,
+        reserved_core_shortcuts,
         shortcut_conflicts,
     )
     from mangaproof.ui.settings_dialog import KeybindingsDialog
 
-    # 1) 冲突检测：同一序列绑两个动作能被查出来，且大小写/空格归一化
+    # 1) 冲突检测：同一序列绑两个动作能被查出来，空绑定不算冲突
     kb = dict(DEFAULT_KEYBINDINGS)
-    types = [dict(t) for t in DEFAULT_ISSUE_TYPES]
-    assert shortcut_conflicts(kb, types) == {}
+    types = [{"name": "测试类型", "key": "R"}]
     kb["redraw_mode"] = "R"
-    for item in types:
-        if item["name"] == "漏字":
-            item["key"] = "r"          # 小写也应视为冲突
     conflicts = shortcut_conflicts(kb, types)
     assert list(conflicts) == ["R"], conflicts
     assert ("核心快捷键", "红框模式") in conflicts["R"]
-    assert ("问题类型", "漏字") in conflicts["R"]
-    # 空绑定（键位留空 = 不绑）不算冲突
-    for item in types:
-        if item["name"] == "漏字":
-            item["key"] = ""
-    assert shortcut_conflicts(kb, types) == {}
+    assert ("问题类型", "测试类型") in conflicts["R"]
+    assert shortcut_conflicts(kb, [{"name": "测试类型", "key": ""}]) == {}
 
-    # 2) 旧版 settings.json（v1 键位表，无 issue_types_version）载入时升级到 v2：
-    #    仍是旧默认键的类型跟随新表、新增类型补齐；用户自建的键位与类型保留。
-    with tempfile.TemporaryDirectory() as tmp:
-        legacy = Path(tmp) / "legacy.json"
-        legacy.write_text(json.dumps({
-            "keybindings": {"redraw_mode": "R"},
-            "issue_types": [{"name": "漏字", "key": "R"}, {"name": "错字", "key": "T"}],
-        }, ensure_ascii=False), encoding="utf-8")
-        s = SettingsManager(legacy).settings
-        keys = {t["name"]: t["key"] for t in s.issue_types}
-        assert keys["漏字"] == "U", "v1 的 漏字=R 属于旧默认键位 → 跟随新表"
-        assert s.keybindings["redraw_mode"] == "R"
-        # 新增两类已补齐，且顺序与默认表一致
-        assert [t["name"] for t in s.issue_types] == [
-            t["name"] for t in DEFAULT_ISSUE_TYPES
-        ]
-        for name in ("文字描边粗细错误", "文字颜色错误"):
-            assert name in keys and keys[name]
-        assert s.shortcut_conflicts() == {}
+    # 保留键只禁裸单键 1~6，组合键（Ctrl+1）允许
+    kb2 = dict(DEFAULT_KEYBINDINGS)
+    kb2["redraw_mode"] = "1"
+    assert reserved_core_shortcuts(kb2) == {"1": ["红框模式"]}
+    kb2["redraw_mode"] = "Ctrl+1"
+    assert reserved_core_shortcuts(kb2) == {}
 
-        # 已是 v2 的配置：不再迁移
-        current = Path(tmp) / "v2.json"
-        current.write_text(json.dumps({
-            "issue_types_version": ISSUE_TYPES_VERSION,
-            "issue_types": [{"name": "漏字", "key": "F9"}, {"name": "自建类型", "key": "F10"}],
-        }, ensure_ascii=False), encoding="utf-8")
-        s2 = SettingsManager(current).settings
-        keys2 = {t["name"]: t["key"] for t in s2.issue_types}
-        assert keys2["漏字"] == "F9", "v2 配置不应再被改写"
-        assert keys2["自建类型"] == "F10", "用户自建类型应保留（排在末尾）"
-        assert s2.issue_types[-1]["name"] == "自建类型"
-
-        # v1 文件里用户自己改过的键位 → 迁移时保持不动
-        custom = Path(tmp) / "custom.json"
-        custom.write_text(json.dumps({
-            "issue_types": [{"name": "字号错误", "key": "F5"}],
-        }, ensure_ascii=False), encoding="utf-8")
-        s3 = SettingsManager(custom).settings
-        keys3 = {t["name"]: t["key"] for t in s3.issue_types}
-        assert keys3["字号错误"] == "F5", "用户改过的键位不应被迁移覆盖"
-        assert keys3["字体选择错误"] == "2", "没改过的默认键位跟随新表"
-
-    # 3) 快捷键子对话框：即时提示冲突，且冲突时不允许保存
-    s3 = Settings()
-    kb_dlg = KeybindingsDialog(s3)
+    # 2) 核心快捷键弹窗：与方案键位冲突 + 保留键都阻止保存
+    scheme_types = [{"name": "测试类型", "key": "F9"}]
+    kb_dlg = KeybindingsDialog(Settings(), scheme_types)
     kb_dlg.show()
     app.processEvents()
     assert kb_dlg.conflicts() == {}
     assert kb_dlg.conflict_label.isVisible() is False
-    row = next(
-        i for i, item in enumerate(s3.issue_types) if item["name"] == "漏字"
-    )
-    kb_dlg._issue_edits[row].setKeySequence(QKeySequence("R"))
+    kb_dlg._core_edits["next_psd"].setKeySequence(QKeySequence("F9"))
     app.processEvents()
-    assert list(kb_dlg.conflicts()) == ["R"]
+    assert list(kb_dlg.conflicts()) == ["F9"]
     assert kb_dlg.conflict_label.isVisible() is True
-    assert "漏字" in kb_dlg.conflict_label.text()
+    assert "测试类型" in kb_dlg.conflict_label.text()
     with patch.object(
         QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok
     ) as warn:
         kb_dlg.accept()
-        assert warn.called, "冲突时应弹窗拦截"
+        assert warn.called, "与问题类型冲突时应弹窗拦截"
     assert kb_dlg.result() != KeybindingsDialog.DialogCode.Accepted
-    # 改回不冲突的键 → 可正常保存（用该类型当前默认键，避免撞上新表）
-    kb_dlg._issue_edits[row].setKeySequence(
-        QKeySequence(s3.issue_types[row].get("key") or "F9")
+    kb_dlg._core_edits["next_psd"].setKeySequence(
+        QKeySequence(DEFAULT_KEYBINDINGS["next_psd"])
     )
     app.processEvents()
     assert kb_dlg.conflicts() == {}
-    assert kb_dlg.conflict_label.isVisible() is False
+
+    kb_dlg._core_edits["next_psd"].setKeySequence(QKeySequence("1"))
+    app.processEvents()
+    assert kb_dlg.reserved() == {"1": ["下一个 PSD"]}
+    assert kb_dlg.conflict_label.isVisible() is True
+    with patch.object(
+        QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok
+    ) as warn2:
+        kb_dlg.accept()
+        assert warn2.called, "占用官方保留键 1~6 时应弹窗拦截"
+    assert kb_dlg.result() != KeybindingsDialog.DialogCode.Accepted
+    kb_dlg._core_edits["next_psd"].setKeySequence(
+        QKeySequence(DEFAULT_KEYBINDINGS["next_psd"])
+    )
+    app.processEvents()
     kb_dlg.accept()
     assert kb_dlg.result() == KeybindingsDialog.DialogCode.Accepted
-    # 「恢复默认快捷键」不产生冲突
     kb_dlg._reset_defaults()
-    assert kb_dlg.conflicts() == {}
+    assert kb_dlg.conflicts() == {} and kb_dlg.reserved() == {}
 
-    # 4) 运行期：真按下冲突键时明确提示撞在哪（而不是静默无反应）
+    # 3) 运行期：方案类型键位与核心快捷键冲突 → 歧义并明确提示
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
@@ -2516,9 +2485,11 @@ def test_shortcut_conflict_detection_and_fixes() -> None:
         window.activateWindow()
         app.processEvents()
 
-        for item in window.settings.issue_types:
-            if item["name"] == "漏字":
-                item["key"] = "R"
+        window.scheme_store.create_scheme(
+            "冲突方案",
+            [{"name": "测试类型", "key": "R"}, {"name": "其它", "key": ""}],
+        )
+        window.settings.issue_scheme = "冲突方案"
         window.settings.keybindings["redraw_mode"] = "R"
         window._rebuild_shortcuts()
         app.processEvents()
@@ -2532,12 +2503,55 @@ def test_shortcut_conflict_detection_and_fixes() -> None:
         assert "R(歧义)" in fired, fired
         assert "R" not in [f for f in fired if f != "R(歧义)"], "冲突键不应触发动作"
         msg = window.statusBar().currentMessage()
-        assert "红框模式" in msg and "漏字" in msg, msg
-        # 冲突配置重建后仍应提示（便于用户发现）
+        assert "红框模式" in msg and "测试类型" in msg, msg
         _close_window(window)
         app.processEvents()
 
-    print("PASS test_shortcut_conflict_detection_and_fixes")
+    print("PASS test_shortcut_conflict_detection_and_reserved_keys")
+
+
+def test_legacy_settings_cleanup_and_core_key_sanitize() -> None:
+    """旧 settings 清理：旧问题类型丢弃；核心保留键回退；旧自定义批注键迁入统一字段。"""
+    import json
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        legacy = root / "legacy.json"
+        legacy.write_text(json.dumps({
+            "issue_types_version": 2,
+            "issue_types": [
+                {"name": "漏字", "key": "R"},
+                {"name": "自建类型", "key": "F10"},
+            ],
+            "keybindings": {"redraw_mode": "1", "next_psd": "F2"},
+            "custom_comment_key": "F8",
+        }, ensure_ascii=False), encoding="utf-8")
+        manager = SettingsManager(legacy)
+        s = manager.settings
+        assert not hasattr(s, "issue_types")
+        assert not hasattr(s, "custom_comment_key")
+        assert s.issue_scheme == "常见问题"
+        assert s.keybindings["redraw_mode"] == "R", "核心键占 1~6 应回退默认"
+        assert s.keybindings["next_psd"] == "F2"
+        assert s.keybindings["custom_comment"] == "F8"
+        manager.save()
+        saved = json.loads(legacy.read_text(encoding="utf-8"))
+        assert "issue_types" not in saved
+        assert "issue_types_version" not in saved
+        assert "custom_comment_key" not in saved
+        assert saved["issue_scheme"] == "常见问题"
+        assert saved["keybindings"]["redraw_mode"] == "R"
+        assert saved["keybindings"]["custom_comment"] == "F8"
+
+        other = root / "other.json"
+        other.write_text(json.dumps({
+            "keybindings": {"custom_comment": "F9"},
+            "custom_comment_key": "F8",
+        }, ensure_ascii=False), encoding="utf-8")
+        s2 = SettingsManager(other).settings
+        assert s2.keybindings["custom_comment"] == "F9"
+
+    print("PASS test_legacy_settings_cleanup_and_core_key_sanitize")
 
 
 def test_shortcut_actions_take_effect() -> None:
@@ -2582,9 +2596,9 @@ def test_shortcut_actions_take_effect() -> None:
             app.processEvents()
             assert window.viewer.redraw_mode is False, "R 再按一次应退出"
 
-            # 问题类型快捷键：漏字（键位随版本调整，这里按当前绑定按）
-            _press_issue_shortcut(window, "漏字")
-            assert window.viewer.pending_type == "漏字"
+            # 问题类型快捷键：居中（来自当前方案）
+            _press_issue_shortcut(window, "居中")
+            assert window.viewer.pending_type == "居中"
 
             # Esc：取消待创建的问题
             QTest.keyClick(window, Qt.Key.Key_Escape)
@@ -2634,12 +2648,12 @@ def test_shortcut_actions_take_effect() -> None:
 def _press_issue_shortcut(window: MainWindow, type_name: str) -> None:
     """按某问题类型「当前绑定」的快捷键。
 
-    键位会随版本调整（v2 整体重排过），测试不写死键位，改键位后依然有效。
+    键位来自当前方案，不写死；按的是主窗口当前方案里的类型。
     """
     from PySide6.QtGui import QKeySequence
     from PySide6.QtTest import QTest
 
-    key = window.settings.key_for_issue(type_name)
+    key = window._issue_key_map().get(type_name, "")
     assert key, f"问题类型「{type_name}」没有绑定快捷键"
     QTest.keyClick(window, QKeySequence(key)[0].key())
     app.processEvents()
@@ -2722,7 +2736,7 @@ def test_one_shot_annotation_and_continuous_toggle() -> None:
             mw.IssueDialog, "exec", return_value=mw.IssueDialog.DialogCode.Accepted
         )
         values = patch.object(
-            mw.IssueDialog, "result_values", return_value=("漏字", "")
+            mw.IssueDialog, "result_values", return_value=("居中", "")
         )
         with accepted, values:
             # 2) 红框模式（R 快捷键）：标完一个自动退出
@@ -2744,8 +2758,8 @@ def test_one_shot_annotation_and_continuous_toggle() -> None:
             assert viewer.redraw_mode is False
 
             # 4) 问题类型快捷键：一标一退（类型不再保持）
-            _press_issue_shortcut(window, "漏字")
-            assert viewer.pending_type == "漏字"
+            _press_issue_shortcut(window, "居中")
+            assert viewer.pending_type == "居中"
             assert "自动退出" in window.issue_panel.hint_label.text()
             _drag_rect(viewer, 70, 70, 170, 130)
             assert len(window.task.issues) == 3
@@ -2771,14 +2785,14 @@ def test_one_shot_annotation_and_continuous_toggle() -> None:
             app.processEvents()
             assert viewer.redraw_mode is False
 
-            _press_issue_shortcut(window, "漏字")
-            assert viewer.pending_type == "漏字"
+            _press_issue_shortcut(window, "居中")
+            assert viewer.pending_type == "居中"
             _drag_rect(viewer, 100, 100, 200, 160)
             assert len(window.task.issues) == 6
-            assert viewer.pending_type == "漏字", "连续标注应保持同一类型"
+            assert viewer.pending_type == "居中", "连续标注应保持同一类型"
             _drag_rect(viewer, 110, 110, 210, 170)
             assert len(window.task.issues) == 7
-            assert window.task.issues[6].type == "漏字"
+            assert window.task.issues[6].type == "居中"
             QTest.keyClick(window, Qt.Key.Key_Escape)
             app.processEvents()
             assert viewer.pending_type is None
@@ -2888,7 +2902,7 @@ def test_auto_box_current_layer() -> None:
             mw.IssueDialog, "exec", return_value=mw.IssueDialog.DialogCode.Accepted
         )
         values = patch.object(
-            mw.IssueDialog, "result_values", return_value=("漏字", "")
+            mw.IssueDialog, "result_values", return_value=("居中", "")
         )
         with accepted, values:
             # 3) 红框模式 + 自动框选：红框 = 视觉边界四周各 +5
@@ -2906,15 +2920,15 @@ def test_auto_box_current_layer() -> None:
             assert window.issue_panel.auto_box_btn.isEnabled() is False
 
             # 4) 问题类型快捷键 + 自动框选：直接建该类型
-            _press_issue_shortcut(window, "漏字")
-            assert window.viewer.pending_type == "漏字"
+            _press_issue_shortcut(window, "居中")
+            assert window.viewer.pending_type == "居中"
             assert window.issue_panel.auto_box_btn.isEnabled() is True
             info = window.current_doc.layers[window._current_index]
             expect = auto_box_rect(info)
             QTest.keyClick(window, Qt.Key.Key_A)          # 快捷键路径
             app.processEvents()
             assert len(window.task.issues) == 2
-            assert window.task.issues[1].type == "漏字"
+            assert window.task.issues[1].type == "居中"
             assert window.task.issues[1].rect == expect
             assert window.viewer.pending_type is None, "默认一标一退"
 
@@ -3028,9 +3042,9 @@ def test_auto_box_type_picker_dialog() -> None:
             app.processEvents()          # 让 singleShot(0) 的展开动作执行
             seen["popup"] = self.type_combo.view().isVisible()
             if seen["popup"]:
-                # 按下「气泡处理错误」当前绑定的快捷键（键位会变，不写死）
+                # 按下当前方案「居中」绑定的快捷键（键位来自方案，不写死）
                 from PySide6.QtGui import QKeySequence
-                seq = QKeySequence(window.settings.key_for_issue("气泡处理错误"))
+                seq = QKeySequence(window._issue_key_map()["居中"])
                 QTest.keyClick(self.type_combo.view(), seq[0].key())
                 app.processEvents()
             seen["type"] = self.type_combo.currentData()
@@ -3049,20 +3063,20 @@ def test_auto_box_type_picker_dialog() -> None:
             app.processEvents()
             assert seen == {
                 "auto_pick": True, "popup": True,
-                "type": "气泡处理错误", "focus_comment": True,
+                "type": "居中", "focus_comment": True,
             }, seen
-            assert window.task.issues[-1].type == "气泡处理错误"
+            assert window.task.issues[-1].type == "居中"
 
             # 问题类型快捷键 + 自动框选 → 类型已定，不展开下拉、直奔批注框
             seen.clear()
-            _press_issue_shortcut(window, "漏字")
+            _press_issue_shortcut(window, "居中")
             QTest.keyClick(window, Qt.Key.Key_A)
             app.processEvents()
             assert seen == {
                 "auto_pick": True, "popup": False,
-                "type": "漏字", "focus_comment": True,
+                "type": "居中", "focus_comment": True,
             }, seen
-            assert window.task.issues[-1].type == "漏字"
+            assert window.task.issues[-1].type == "居中"
 
             # 手动拖框 → 原逻辑（auto_pick=False，不自动展开）
             seen.clear()
@@ -3072,7 +3086,7 @@ def test_auto_box_type_picker_dialog() -> None:
             app.processEvents()
             assert seen == {
                 "auto_pick": False, "popup": False,
-                "type": "居中错误", "focus_comment": False,
+                "type": "居中", "focus_comment": False,
             }, seen
 
         _close_window(window)
@@ -3178,33 +3192,23 @@ def test_issue_dialog_enter_submits_shift_enter_newline() -> None:
 
 
 def test_issue_type_picker_shows_keys() -> None:
-    """问题类型下拉显示「快捷键 类型名」，取值仍是纯类型名；新增两类排在前排。"""
+    """问题类型下拉来自当前方案：显示「快捷键 类型名」、取值纯类型名；旧类型编辑兼容。"""
     from PySide6.QtTest import QTest
 
-    from mangaproof.config.settings import (
-        DEFAULT_ISSUE_TYPES,
-        DEFAULT_KEYBINDINGS,
-        shortcut_conflicts,
-    )
+    from mangaproof.config.issue_schemes import OFFICIAL_SCHEMES
+    from mangaproof.config.settings import DEFAULT_KEYBINDINGS, shortcut_conflicts
+    from mangaproof.review.issue import Issue
     from mangaproof.ui.dialogs import IssueDialog
 
-    keys = {t["name"]: t["key"] for t in DEFAULT_ISSUE_TYPES}
-    names = [t["name"] for t in DEFAULT_ISSUE_TYPES]
+    types = OFFICIAL_SCHEMES["常见问题"]
+    keys = {t["name"]: t["key"] for t in types}
+    names = [t["name"] for t in types]
 
-    # 1) 新增的「文字描边粗细错误」「文字颜色错误」在文字外观类里、键位靠前
-    assert names[:6] == [
-        "居中错误", "字体选择错误", "字体字重错误",
-        "文字描边粗细错误", "文字颜色错误", "字号错误",
-    ]
-    assert keys["文字描边粗细错误"] == "4"
-    assert keys["文字颜色错误"] == "5"
-    # 键位唯一、不与核心快捷键冲突（含 R 红框模式 / A 自动框选）
-    assert len(set(keys.values())) == len(keys) == 21
-    for reserved in ("R", "A"):
-        assert reserved not in keys.values(), reserved
-    assert shortcut_conflicts(DEFAULT_KEYBINDINGS, DEFAULT_ISSUE_TYPES) == {}
+    assert names == ["居中", "字体", "字号", "字重", "修图", "其它"]
+    assert [keys[n] for n in names] == ["1", "2", "3", "4", "5", "6"]
+    assert shortcut_conflicts(DEFAULT_KEYBINDINGS, types) == {}
 
-    # 2) 下拉项文本带快捷键前缀，itemData 是纯类型名
+    # 1) 下拉项文本带快捷键前缀，itemData 是纯类型名
     dlg = IssueDialog(names, None, type_keys=keys, auto_pick=True)
     dlg.show()
     app.processEvents()
@@ -3213,17 +3217,28 @@ def test_issue_type_picker_shows_keys() -> None:
     for i, name in enumerate(names):
         assert dlg.type_combo.itemData(i) == name
         assert dlg.type_combo.itemText(i) == f"{keys[name]}　{name}"
-    # 取值不能被前缀污染（问题记录里必须是纯类型名）
-    assert dlg.result_values()[0] == "居中错误"
+    assert dlg.result_values()[0] == "居中"
 
-    # 3) 下拉栏里按新类型的快捷键 → 直接选中它
+    # 2) 下拉栏里按类型快捷键 → 直接选中它
     QTest.keyClick(dlg.type_combo.view(), Qt.Key.Key_4)
     app.processEvents()
-    assert dlg.type_combo.currentData() == "文字描边粗细错误"
-    assert dlg.result_values()[0] == "文字描边粗细错误"
+    assert dlg.type_combo.currentData() == "字重"
+    assert dlg.result_values()[0] == "字重"
     dlg.close()
 
-    # 4) 端到端：新类型入库时也是纯类型名
+    # 3) 编辑旧问题时：旧类型（旧版 21 类已废弃）临时加入下拉，不被悄然改写
+    old = Issue(
+        file="001.psd", layer_id="x", layer_name="layer", type="漏字",
+        comment="旧问题",
+    )
+    old_dlg = IssueDialog(names, None, issue=old, type_keys=keys)
+    old_dlg.show()
+    app.processEvents()
+    assert old_dlg.type_combo.currentData() == "漏字"
+    assert old_dlg.result_values()[0] == "漏字"
+    old_dlg.close()
+
+    # 4) 端到端：默认方案下新增问题入库为纯类型名
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
@@ -3237,13 +3252,14 @@ def test_issue_type_picker_shows_keys() -> None:
         _wait_for_task(window)
         window.activateWindow()
         app.processEvents()
-        assert "文字描边粗细错误" in window.settings.issue_type_names()
+        assert window.settings.issue_scheme == "常见问题"
+        assert window._issue_type_names() == names
 
         def fake_exec(self):
             self.show()
             app.processEvents()
             app.processEvents()
-            idx = self.type_combo.findData("文字颜色错误")
+            idx = self.type_combo.findData("字体")
             assert idx >= 0
             self.type_combo.setCurrentIndex(idx)
             self.accept()
@@ -3255,7 +3271,7 @@ def test_issue_type_picker_shows_keys() -> None:
             app.processEvents()
             window._on_rect_drawn(10, 10, 60, 60)
             app.processEvents()
-        assert window.task.issues[-1].type == "文字颜色错误", window.task.issues[-1].type
+        assert window.task.issues[-1].type == "字体", window.task.issues[-1].type
         _close_window(window)
         app.processEvents()
 

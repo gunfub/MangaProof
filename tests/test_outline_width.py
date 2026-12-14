@@ -304,7 +304,7 @@ def test_main_window_applies_width_from_settings_dialog(tmp_path):
     class _FakeDialog:
         DialogCode = QDialog.DialogCode
 
-        def __init__(self, settings, parent=None, intro=""):
+        def __init__(self, settings, *args, **kwargs):
             self._settings = settings
 
         def exec(self):

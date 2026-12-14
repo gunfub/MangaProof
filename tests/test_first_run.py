@@ -9,7 +9,8 @@
 - 不该打扰的情况：已有 settings.json（老用户）、已打开过任务（有 recent.json）；
 - 横幅：无配置文件时显示、可关闭（本次会话）、可直达设置；
   用户确认设置（settings.json 落盘）后自动收起；
-- 全程不写任何文件：用户点取消/关横幅都不会凭空生成 settings.json。
+- 不凭空生成 settings.json：用户点取消/关横幅不会写出配置文件
+  （官方问题类型方案文件按设计会在启动时创建，不在此限制内）。
 
 运行：QT_QPA_PLATFORM=offscreen uv run python -m pytest tests/test_first_run.py -v
      （或直接 uv run python tests/test_first_run.py）

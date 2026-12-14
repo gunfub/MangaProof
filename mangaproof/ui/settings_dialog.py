@@ -42,7 +42,10 @@
 
 from __future__ import annotations
 
-from typing import Dict, Optional
+import copy
+import tempfile
+from pathlib import Path
+from typing import Callable, Dict, Optional
 
 from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtGui import QFontMetrics, QKeySequence
@@ -70,6 +73,11 @@ from PySide6.QtWidgets import (
 
 from mangaproof.camera.centering import POSITION_FAST, POSITION_VISUAL
 from mangaproof.compare.controller import hz_to_interval_ms
+from mangaproof.config.issue_schemes import (
+    DEFAULT_SCHEME_NAME,
+    IssueSchemeStore,
+    SchemeWriteError,
+)
 from mangaproof.config.settings import (
     android_memory_policy_locked,
     android_ui_scaling,
@@ -84,7 +92,6 @@ from mangaproof.config.settings import (
     DEFAULT_COMPARE_SPEED_HZ,
     DEFAULT_DISPLAY_RATIO,
     DEFAULT_ISSUE_SCOPE,
-    DEFAULT_ISSUE_TYPES,
     DEFAULT_JPEG_QUALITY,
     DEFAULT_KEYBINDINGS,
     default_memory_policy,
@@ -99,6 +106,7 @@ from mangaproof.config.settings import (
     JPEG_QUALITY_CHOICES,
     OUTLINE_WIDTH_CHOICES,
     Settings,
+    reserved_core_shortcuts,
     shortcut_conflicts,
     ui_scale_choices,
 )
@@ -114,6 +122,7 @@ from mangaproof.ui.theme import (
     COLOR_WARN,
 )
 from mangaproof.ui.widgets import NoWheelComboBox, ToggleSwitch
+from mangaproof.ui.scheme_dialog import SchemeManagerDialog
 
 #: 侧边栏分类：内部键 -> (侧边栏 / 页头标题, 页头的一句说明)。
 #: 顺序即侧边栏顺序，键同时是 page_widgets / page_rows / page_scrolls 的键。
@@ -122,7 +131,10 @@ PAGES: Dict[str, tuple[str, str]] = {
     "compare": ("对比呈现", "对比形式（闪切 / 左右并排）与闪切方式、速度"),
     "task": ("扫描与运行策略", "打开任务时的扫描方式、控制台窗口与内存回收"),
     "report": ("返修单参数", "完成监制后自动生成的返修单：名称、页面图像与总览"),
-    "shortcut": ("快捷键与滚轮", "核心 / 问题类型快捷键，以及不按修饰键时的滚轮行为"),
+    "shortcut": (
+        "快捷键与滚轮",
+        "核心功能快捷键、问题类型快捷键方案，以及不按修饰键时的滚轮行为",
+    ),
 }
 
 #: 统一留白基线：控件右缘距窗口右缘、左侧标题/侧边栏/底部按钮的留白都取它
@@ -159,21 +171,33 @@ ROW_LABEL_GAP = 10
 
 
 class KeybindingsDialog(QDialog):
-    """快捷键设置子对话框：核心快捷键 + 问题类型快捷键 + 自定义批注键。
+    """核心功能快捷键设置子对话框（不再包含问题类型方案）。
 
     与主设置对话框配合：主对话框保存本实例，仅在主对话框 OK 时
     才把修改写回 Settings（保持「取消即放弃」语义）。
+
+    冲突校验同时检查：核心动作之间重复、核心动作与当前方案问题类型键位重复、
+    以及核心动作占用了官方方案保留的裸单键 ``1~6``（Q20/Q45/最新补充）。
     """
 
-    def __init__(self, settings: Settings, parent: Optional[QWidget] = None):
+    def __init__(
+        self,
+        settings: Settings,
+        issue_types: Optional[list[dict]] = None,
+        parent: Optional[QWidget] = None,
+    ):
         super().__init__(parent)
         self.setWindowTitle("设置快捷键")
-        self.resize(560, 560)
+        self.resize(560, 430)
+        self._issue_types = [
+            {"name": str(item.get("name", "")), "key": str(item.get("key", "") or "")}
+            for item in (issue_types or [])
+        ]
 
         layout = QVBoxLayout(self)
 
-        # ---- 核心快捷键 ----
-        core_group = QGroupBox("核心快捷键（点击后按键重新绑定）")
+        # ---- 核心功能快捷键 ----
+        core_group = QGroupBox("核心功能快捷键（点击后按键重新绑定）")
         core_layout = QVBoxLayout(core_group)
         self.core_table = QTableWidget(len(CORE_SHORTCUT_LABELS), 2)
         self.core_table.setHorizontalHeaderLabels(["功能", "快捷键"])
@@ -190,29 +214,13 @@ class KeybindingsDialog(QDialog):
         core_layout.addWidget(self.core_table)
         layout.addWidget(core_group)
 
-        # ---- 问题类型快捷键 ----
-        issue_group = QGroupBox("问题类型快捷键（点击后按键重新绑定）")
-        issue_layout = QVBoxLayout(issue_group)
-        self.issue_table = QTableWidget(len(settings.issue_types) + 1, 2)
-        self.issue_table.setHorizontalHeaderLabels(["问题类型", "快捷键"])
-        self.issue_table.verticalHeader().setVisible(False)
-        self.issue_table.horizontalHeader().setStretchLastSection(True)
-        self.issue_table.setColumnWidth(0, 300)
-        self._issue_edits: Dict[int, QKeySequenceEdit] = {}
-        for row, item in enumerate(settings.issue_types):
-            self.issue_table.setItem(row, 0, QTableWidgetItem(item["name"]))
-            edit = QKeySequenceEdit()
-            edit.setKeySequence(QKeySequence(item.get("key", "")))
-            self.issue_table.setCellWidget(row, 1, edit)
-            self._issue_edits[row] = edit
-        # 自定义批注快捷键行
-        last_row = len(settings.issue_types)
-        self.issue_table.setItem(last_row, 0, QTableWidgetItem("自定义批注"))
-        self.custom_key_edit = QKeySequenceEdit()
-        self.custom_key_edit.setKeySequence(QKeySequence(settings.custom_comment_key))
-        self.issue_table.setCellWidget(last_row, 1, self.custom_key_edit)
-        issue_layout.addWidget(self.issue_table)
-        layout.addWidget(issue_group)
+        hint = QLabel(
+            "问题类型快捷键属于「方案」，请在设置页的"
+            "「问题类型快捷键方案管理」中编辑。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color: {COLOR_TEXT_DIM};")
+        layout.addWidget(hint)
 
         # ---- 冲突提示（同一按键绑给多个动作时 Qt 会判定歧义，全都不触发）----
         self.conflict_label = QLabel("")
@@ -239,30 +247,27 @@ class KeybindingsDialog(QDialog):
         layout.addLayout(button_row)
 
         # 任一快捷键变化就即时重算冲突提示
-        for edit in list(self._core_edits.values()) + list(self._issue_edits.values()):
+        for edit in self._core_edits.values():
             edit.keySequenceChanged.connect(self._refresh_conflicts)
-        self.custom_key_edit.keySequenceChanged.connect(self._refresh_conflicts)
         self._refresh_conflicts()
 
     # -- 冲突检查 ----------------------------------------------------------
 
-    def conflicts(self) -> dict[str, list[tuple[str, str]]]:
-        """当前编辑框内容的重复快捷键（未保存也检查）。"""
-        keybindings: Dict[str, str] = {}
+    def preview_keybindings(self) -> Dict[str, str]:
+        """当前编辑框内容对应的核心功能快捷键（未保存也取）。"""
+        result: Dict[str, str] = {}
         for action, edit in self._core_edits.items():
             seq = edit.keySequence().toString()
-            keybindings[action] = seq or DEFAULT_KEYBINDINGS.get(action, "")
-        issue_types = [
-            {"name": str(self.issue_table.item(row, 0).text()),
-             "key": edit.keySequence().toString()}
-            for row, edit in self._issue_edits.items()
-            if self.issue_table.item(row, 0) is not None
-        ]
-        custom = (
-            self.custom_key_edit.keySequence().toString()
-            or DEFAULT_KEYBINDINGS["custom_comment"]
-        )
-        return shortcut_conflicts(keybindings, issue_types, custom)
+            result[action] = seq or DEFAULT_KEYBINDINGS.get(action, "")
+        return result
+
+    def conflicts(self) -> dict[str, list[tuple[str, str]]]:
+        """当前编辑框内容的重复快捷键（未保存也检查）。"""
+        return shortcut_conflicts(self.preview_keybindings(), self._issue_types)
+
+    def reserved(self) -> dict[str, list[str]]:
+        """核心快捷键里占用了官方方案保留键（裸 1~6）的动作。"""
+        return reserved_core_shortcuts(self.preview_keybindings())
 
     @staticmethod
     def _format_conflicts(conflicts: dict[str, list[tuple[str, str]]]) -> str:
@@ -274,25 +279,51 @@ class KeybindingsDialog(QDialog):
 
     def _refresh_conflicts(self) -> None:
         conflicts = self.conflicts()
-        if not conflicts:
+        reserved = self.reserved()
+        if not conflicts and not reserved:
             self.conflict_label.setVisible(False)
             self.conflict_label.setText("")
             return
-        self.conflict_label.setText(
-            "⚠ 快捷键冲突（同一按键绑了多个动作时，按下不会有任何反应，"
-            "请改绑其中一个）：\n" + self._format_conflicts(conflicts)
-        )
+        lines = []
+        if conflicts:
+            lines.append(
+                "⚠ 快捷键冲突（同一按键绑了多个动作时，按下不会有任何反应，"
+                "请改绑其中一个）：\n" + self._format_conflicts(conflicts)
+            )
+        if reserved:
+            who = "；".join(
+                f"{seq}　→　{' ／ '.join(labels)}"
+                for seq, labels in sorted(reserved.items())
+            )
+            lines.append(
+                "⚠ 核心功能快捷键不能使用官方方案保留的键 1~6：\n" + who
+            )
+        self.conflict_label.setText("\n\n".join(lines))
         self.conflict_label.setVisible(True)
 
     def accept(self) -> None:
         conflicts = self.conflicts()
-        if conflicts:
+        reserved = self.reserved()
+        if conflicts or reserved:
+            parts = []
+            if conflicts:
+                parts.append(
+                    "以下按键被绑定到了多个动作，保存后按下不会有任何反应：\n\n"
+                    + self._format_conflicts(conflicts)
+                )
+            if reserved:
+                who = "；".join(
+                    f"{seq}（{' ／ '.join(labels)}）"
+                    for seq, labels in sorted(reserved.items())
+                )
+                parts.append(
+                    "以下核心功能快捷键占用了官方方案保留键 1~6，"
+                    "请改绑后再保存：\n\n" + who
+                )
             QMessageBox.warning(
                 self,
                 "快捷键冲突",
-                "以下按键被绑定到了多个动作，保存后按下不会有任何反应：\n\n"
-                f"{self._format_conflicts(conflicts)}\n\n"
-                "请先改绑其中一个，再点「确定」。",
+                "\n\n".join(parts) + "\n\n请先处理以上问题，再点「确定」。",
             )
             self._refresh_conflicts()
             return
@@ -301,26 +332,12 @@ class KeybindingsDialog(QDialog):
     def _reset_defaults(self) -> None:
         for action, edit in self._core_edits.items():
             edit.setKeySequence(QKeySequence(DEFAULT_KEYBINDINGS.get(action, "")))
-        for row, edit in self._issue_edits.items():
-            if row < len(DEFAULT_ISSUE_TYPES):
-                edit.setKeySequence(QKeySequence(DEFAULT_ISSUE_TYPES[row].get("key", "")))
-        self.custom_key_edit.setKeySequence(QKeySequence(DEFAULT_KEYBINDINGS["custom_comment"]))
         self._refresh_conflicts()
 
     def apply_to(self, settings: Settings) -> None:
         for action, edit in self._core_edits.items():
             seq = edit.keySequence().toString()
             settings.keybindings[action] = seq if seq else DEFAULT_KEYBINDINGS.get(action, "")
-
-        for row, edit in self._issue_edits.items():
-            if row < len(settings.issue_types):
-                seq = edit.keySequence().toString()
-                settings.issue_types[row]["key"] = seq
-
-        settings.custom_comment_key = (
-            self.custom_key_edit.keySequence().toString()
-            or DEFAULT_KEYBINDINGS["custom_comment"]
-        )
 
 
 class SettingsRow(QWidget):
@@ -404,8 +421,10 @@ class SettingsDialog(QDialog):
     def __init__(
         self,
         settings: Settings,
+        scheme_store: Optional[IssueSchemeStore] = None,
         parent: Optional[QWidget] = None,
         intro: str = "",
+        persist_settings: Optional[Callable[[], None]] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("MangaProof 设置")
@@ -413,8 +432,23 @@ class SettingsDialog(QDialog):
         self.resize(*DEFAULT_DIALOG_SIZE)
         self.setMinimumSize(*MINIMUM_DIALOG_SIZE)
         self._settings = settings
+        if scheme_store is None:
+            # 仅用于独立构造（测试等）不污染真实程序目录的兜底：临时目录方案仓库。
+            # 生产路径由 MainWindow 传入与 settings.json 同目录的真实仓库。
+            self._temp_scheme_dir = tempfile.TemporaryDirectory(
+                prefix="mangaproof-schemes-"
+            )
+            scheme_store = IssueSchemeStore(
+                Path(self._temp_scheme_dir.name) / "issue_schemes"
+            )
+        else:
+            self._temp_scheme_dir = None
+        self._scheme_store = scheme_store
+        self._persist_settings = persist_settings
         self._kb_dialog: Optional[KeybindingsDialog] = None
         self._kb_reset_defaults = False
+        self._scheme_restore_defaults = False
+        self._scheme_store.refresh()
 
         #: 分类键（见模块级 PAGES）-> 页面控件 / 行容器 / 滚动区 / 表头部件
         self.page_widgets: Dict[str, QWidget] = {}
@@ -1038,19 +1072,193 @@ class SettingsDialog(QDialog):
         )
 
         self.kb_button = QPushButton("设置快捷键…")
-        self.kb_button.setToolTip("在独立窗口中设置核心快捷键与问题类型快捷键")
+        self.kb_button.setToolTip(
+            "在独立窗口中设置核心功能快捷键（含自定义批注）\n"
+            "问题类型快捷键请在下方「问题类型快捷键方案管理」中编辑"
+        )
         self.kb_button.clicked.connect(self._open_keybindings_dialog)
-        self._add_row(rows, "核心 / 问题类型快捷键：", self.kb_button)
+        self._add_row(rows, "核心功能快捷键：", self.kb_button)
+
+        self.scheme_combo = NoWheelComboBox()
+        self._reload_scheme_combo(preferred=self._settings.issue_scheme)
+        self.scheme_combo.setToolTip(
+            "当前使用的问题类型快捷键方案。\n"
+            "官方方案「问题大类」「常见问题」只读；自建方案可在「问题类型快捷键方案管理」中编辑。\n"
+            "选择结果在主设置点「确定」后生效；切换时若原待选类型在新方案中存在则保留，否则退出拖框。"
+        )
+        self._add_row(
+            rows, "问题类型快捷键方案选择：", self.scheme_combo, expand=True
+        )
+
+        self.scheme_manage_btn = QPushButton("管理方案…")
+        self.scheme_manage_btn.setToolTip(
+            "打开方案管理弹窗：新建、复制/另存为、重命名、删除自建方案，"
+            "编辑类型与快捷键；官方方案只读，可恢复到内置内容"
+        )
+        self.scheme_manage_btn.clicked.connect(self._open_scheme_manager)
+        self._add_row(rows, "问题类型快捷键方案管理：", self.scheme_manage_btn)
 
     # -- 快捷键子对话框 ----------------------------------------------------
 
+    def _effective_keybindings(self) -> Dict[str, str]:
+        """当前设置页“生效意图”的核心快捷键（含未提交的编辑）。"""
+        if self._kb_reset_defaults:
+            return dict(DEFAULT_KEYBINDINGS)
+        if self._kb_dialog is not None:
+            return self._kb_dialog.preview_keybindings()
+        return dict(self._settings.keybindings)
+
+    def _selected_scheme_name(self) -> str:
+        data = self.scheme_combo.currentData()
+        if isinstance(data, str) and data:
+            return data
+        return DEFAULT_SCHEME_NAME
+
+    def _selected_scheme_types(self) -> list[dict[str, str]]:
+        record = self._scheme_store.get(self._selected_scheme_name())
+        if record is None or not record.usable:
+            return []
+        return [dict(item) for item in record.types]
+
+    def _reload_scheme_combo(self, preferred: Optional[str] = None) -> None:
+        """重建方案下拉（只列可用方案；官方顺序固定、自建按名称排序由 store 保证）。"""
+        if not hasattr(self, "scheme_combo"):
+            return
+        current = preferred
+        if current is None:
+            data = self.scheme_combo.currentData()
+            current = data if isinstance(data, str) and data else None
+        if current is None:
+            current = self._settings.issue_scheme
+
+        self.scheme_combo.blockSignals(True)
+        try:
+            self.scheme_combo.clear()
+            usable = self._scheme_store.usable_records()
+            for record in usable:
+                self.scheme_combo.addItem(record.name, record.name)
+            idx = self.scheme_combo.findData(current) if current else -1
+            if idx < 0:
+                idx = self.scheme_combo.findData(DEFAULT_SCHEME_NAME)
+            if idx < 0 and self.scheme_combo.count() > 0:
+                idx = 0
+            self.scheme_combo.setCurrentIndex(idx)
+        finally:
+            self.scheme_combo.blockSignals(False)
+
     def _open_keybindings_dialog(self) -> None:
         # 主对话框已点过"恢复默认设置"时，子对话框以默认值为初值
-        src = Settings() if self._kb_reset_defaults else self._settings
-        dialog = KeybindingsDialog(src, self)
+        if self._kb_reset_defaults:
+            src = Settings()
+        elif self._kb_dialog is not None:
+            # 已接受过一次核心快捷键编辑：再次打开时显示未提交的新键位
+            src = copy.deepcopy(self._settings)
+            src.keybindings = self._kb_dialog.preview_keybindings()
+        else:
+            src = self._settings
+        dialog = KeybindingsDialog(src, self._selected_scheme_types(), self)
         if dialog.exec() == KeybindingsDialog.DialogCode.Accepted:
             self._kb_dialog = dialog
             self._kb_reset_defaults = False
+
+    def _open_scheme_manager(self) -> None:
+        """打开统一方案管理弹窗；其文件写入/重命名立即生效（Q13/Q29）。"""
+        self._scheme_store.refresh()
+        selected = self._selected_scheme_name()
+        active = self._settings.issue_scheme
+        dialog = SchemeManagerDialog(
+            self._scheme_store,
+            active_name=active,
+            selected_name=selected,
+            core_keybindings=self._effective_keybindings(),
+            parent=self,
+        )
+        if dialog.exec() != SchemeManagerDialog.DialogCode.Accepted:
+            self._reload_scheme_combo(preferred=selected)
+            return
+
+        # 重命名当前已生效方案：立即同步 settings.issue_scheme 并落盘（Q29a）
+        active_after = dialog.active_name_after
+        if active_after != self._settings.issue_scheme:
+            self._settings.issue_scheme = active_after
+            if self._persist_settings is not None:
+                self._persist_settings()
+
+        # 设置页下拉：重命名跟随；选中但非生效的方案被删除则退回生效方案（Q8）
+        mapped = dialog.rename_map.get(selected, selected)
+        if selected in dialog.deleted_names:
+            mapped = self._settings.issue_scheme
+        self._reload_scheme_combo(preferred=mapped)
+
+    # -- 确定时的完整校验 / 官方恢复 --------------------------------------
+
+    def conflicts(self) -> dict[str, list[tuple[str, str]]]:
+        """当前设置页将提交的核心键位与选中方案之间的冲突。"""
+        return shortcut_conflicts(
+            self._effective_keybindings(), self._selected_scheme_types()
+        )
+
+    def reserved_core_conflicts(self) -> dict[str, list[str]]:
+        return reserved_core_shortcuts(self._effective_keybindings())
+
+    @staticmethod
+    def _format_conflicts(conflicts: dict[str, list[tuple[str, str]]]) -> str:
+        return KeybindingsDialog._format_conflicts(conflicts)
+
+    def accept(self) -> None:
+        """主设置「确定」：先做最终双向校验，再执行标记的官方方案恢复。"""
+        # Q26c：点确定时重新从磁盘读取并校验目标方案（外部可能刚改坏/删除文件）
+        self._scheme_store.refresh()
+        record = self._scheme_store.get(self._selected_scheme_name())
+        if record is None or not record.usable:
+            QMessageBox.warning(
+                self,
+                "问题类型方案不可用",
+                "当前选择的问题类型方案不可用（可能文件已损坏或缺失）。\n"
+                "请重新选择方案或打开方案管理处理后再确定。",
+            )
+            self._reload_scheme_combo(preferred=self._settings.issue_scheme)
+            return
+
+        reserved = self.reserved_core_conflicts()
+        conflicts = self.conflicts()
+        if reserved or conflicts:
+            parts = []
+            if reserved:
+                who = "；".join(
+                    f"{seq}（{' ／ '.join(labels)}）"
+                    for seq, labels in sorted(reserved.items())
+                )
+                parts.append(
+                    "核心功能快捷键不能使用官方方案保留键 1~6：\n" + who
+                )
+            if conflicts:
+                parts.append(
+                    "核心功能快捷键与问题类型方案「"
+                    f"{record.name}」的键位冲突：\n"
+                    + self._format_conflicts(conflicts)
+                )
+            QMessageBox.warning(
+                self,
+                "快捷键冲突",
+                "\n\n".join(parts)
+                + "\n\n请先改绑相关快捷键或选择其他方案，再点「确定」。",
+            )
+            return
+
+        if self._scheme_restore_defaults:
+            try:
+                self._scheme_store.restore_official()
+            except SchemeWriteError as exc:
+                QMessageBox.warning(
+                    self,
+                    "恢复默认设置",
+                    f"恢复两套官方方案文件失败：\n{exc}\n\n本次设置未保存。",
+                )
+                return
+            self._reload_scheme_combo(preferred=self._selected_scheme_name())
+
+        super().accept()
 
     # -- 自动对比联动 ------------------------------------------------------
 
@@ -1153,6 +1361,9 @@ class SettingsDialog(QDialog):
         # 快捷键同样复位：记录"应用默认"意图，OK 时写回默认值
         self._kb_dialog = None
         self._kb_reset_defaults = True
+        # 问题类型方案：控件选回默认官方方案；官方文件覆盖恢复只在 OK 时执行
+        self._scheme_restore_defaults = True
+        self._reload_scheme_combo(preferred=DEFAULT_SCHEME_NAME)
 
     def apply_to(self, settings: Settings) -> None:
         """把**所有分类**的当前控件值写回 settings（只在「确定」时调用）。
@@ -1191,12 +1402,9 @@ class SettingsDialog(QDialog):
         )
         if self.ui_scale_combo is not None:   # 仅 Android 存在
             settings.ui_scale = float(self.ui_scale_combo.currentData())
+        settings.issue_scheme = self._selected_scheme_name()
 
         if self._kb_reset_defaults:
             settings.keybindings = dict(DEFAULT_KEYBINDINGS)
-            for i, item in enumerate(settings.issue_types):
-                if i < len(DEFAULT_ISSUE_TYPES):
-                    item["key"] = DEFAULT_ISSUE_TYPES[i]["key"]
-            settings.custom_comment_key = DEFAULT_KEYBINDINGS["custom_comment"]
         elif self._kb_dialog is not None:
             self._kb_dialog.apply_to(settings)

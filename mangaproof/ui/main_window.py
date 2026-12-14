@@ -41,6 +41,7 @@ from mangaproof.camera.centering import (
 from mangaproof.camera.zoom import resolve_display_ratio
 from mangaproof.compare.controller import BG_ONLY, ORIGINAL, CompareController, hz_to_interval_ms
 from mangaproof.config.recent import RecentManager
+from mangaproof.config.issue_schemes import IssueSchemeStore
 from mangaproof.config.settings import (
     DISPLAY_RATIOS,
     Settings,
@@ -162,6 +163,11 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings_manager = settings_manager
         self.settings: Settings = settings_manager.settings
+        # 问题类型方案仓库：与 settings.json 同目录的 issue_schemes/。
+        # 构造即刷新：保证两套官方文件存在、加载/恢复/校验全部方案（Q38/Q39/Q40）。
+        self.scheme_store = IssueSchemeStore(settings_manager.scheme_dir)
+        # 当前方案可用性解析（不可用/冲突回退默认官方方案；Q26b/Q45/Q49）
+        self.settings.issue_scheme = self._resolve_active_scheme()
         # 最近打开记录：独立 recent.json（与 settings.json 同目录，见 config/recent.py）
         self.recent_manager = RecentManager(
             settings_manager.recent_path,
@@ -803,6 +809,45 @@ class MainWindow(QMainWindow):
         self.action_redraw.setText(f"红框模式 ({d(kb.get('redraw_mode', 'R'))})")
         self._update_compare_action_text()
 
+    # -- 问题类型方案（当前方案读取 / 回退解析） ---------------------------
+
+    def _active_scheme_types(self) -> List[dict]:
+        """当前方案的类型列表（顺序即问题弹窗下拉顺序）。"""
+        record = self.scheme_store.get(self.settings.issue_scheme)
+        if record is None or not record.usable:
+            return []
+        return [dict(item) for item in record.types]
+
+    def _issue_type_names(self) -> List[str]:
+        return [str(item.get("name", "")) for item in self._active_scheme_types()]
+
+    def _issue_key_map(self) -> dict:
+        return {
+            str(item.get("name", "")): str(item.get("key", "") or "")
+            for item in self._active_scheme_types()
+        }
+
+    def _scheme_has_core_conflict(self, record) -> bool:
+        """方案与当前核心快捷键是否存在冲突（只看涉及问题类型的冲突条目）。"""
+        conflicts = shortcut_conflicts(self.settings.keybindings, record.types)
+        return any(
+            any(kind == "问题类型" for kind, _label in names)
+            for names in conflicts.values()
+        )
+
+    def _resolve_active_scheme(self) -> str:
+        """解析可用的当前方案（Q26b/Q45/Q49）：不可用/冲突回退默认官方方案。"""
+        requested = self.settings.issue_scheme
+        resolved = self.scheme_store.resolve_active(
+            requested, self._scheme_has_core_conflict
+        )
+        if resolved != requested:
+            log.warning(
+                "当前问题类型方案「%s」不可用或与核心快捷键冲突，回退为「%s」",
+                requested, resolved,
+            )
+        return resolved
+
     # ================================================================= 快捷键
 
     def _rebuild_shortcuts(self) -> None:
@@ -857,8 +902,8 @@ class MainWindow(QMainWindow):
         bind(kb.get("close_task", "Ctrl+W"), self.close_task)
         bind(kb.get("generate_report", "Ctrl+R"), self.generate_report_dialog)
 
-        # 问题类型快捷键（需求 §35）：文本输入框聚焦时不触发
-        for item in self.settings.issue_types:
+        # 问题类型快捷键：来自当前方案；文本输入框聚焦时不触发
+        for item in self._active_scheme_types():
             key = item.get("key", "")
             name = item["name"]
             if key:
@@ -872,8 +917,7 @@ class MainWindow(QMainWindow):
         """该序列撞车的动作名（用于提示），无冲突返回空串。"""
         conflicts = shortcut_conflicts(
             self.settings.keybindings,
-            self.settings.issue_types,
-            self.settings.custom_comment_key,
+            self._active_scheme_types(),
         )
         names = conflicts.get(normalize_key(seq))
         if not names:
@@ -895,8 +939,7 @@ class MainWindow(QMainWindow):
         """启动/改绑后检查一遍冲突，冲突则提示（不静默失效）。"""
         conflicts = shortcut_conflicts(
             self.settings.keybindings,
-            self.settings.issue_types,
-            self.settings.custom_comment_key,
+            self._active_scheme_types(),
         )
         if not conflicts:
             return
@@ -919,11 +962,11 @@ class MainWindow(QMainWindow):
             "fail": d(kb.get("fail_layer", "/")),
             "redraw": d(kb.get("redraw_mode", "R")),
             "auto_box": d(kb.get("auto_box", "A")),
-            "custom": d(self.settings.custom_comment_key or "Ctrl+Return"),
+            "custom": d(kb.get("custom_comment", "Ctrl+Return")),
             "cancel": d(kb.get("cancel_operation", "Esc")),
         }
-        tips = ["问题类型快捷键（在设置中可重绑定）："]
-        for item in self.settings.issue_types:
+        tips = [f"问题类型快捷键（方案：{self.settings.issue_scheme}）："]
+        for item in self._active_scheme_types():
             key = item.get("key", "")
             if key:
                 tips.append(f"{key}　{item['name']}")
@@ -2300,12 +2343,12 @@ class MainWindow(QMainWindow):
         self, issue_type: str, x: float, y: float, w: float, h: float, auto: bool = False
     ) -> None:
         dialog = IssueDialog(
-            self.settings.issue_type_names(),
+            self._issue_type_names(),
             self,
             default_type=issue_type,
             rect=(x, y, w, h),
             title=f"添加问题：{issue_type}",
-            type_keys=self.settings.issue_key_map(),
+            type_keys=self._issue_key_map(),
             auto_pick=auto,
         )
         if dialog.exec() == IssueDialog.DialogCode.Accepted:
@@ -2324,10 +2367,10 @@ class MainWindow(QMainWindow):
         """
         self._compare.interrupt()
         dialog = IssueDialog(
-            self.settings.issue_type_names(),
+            self._issue_type_names(),
             self,
             rect=(x, y, w, h),
-            type_keys=self.settings.issue_key_map(),
+            type_keys=self._issue_key_map(),
             auto_pick=auto,
         )
         if dialog.exec() == IssueDialog.DialogCode.Accepted:
@@ -2430,9 +2473,9 @@ class MainWindow(QMainWindow):
             return
         self._compare.interrupt()
         dialog = IssueDialog(
-            self.settings.issue_type_names(), self, default_type="其他",
+            self._issue_type_names(), self, default_type="其它",
             title="自定义批注",
-            type_keys=self.settings.issue_key_map(),
+            type_keys=self._issue_key_map(),
         )
         if dialog.exec() == IssueDialog.DialogCode.Accepted:
             self._commit_new_issue(*dialog.result_values(), rect=(0, 0, 0, 0))
@@ -2505,8 +2548,8 @@ class MainWindow(QMainWindow):
         if issue is None:
             return
         dialog = IssueDialog(
-            self.settings.issue_type_names(), self, issue=issue, title="编辑问题",
-            type_keys=self.settings.issue_key_map(),
+            self._issue_type_names(), self, issue=issue, title="编辑问题",
+            type_keys=self._issue_key_map(),
         )
         if dialog.exec() == IssueDialog.DialogCode.Accepted:
             issue_type, comment = dialog.result_values()
@@ -2941,14 +2984,38 @@ class MainWindow(QMainWindow):
 
     # ================================================================= 设置
 
+    def _refresh_scheme_state(self) -> None:
+        """重新读取方案目录并解析当前方案（不负责重建快捷键）。"""
+        self.scheme_store.refresh()
+        resolved = self._resolve_active_scheme()
+        self.settings.issue_scheme = resolved
+
+    def _handle_pending_after_scheme_change(self) -> None:
+        """Q47：切换方案后，待选类型仍存在则保留，否则清空并退出拖框。"""
+        pending = self.viewer.pending_type
+        if pending is None:
+            return
+        if pending not in self._issue_type_names():
+            self.viewer.cancel_pending()
+            self.issue_panel.set_hint("")
+
     def open_settings_dialog(self, intro: str = "") -> None:
-        dialog = SettingsDialog(self.settings, self, intro=intro)
-        if dialog.exec() == SettingsDialog.DialogCode.Accepted:
+        dialog = SettingsDialog(
+            self.settings,
+            self.scheme_store,
+            self,
+            intro=intro,
+            persist_settings=self._save_settings,
+        )
+        accepted = dialog.exec() == SettingsDialog.DialogCode.Accepted
+        if accepted:
             old_form = self.settings.compare_form
             old_position_mode = self.settings.position_mode
             old_auto_locate = self.settings.auto_locate
             dialog.apply_to(self.settings)
+            self._refresh_scheme_state()
             self._save_settings()
+            self._handle_pending_after_scheme_change()
             self._rebuild_shortcuts()
             self._apply_compare_settings()
             self._apply_memory_policy()   # 内存策略档位热应用
@@ -2993,6 +3060,12 @@ class MainWindow(QMainWindow):
                 daemon=True,
             ).start()
             self._notify_ui_scale_restart_needed()
+        else:
+            # 方案管理弹窗的文件写入/重命名即时生效（即使主设置取消，Q13/Q29）：
+            # 重新读方案文件并刷新运行期快捷键与提示（不改变用户其他设置）。
+            self._refresh_scheme_state()
+            self._handle_pending_after_scheme_change()
+            self._rebuild_shortcuts()
 
     def _on_position_mode_changed(self, old_mode: str) -> None:
         """「图层定位依据」热切换：刷新蓝框/视图，并重新排预加载队列。

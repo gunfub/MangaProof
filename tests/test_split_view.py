@@ -401,7 +401,7 @@ def test_open_settings_form_change_repositions():
     class _FakeDialog:
         DialogCode = QDialog.DialogCode
 
-        def __init__(self, settings, parent=None, intro=""):
+        def __init__(self, settings, *args, **kwargs):
             self._settings = settings
 
         def exec(self):  # noqa: A003 - 与 QDialog 接口一致

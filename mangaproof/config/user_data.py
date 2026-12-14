@@ -11,6 +11,7 @@
         {"path": "settings.json", "type": "file"},
         {"path": "recent.json", "type": "file"},
         {"path": "logs", "type": "directory"},
+        {"path": "issue_schemes", "type": "directory"},
     )
 
 维护原则（需求 §48）：
@@ -40,6 +41,7 @@ USER_DATA_RULES: tuple[dict[str, str], ...] = (
     {"path": "settings.json", "type": TYPE_FILE},
     {"path": "recent.json", "type": TYPE_FILE},
     {"path": "logs", "type": TYPE_DIRECTORY},
+    {"path": "issue_schemes", "type": TYPE_DIRECTORY},
 )
 
 _VALID_TYPES = frozenset({TYPE_FILE, TYPE_DIRECTORY})

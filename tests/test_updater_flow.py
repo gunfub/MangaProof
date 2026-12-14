@@ -140,6 +140,9 @@ def test_success_path_replaces_installs_data_and_cleans_up(tmp_path: Path):
     assert (env.install / "settings.json").read_text(encoding="utf-8") == sup.USER_SETTINGS
     assert (env.install / "recent.json").read_text(encoding="utf-8") == sup.USER_RECENT
     assert (env.install / "logs" / "app.log").read_text(encoding="utf-8") == sup.USER_LOG
+    assert (
+        env.install / "issue_schemes" / "常见问题.json"
+    ).read_text(encoding="utf-8") == sup.USER_SCHEME
 
     # 新版确实收到了契约参数并写对了 marker（witness 是脚本复制的副本）
     witness = json.loads(env.witness.read_text(encoding="utf-8"))
@@ -239,6 +242,9 @@ def test_new_version_exits_without_marker_rolls_back(tmp_path: Path):
     assert (env.install / "settings.json").read_text(encoding="utf-8") == sup.USER_SETTINGS
     assert (env.install / "recent.json").read_text(encoding="utf-8") == sup.USER_RECENT
     assert (env.install / "logs" / "app.log").read_text(encoding="utf-8") == sup.USER_LOG
+    assert (
+        env.install / "issue_schemes" / "常见问题.json"
+    ).read_text(encoding="utf-8") == sup.USER_SCHEME
     assert not rollback.old_dir_for(env.install).exists(), "回滚后不能留下 .old"
 
     # 状态文件如实记录失败与回滚原因（需求 §77）

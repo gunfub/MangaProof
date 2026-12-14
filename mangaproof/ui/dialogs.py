@@ -84,7 +84,14 @@ class IssueDialog(QDialog):
             for name, k in (type_keys or {}).items()
             if str(k).strip()
         }
-        self._type_preselected = default_type is not None and default_type in issue_types
+        # 编辑旧问题时，问题里保存的类型可能已不在当前方案中（旧版 21 类已废弃）。
+        # 这里临时把旧类型追加进下拉并保留原值，避免确认后被悄然改成第一项（Q16）。
+        self._issue_types: List[str] = list(issue_types)
+        if issue is not None and issue.type and issue.type not in self._issue_types:
+            self._issue_types.append(issue.type)
+        self._type_preselected = (
+            default_type is not None and default_type in self._issue_types
+        )
 
         layout = QVBoxLayout(self)
         form = QFormLayout()
@@ -93,10 +100,10 @@ class IssueDialog(QDialog):
         # 下拉项显示「快捷键 类型名」（问题类型快捷键直接对应，键盘流不必记忆）；
         # 真实类型名放在 userData 里，取用一律走 currentData()。
         key_of = {name: key for key, name in self._type_keys.items()}
-        for name in issue_types:
+        for name in self._issue_types:
             key = key_of.get(name, "")
             self.type_combo.addItem(f"{key}　{name}" if key else name, name)
-        if default_type is not None and default_type in issue_types:
+        if default_type is not None and default_type in self._issue_types:
             self.type_combo.setCurrentIndex(self.type_combo.findData(default_type))
 
         self.comment_edit = _CommentEdit()
@@ -106,7 +113,7 @@ class IssueDialog(QDialog):
         self.comment_edit.submitted.connect(self.accept)
 
         if issue is not None:
-            if issue.type in issue_types:
+            if issue.type in self._issue_types:
                 self.type_combo.setCurrentIndex(self.type_combo.findData(issue.type))
             self.comment_edit.setPlainText(issue.comment)
             if rect is None:

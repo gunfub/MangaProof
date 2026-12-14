@@ -209,7 +209,7 @@ class IssuePanel(QWidget):
         self.continuous_btn.setToolTip(
             "连续标注：开启后标完一个问题仍保持拖框模式，可接着标下一个；\n"
             "关闭（默认）时标完一个问题自动退出拖框模式。\n"
-            "对「红框模式」与问题类型快捷键（1~0、Q~D…）都生效。\n"
+            "对「红框模式」与当前方案的问题类型快捷键都生效。\n"
             f"当前：{'开启' if on else '关闭'}"
         )
 
@@ -230,7 +230,7 @@ class IssuePanel(QWidget):
         """动态显示当前绑定的快捷键（需求 §30）。
 
         bindings: {"pass", "fail", "redraw", "custom", "cancel"} 快捷键文案；
-        issue_type_tips: 问题类型快捷键清单（显示在拖框按钮 tooltip）。
+        issue_type_tips: 当前方案的问题类型快捷键清单（显示在拖框按钮 tooltip）。
         """
         self.pass_btn.setText(f"✓ 通过 ({bindings.get('pass', 'Enter')})")
         self.pass_btn.setToolTip(f"标记当前图层通过　快捷键：{bindings.get('pass', 'Enter')}")

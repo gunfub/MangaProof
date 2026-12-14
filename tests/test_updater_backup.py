@@ -39,11 +39,15 @@ def test_backup_copies_whitelist_only(tmp_path: Path):
     assert (install / "settings.json").is_file()
     assert (install / "recent.json").is_file()
     assert (install / "logs" / "app.log").is_file()
+    assert (install / "issue_schemes" / "常见问题.json").is_file()
 
     # 白名单内容原样出现在备份目录里
     assert (backup_dir / "settings.json").read_text(encoding="utf-8") == sup.USER_SETTINGS
     assert (backup_dir / "recent.json").read_text(encoding="utf-8") == sup.USER_RECENT
     assert (backup_dir / "logs" / "app.log").read_text(encoding="utf-8") == sup.USER_LOG
+    assert (
+        backup_dir / "issue_schemes" / "常见问题.json"
+    ).read_text(encoding="utf-8") == sup.USER_SCHEME
 
     # 非白名单文件不备份
     assert not (backup_dir / "not-user-data.bin").exists()
@@ -52,7 +56,9 @@ def test_backup_copies_whitelist_only(tmp_path: Path):
     # 目录本身也是一条条目（空 logs/ 也能被恢复）
     assert "logs" in report.items
     assert "settings.json" in report.items
-    assert report.copied == len(report.items) == 4  # settings/recent/logs 目录/logs/app.log
+    assert "issue_schemes" in report.items
+    # settings/recent/logs 目录/logs/app.log/issue_schemes 目录/常见问题.json
+    assert report.copied == len(report.items) == 6
 
     # UI 必须能显示具体文件（调研报告 §11.4）
     assert "logs/app.log" in items
@@ -64,7 +70,9 @@ def test_backup_skips_missing_entries_without_failing(tmp_path: Path):
     install = sup.make_install_dir(tmp_path, with_user_data=False)
     report = backup.backup_user_data(install, tmp_path / "backup")
     assert report.copied == 0
-    assert set(report.skipped) == {"settings.json", "recent.json", "logs"}
+    assert set(report.skipped) == {
+        "settings.json", "recent.json", "logs", "issue_schemes",
+    }
 
 
 def _snapshot(root: Path) -> dict[str, bytes]:
@@ -102,6 +110,9 @@ def test_restore_recreates_data_and_is_idempotent(tmp_path: Path):
     assert (fresh / "settings.json").read_text(encoding="utf-8") == sup.USER_SETTINGS
     assert (fresh / "recent.json").read_text(encoding="utf-8") == sup.USER_RECENT
     assert (fresh / "logs" / "app.log").read_text(encoding="utf-8") == sup.USER_LOG
+    assert (
+        fresh / "issue_schemes" / "常见问题.json"
+    ).read_text(encoding="utf-8") == sup.USER_SCHEME
     assert (fresh / "unrelated.txt").read_text(encoding="utf-8") == "keep me"
     assert not list(fresh.rglob("*.tmp"))
 
@@ -132,6 +143,7 @@ def test_plan_copy_matches_whitelist_order(tmp_path: Path):
     assert not missing
     assert [e.rel for e in entries[:3]] == ["settings.json", "recent.json", "logs"]
     assert "logs/app.log" in [e.rel for e in entries]
+    assert "issue_schemes/常见问题.json" in [e.rel for e in entries]
 
 
 def test_remove_backup_dir(tmp_path: Path):

@@ -13,6 +13,7 @@ settings.json
 recent.json
 recent.json.tmp
 logs/
+issue_schemes/
 *.mangaproof.json
 *.mangaproof.json.tmp
 *.mangaproof.json.bak-*

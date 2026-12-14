@@ -30,9 +30,10 @@ from mangaproof.config.user_data import (  # noqa: E402
 
 
 def test_current_whitelist_matches_requirement():
-    """需求 §47 规定当前白名单就是这三项。"""
-    assert relative_paths() == ("settings.json", "recent.json", "logs")
+    """当前白名单：settings/recent/logs + 问题类型方案目录（升级备份 Q22）。"""
+    assert relative_paths() == ("settings.json", "recent.json", "logs", "issue_schemes")
     assert rule_for("logs")["type"] == TYPE_DIRECTORY
+    assert rule_for("issue_schemes")["type"] == TYPE_DIRECTORY
     assert rule_for("settings.json")["type"] == TYPE_FILE
 
 
@@ -48,11 +49,13 @@ def test_whitelist_paths_exist_in_the_app_dir_convention():
     assert paths.settings_path() == app_dir / "settings.json"
     assert paths.recent_paths_path() == app_dir / "recent.json"
     assert paths.logs_dir() == app_dir / "logs"
+    assert paths.issue_schemes_dir() == app_dir / "issue_schemes"
     for rel in relative_paths():
         assert (app_dir / rel) in (
             paths.settings_path(),
             paths.recent_paths_path(),
             paths.logs_dir(),
+            paths.issue_schemes_dir(),
         ), rel
 
 

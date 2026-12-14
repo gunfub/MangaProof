@@ -311,6 +311,7 @@ def launcher_extra(real_main: bytes) -> list["ArchiveEntry"]:
 USER_SETTINGS = '{"lang": "zh-CN", "theme": "dark"}'
 USER_RECENT = '["/tmp/a.mangaproof.json"]'
 USER_LOG = "2026-09-22 10:00:00 INFO 启动\n"
+USER_SCHEME = '{"schema_version": 1, "types": [{"name": "其它", "key": ""}]}'
 
 
 def install_dir_name(platform: str) -> str:
@@ -358,6 +359,10 @@ def make_install_dir(
         (install / "recent.json").write_text(USER_RECENT, encoding="utf-8")
         (install / "logs").mkdir(parents=True, exist_ok=True)
         (install / "logs" / "app.log").write_text(USER_LOG, encoding="utf-8")
+        (install / "issue_schemes").mkdir(parents=True, exist_ok=True)
+        (install / "issue_schemes" / "常见问题.json").write_text(
+            USER_SCHEME, encoding="utf-8"
+        )
         (install / "not-user-data.bin").write_bytes(b"do not copy\n")
     return install
 

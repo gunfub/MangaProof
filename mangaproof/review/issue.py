@@ -62,7 +62,7 @@ class Issue:
             file=str(raw.get("file", "")),
             layer_id=str(raw.get("layer_id", "")),
             layer_name=str(raw.get("layer_name", "")),
-            type=str(raw.get("type") or "其他"),
+            type=str(raw.get("type") or "其它"),
             comment=str(raw.get("comment") or ""),
             rect=rect,
         )

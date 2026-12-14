@@ -27,6 +27,10 @@ from mangaproof.camera.centering import (
     POSITION_VISUAL,
 )
 from mangaproof.config import paths
+from mangaproof.config.issue_schemes import (
+    DEFAULT_SCHEME_NAME,
+    OFFICIAL_SCHEME_KEYS,
+)
 from mangaproof.poprako import API_BASE_URL as _POPRAKO_API_BASE_URL
 from mangaproof.utils.platform import is_android_strict
 
@@ -77,70 +81,6 @@ CORE_SHORTCUT_LABELS: dict[str, str] = {
     "auto_box": "自动框选当前图层",
 }
 
-# 预制问题类型（需求 §34）及其默认快捷键（需求 §35，均可配置）
-#
-# 键位分配：数字行 1~9、0 给最常用的前 10 类（文字外观类问题集中在 1~6），
-# 接着走字母上排 Q W E _ T Y U I O P（R 让给核心快捷键「红框模式」，
-# 否则两者同绑 R 会被 Qt 判为歧义快捷键而**两个都不触发**），
-# 最后两类用主行的 S、D 补足。
-DEFAULT_ISSUE_TYPES: list[dict[str, str]] = [
-    {"name": "居中错误", "key": "1"},
-    {"name": "字体选择错误", "key": "2"},
-    {"name": "字体字重错误", "key": "3"},
-    {"name": "文字描边粗细错误", "key": "4"},
-    {"name": "文字颜色错误", "key": "5"},
-    {"name": "字号错误", "key": "6"},
-    {"name": "文字位置错误", "key": "7"},
-    {"name": "文字间距错误", "key": "8"},
-    {"name": "气泡处理错误", "key": "9"},
-    {"name": "原文字擦除错误", "key": "0"},
-    {"name": "背景擦除错误", "key": "Q"},
-    {"name": "网点对齐错误", "key": "W"},
-    {"name": "网点残留", "key": "E"},
-    {"name": "修图瑕疵", "key": "T"},
-    {"name": "漏翻", "key": "Y"},
-    {"name": "漏字", "key": "U"},
-    {"name": "错字", "key": "I"},
-    {"name": "翻译错误", "key": "O"},
-    {"name": "排版错误", "key": "P"},
-    {"name": "文字溢出", "key": "S"},
-    {"name": "其他", "key": "D"},
-]
-
-# 问题类型表版本：默认键位表变更时 +1，载入旧 settings.json 时据此一次性升级
-# （见 SettingsManager._migrate_issue_types）。v2：新增「文字描边粗细错误」
-# 「文字颜色错误」并整体重排键位 + 下拉栏显示快捷键。
-ISSUE_TYPES_VERSION = 2
-
-# v1（旧版）默认键位表：用于判断用户是否改过某个类型的键位——
-# 与旧默认值相同的（没动过）跟随新表，用户自己改过的保持不动。
-_LEGACY_ISSUE_KEYS: dict[str, str] = {
-    "居中错误": "1",
-    "字体选择错误": "2",
-    "字体字重错误": "3",
-    "字号错误": "4",
-    "文字位置错误": "5",
-    "文字间距错误": "6",
-    "气泡处理错误": "7",
-    "原文字擦除错误": "8",
-    "背景擦除错误": "9",
-    "网点对齐错误": "0",
-    "网点残留": "Q",
-    "修图瑕疵": "W",
-    "漏翻": "E",
-    "漏字": "R",   # v1 与「红框模式 R」撞车，v2 起为 U
-    "错字": "T",
-    "翻译错误": "Y",
-    "排版错误": "U",
-    "文字溢出": "I",
-    "其他": "O",
-}
-
-# 旧版本默认值：漏字 = R 与「红框模式」= R 撞车（Qt 歧义 → 两个都失效）。
-# 载入旧 settings.json 时按此表自动让位，见 SettingsManager._heal_shortcut_conflicts。
-_LEGACY_DUPLICATE_ISSUE_KEYS: dict[str, str] = {"漏字": "P"}
-
-
 def normalize_key(seq: str) -> str:
     """快捷键序列归一化（仅用于比较是否撞车，不改变实际绑定值）。"""
     return "".join(str(seq).split()).upper()
@@ -149,14 +89,11 @@ def normalize_key(seq: str) -> str:
 def shortcut_entries(
     keybindings: dict[str, str],
     issue_types: list[dict[str, str]],
-    custom_comment_key: str = "",
 ) -> list[tuple[str, str, str]]:
     """全部快捷键绑定 → [(序列, 分类, 名称)]（跳过空绑定）。"""
     entries: list[tuple[str, str, str]] = []
     for action, label in CORE_SHORTCUT_LABELS.items():
         seq = keybindings.get(action, DEFAULT_KEYBINDINGS.get(action, ""))
-        if action == "custom_comment" and custom_comment_key:
-            seq = custom_comment_key
         if seq:
             entries.append((str(seq), "核心快捷键", label))
     for item in issue_types:
@@ -169,7 +106,6 @@ def shortcut_entries(
 def shortcut_conflicts(
     keybindings: dict[str, str],
     issue_types: list[dict[str, str]],
-    custom_comment_key: str = "",
 ) -> dict[str, list[tuple[str, str]]]:
     """找出重复绑定的快捷键 → {序列: [(分类, 名称), ...]}。
 
@@ -179,9 +115,26 @@ def shortcut_conflicts(
     运行时也会提示具体是哪两个动作撞车。
     """
     groups: dict[str, list[tuple[str, str]]] = {}
-    for seq, kind, label in shortcut_entries(keybindings, issue_types, custom_comment_key):
+    for seq, kind, label in shortcut_entries(keybindings, issue_types):
         groups.setdefault(normalize_key(seq), []).append((kind, label))
     return {seq: names for seq, names in groups.items() if len(names) > 1}
+
+
+def reserved_core_shortcuts(
+    keybindings: dict[str, str],
+) -> dict[str, list[str]]:
+    """核心功能快捷键中占用了官方方案保留键（裸 1~6）的动作。
+
+    返回 ``{归一化键: [核心动作中文名, ...]}``；这些键恰是两套官方方案使用的
+    类型快捷键，禁止绑定到核心功能，以保证回退到官方默认方案时无歧义。
+    """
+    result: dict[str, list[str]] = {}
+    for action, label in CORE_SHORTCUT_LABELS.items():
+        seq = str(keybindings.get(action, DEFAULT_KEYBINDINGS.get(action, "")) or "")
+        normalized = normalize_key(seq)
+        if normalized and normalized in OFFICIAL_SCHEME_KEYS:
+            result.setdefault(normalized, []).append(label)
+    return result
 
 DISPLAY_RATIOS: list[float] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
 DEFAULT_DISPLAY_RATIO = 0.6
@@ -896,10 +849,8 @@ class Settings:
     report_show_options: bool = True
     hide_console: bool = True   # 打包产物隐藏控制台（直接运行 py 时始终显示）
     keybindings: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_KEYBINDINGS))
-    issue_types: list[dict[str, str]] = field(
-        default_factory=lambda: [dict(t) for t in DEFAULT_ISSUE_TYPES]
-    )
-    custom_comment_key: str = "Ctrl+Return"
+    # 当前问题类型快捷键方案名（全局设置；方案文件见 config/issue_schemes.py）
+    issue_scheme: str = DEFAULT_SCHEME_NAME
     # 内存回收策略：aggressive（激进）/ balanced（平衡）/ relaxed（宽松）
     memory_policy: str = DEFAULT_MEMORY_POLICY
     # 界面缩放（**Android 专有**，桌面端恒 1.0；改后需重启应用生效）
@@ -911,81 +862,8 @@ class Settings:
 
     # -- 派生查询 ----------------------------------------------------------
 
-    def issue_key_map(self) -> dict[str, str]:
-        """问题类型名 -> 快捷键。"""
-        return {t["name"]: t.get("key", "") for t in self.issue_types}
-
-    def issue_type_names(self) -> list[str]:
-        return [t["name"] for t in self.issue_types]
-
-    def key_for_issue(self, name: str) -> str:
-        return self.issue_key_map().get(name, "")
-
     def binding(self, action: str) -> str:
         return self.keybindings.get(action, DEFAULT_KEYBINDINGS.get(action, ""))
-
-    def shortcut_conflicts(self) -> dict[str, list[tuple[str, str]]]:
-        """当前配置里的重复快捷键，见模块级 shortcut_conflicts()。"""
-        return shortcut_conflicts(
-            self.keybindings, self.issue_types, self.custom_comment_key
-        )
-
-    def _heal_shortcut_conflicts(self) -> None:
-        """把已知的历史撞车配置自动让位（旧版「漏字」与「红框模式」同绑 R）。
-
-        只在旧默认值原样保留时生效：用户若已自行改绑任一侧，说明他有明确
-        意图，不动。不修的话 Qt 判定歧义，两个动作都按不出来。
-        """
-        for item in self.issue_types:
-            replacement = _LEGACY_DUPLICATE_ISSUE_KEYS.get(item.get("name", ""))
-            if not replacement or not item.get("key"):
-                continue
-            if normalize_key(item["key"]) != "R":
-                continue
-            if normalize_key(self.binding("redraw_mode")) != "R":
-                continue
-            log.info("快捷键修复：问题类型「%s」R → %s（与红框模式撞车）",
-                     item["name"], replacement)
-            item["key"] = replacement
-
-    def _migrate_issue_types(self, stored_version: int) -> None:
-        """旧版问题类型表 → 新版默认键位（用户自己改过的键位保持不动）。
-
-        - 键位仍是旧默认值的类型：跟随新表（如「漏字」R → U）；
-        - 新版新增的类型：按默认位置插入，键位若被用户自定键占用则先留空；
-        - 用户自己改过的键位、以及自建的类型：原样保留（自建的排在末尾）。
-        """
-        if stored_version >= ISSUE_TYPES_VERSION:
-            return
-        new_keys = {t["name"]: t["key"] for t in DEFAULT_ISSUE_TYPES}
-        for item in self.issue_types:
-            name = item.get("name", "")
-            key = item.get("key", "")
-            old_default = _LEGACY_ISSUE_KEYS.get(name)
-            if old_default and normalize_key(key) == normalize_key(old_default):
-                item["key"] = new_keys.get(name, key)
-
-        current = {item["name"]: item for item in self.issue_types}
-        used = {
-            normalize_key(item.get("key", ""))
-            for item in self.issue_types
-            if item.get("key")
-        }
-        merged: list[dict[str, str]] = []
-        for default in DEFAULT_ISSUE_TYPES:
-            name = default["name"]
-            if name in current:
-                merged.append(current.pop(name))
-                continue
-            key = default["key"]
-            if normalize_key(key) in used:      # 用户自定键占了这个位置 → 先留空
-                key = ""
-            else:
-                used.add(normalize_key(key))
-            merged.append({"name": name, "key": key})
-        merged.extend(current.values())          # 用户自建类型保留在末尾
-        self.issue_types = merged
-        log.info("问题类型表已升级到 v%d（共 %d 类）", ISSUE_TYPES_VERSION, len(merged))
 
 
 def parse_display_ratio(value: Any, default: float) -> float:
@@ -1046,6 +924,11 @@ class SettingsManager:
     def recent_path(self) -> Path:
         """最近打开记录文件：与 settings.json 同目录的独立 recent.json。"""
         return self._path.with_name(paths.RECENT_FILE_NAME)
+
+    @property
+    def scheme_dir(self) -> Path:
+        """问题类型快捷键方案目录：与 settings.json 同目录的 issue_schemes/。"""
+        return self._path.parent / paths.ISSUE_SCHEMES_DIR_NAME
 
     @property
     def legacy_recent_paths(self) -> list[str]:
@@ -1163,9 +1046,6 @@ class SettingsManager:
         s.report_hide_clean_files = bool(raw.get("report_hide_clean_files", True))
         s.report_show_options = bool(raw.get("report_show_options", True))
         s.hide_console = bool(raw.get("hide_console", True))
-        s.custom_comment_key = str(
-            raw.get("custom_comment_key", DEFAULT_KEYBINDINGS["custom_comment"])
-        )
 
         kb = raw.get("keybindings", {})
         if isinstance(kb, dict):
@@ -1173,29 +1053,40 @@ class SettingsManager:
             for k, v in kb.items():
                 if isinstance(v, str) and v.strip():
                     merged[k] = v.strip()
+            # 旧版把自定义批注键位单独存在顶层 custom_comment_key；只有
+            # keybindings 里没有 custom_comment 时才把旧值迁入统一字段。
+            legacy_comment = raw.get("custom_comment_key")
+            if (
+                "custom_comment" not in kb
+                and isinstance(legacy_comment, str)
+                and legacy_comment.strip()
+            ):
+                merged["custom_comment"] = legacy_comment.strip()
             s.keybindings = merged
 
-        types = raw.get("issue_types")
-        if isinstance(types, list) and types:
-            cleaned = []
-            seen = set()
-            for item in types:
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get("name", "")).strip()
-                if not name or name in seen:
-                    continue
-                seen.add(name)
-                cleaned.append({"name": name, "key": str(item.get("key", ""))})
-            if cleaned:
-                s.issue_types = cleaned
+        # 核心功能快捷键禁止占用官方方案使用的裸单键 1~6（保证回退默认方案可用）。
+        # 旧配置若手工写入了这些键位，载入时回退到该动作默认值并写日志。
+        for action in CORE_SHORTCUT_LABELS:
+            seq = s.keybindings.get(action, "")
+            if normalize_key(seq) in OFFICIAL_SCHEME_KEYS:
+                fallback = DEFAULT_KEYBINDINGS.get(action, "")
+                log.warning(
+                    "核心快捷键修复：%s 的「%s」占用官方方案保留键，回退为 %s",
+                    CORE_SHORTCUT_LABELS[action], seq, fallback,
+                )
+                s.keybindings[action] = fallback
 
-        try:
-            types_version = int(raw.get("issue_types_version", 1))
-        except (TypeError, ValueError):
-            types_version = 1
-        s._migrate_issue_types(types_version)
-        s._heal_shortcut_conflicts()
+        # 当前方案名（旧配置没有此键 → 默认「常见问题」；具体可用性由启动时
+        # IssueSchemeStore 解析并回退，不在设置读取阶段碰方案文件）。
+        issue_scheme = raw.get("issue_scheme", DEFAULT_SCHEME_NAME)
+        s.issue_scheme = (
+            issue_scheme.strip()
+            if isinstance(issue_scheme, str) and issue_scheme.strip()
+            else DEFAULT_SCHEME_NAME
+        )
+
+        # 旧版问题类型表（issue_types / issue_types_version）按需求全部废弃：
+        # 这里既不读取也不迁移，保存时会自然从 settings.json 中消失。
 
         # 兼容旧版：最近打开原本混存在 settings.json（现为独立 recent.json）。
         # 这里只读不写——迁移由 config/recent.py 完成，之后该键自然消失。
@@ -1250,10 +1141,8 @@ class SettingsManager:
                     "report_hide_clean_files": self.settings.report_hide_clean_files,
                     "report_show_options": self.settings.report_show_options,
                     "hide_console": self.settings.hide_console,
-                    "custom_comment_key": self.settings.custom_comment_key,
                     "keybindings": self.settings.keybindings,
-                    "issue_types": self.settings.issue_types,
-                    "issue_types_version": ISSUE_TYPES_VERSION,
+                    "issue_scheme": self.settings.issue_scheme,
                     "memory_policy": self.settings.memory_policy,
                     "ui_scale": self.settings.ui_scale,
                     "update": self.settings.update.to_dict(),
