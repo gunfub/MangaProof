@@ -40,9 +40,19 @@ from PySide6.QtGui import QKeyEvent, QKeySequence, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QComboBox, QDialogButtonBox, QLineEdit
 
-from mangaproof.config.settings import DEFAULT_WHEEL_MODE, Settings, SettingsManager
+from mangaproof.config.settings import (
+    DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY,
+    DEFAULT_WHEEL_MODE,
+    Settings,
+    SettingsManager,
+)
 from mangaproof.ui.settings_dialog import (
     DEFAULT_DIALOG_SIZE,
+    EXPERIMENTAL_RECOVERY_LABEL,
+    EXPERIMENTAL_RECOVERY_WARNING_ACCEPT,
+    EXPERIMENTAL_RECOVERY_WARNING_CANCEL,
+    EXPERIMENTAL_RECOVERY_WARNING_TEXT,
+    EXPERIMENTAL_RECOVERY_WARNING_TITLE,
     GUTTER,
     MINIMUM_DIALOG_SIZE,
     NAV_WIDTH,
@@ -325,7 +335,7 @@ def test_header_matches_first_nav_item(qapp):
 
 
 def test_boolean_settings_are_pill_switches(qapp):
-    """8 个布尔设置全部是胶囊开关；文本在行标签上，开关本身不显示文字。"""
+    """所有布尔设置全部是胶囊开关；文本在行标签上，开关本身不显示文字。"""
     dlg = _dialog()
     try:
         attrs = (
@@ -333,6 +343,7 @@ def test_boolean_settings_are_pill_switches(qapp):
             "bg_ratio_check",
             "layer_outline_check",
             "recursive_check",
+            "experimental_recovery_check",
             "console_check",
             "pdf_check",
             "report_options_check",
@@ -758,3 +769,125 @@ def test_intro_sits_above_categories(qapp):
     finally:
         dlg.close()
         dlg.deleteLater()
+
+
+# --------------------------------------------------------------------------- #
+# ⑤ 实验性恢复开关：位置、文案、风险确认与持久化
+# --------------------------------------------------------------------------- #
+
+
+def test_experimental_recovery_switch_location_and_default(qapp):
+    dlg = _dialog()
+    dlg.show()
+    qapp.processEvents()
+    try:
+        _go(dlg, "task")
+        rows = _page_row_widgets(dlg, "task")
+        labels = [row.label.text() for row in rows]
+        assert labels[:3] == [
+            "递归扫描子文件夹",
+            EXPERIMENTAL_RECOVERY_LABEL,
+            "打包产物关闭控制台窗口（仅 Windows）",
+        ]
+        assert isinstance(dlg.experimental_recovery_check, ToggleSwitch)
+        assert dlg.experimental_recovery_check.isChecked() is False
+        assert dlg.experimental_recovery_check.accessibleName() == EXPERIMENTAL_RECOVERY_LABEL
+        assert dlg.experimental_recovery_check.toolTip()
+        # 新行遵守右对齐规范（开关宽度保持自身尺寸、贴右缘）
+        row = rows[1]
+        assert row.control.width() == row.control.sizeHint().width()
+        assert row.control.geometry().right() == row.rect().right()
+        # 在默认与最小宽度下长标签都不被截断
+        dlg.resize(*MINIMUM_DIALOG_SIZE)
+        qapp.processEvents()
+        assert row.label.sizeHint().width() <= row.label.width()
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+
+
+def test_experimental_recovery_warning_copy():
+    assert EXPERIMENTAL_RECOVERY_WARNING_TITLE == "实验性功能风险提示"
+    assert EXPERIMENTAL_RECOVERY_WARNING_ACCEPT == "我已了解风险，仍要开启"
+    assert EXPERIMENTAL_RECOVERY_WARNING_CANCEL == "取消"
+    assert "仅清除失败文件的进度" in EXPERIMENTAL_RECOVERY_WARNING_TEXT
+    assert "忽略差异并保留全部进度" in EXPERIMENTAL_RECOVERY_WARNING_TEXT
+    assert "数据错乱" in EXPERIMENTAL_RECOVERY_WARNING_TEXT
+    assert "无法预知的问题" in EXPERIMENTAL_RECOVERY_WARNING_TEXT
+    assert "两项操作前都会自动备份原进度文件。" in EXPERIMENTAL_RECOVERY_WARNING_TEXT
+    assert "该功能为实验性功能，请确认理解风险后再开启。" in EXPERIMENTAL_RECOVERY_WARNING_TEXT
+
+
+def test_experimental_recovery_warning_accept_and_revert(qapp):
+    dlg = _dialog()
+    try:
+        with patch(
+            "mangaproof.ui.settings_dialog.confirm_experimental_recovery_risk",
+            return_value=False,
+        ) as ask:
+            dlg.experimental_recovery_check.setChecked(True)
+            assert dlg.experimental_recovery_check.isChecked() is False
+            assert ask.call_count == 1
+
+        with patch(
+            "mangaproof.ui.settings_dialog.confirm_experimental_recovery_risk",
+            return_value=True,
+        ) as ask:
+            dlg.experimental_recovery_check.setChecked(True)
+            assert dlg.experimental_recovery_check.isChecked() is True
+            assert ask.call_count == 1
+
+        # 关闭不弹窗
+        with patch(
+            "mangaproof.ui.settings_dialog.confirm_experimental_recovery_risk",
+            side_effect=AssertionError("关闭开关不应弹窗"),
+        ):
+            dlg.experimental_recovery_check.setChecked(False)
+            assert dlg.experimental_recovery_check.isChecked() is False
+
+        # 每次重新开启都弹
+        with patch(
+            "mangaproof.ui.settings_dialog.confirm_experimental_recovery_risk",
+            return_value=True,
+        ) as ask:
+            dlg.experimental_recovery_check.setChecked(True)
+            assert dlg.experimental_recovery_check.isChecked() is True
+            assert ask.call_count == 1
+
+        out = Settings()
+        dlg.apply_to(out)
+        assert out.experimental_mismatch_recovery is True
+    finally:
+        dlg.deleteLater()
+
+
+def test_reset_defaults_resets_experimental_recovery_without_warning(qapp):
+    settings = Settings()
+    settings.experimental_mismatch_recovery = True
+    dlg = _dialog(settings)
+    try:
+        assert dlg.experimental_recovery_check.isChecked() is True
+        with patch(
+            "mangaproof.ui.settings_dialog.confirm_experimental_recovery_risk",
+            side_effect=AssertionError("复位不应弹窗"),
+        ) as ask:
+            dlg._reset_defaults()
+            assert dlg.experimental_recovery_check.isChecked() is (
+                DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY
+            )
+            assert ask.call_count == 0
+    finally:
+        dlg.deleteLater()
+
+
+def test_experimental_recovery_settings_persistence(tmp_path):
+    path = tmp_path / "settings.json"
+    manager = SettingsManager(path)
+    assert manager.settings.experimental_mismatch_recovery is False
+    manager.settings.experimental_mismatch_recovery = True
+    manager.save()
+    assert SettingsManager(path).settings.experimental_mismatch_recovery is True
+    # 旧配置缺键 → 默认关闭
+    path.write_text(json.dumps({"settings_version": 1}), encoding="utf-8")
+    reloaded = SettingsManager(path)
+    assert reloaded.settings.experimental_mismatch_recovery is False

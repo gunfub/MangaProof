@@ -221,6 +221,11 @@ DEFAULT_POSITION_MODE = POSITION_VISUAL
 # 可连续拖框标注（问题类型快捷键则保持同一类型待标）。
 DEFAULT_CONTINUOUS_ANNOTATION = False
 
+#: 「进度文件验证失败」后提供更多恢复选项（实验性功能）。
+#: 默认关闭：关闭时验证失败仍只有原有三选项；开启后额外提供
+#: 「仅清除失败文件的进度」与「忽略差异并保留全部进度」。
+DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY = False
+
 # 返修单页面图像格式：
 # - "png"（默认）：无损，体积大；
 # - "jpeg"：有损压缩，体积显著变小（漫画页面常见网点/渐变），质量可调。
@@ -837,6 +842,8 @@ class Settings:
     # 连续标注（默认关：标完一个问题自动退出拖框模式）
     continuous_annotation: bool = DEFAULT_CONTINUOUS_ANNOTATION
     recursive_scan: bool = False
+    # 进度文件验证失败后提供更多恢复选项（实验性功能，默认关）
+    experimental_mismatch_recovery: bool = DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY
     generate_pdf_on_complete: bool = True
     report_name: str = ""
     # 返修单页面图像：png（无损）/ jpeg（压缩，体积小）+ JPEG 质量
@@ -1025,6 +1032,12 @@ class SettingsManager:
         )
 
         s.recursive_scan = bool(raw.get("recursive_scan", False))
+        s.experimental_mismatch_recovery = bool(
+            raw.get(
+                "experimental_mismatch_recovery",
+                DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY,
+            )
+        )
         s.generate_pdf_on_complete = bool(
             raw.get("generate_pdf_on_complete", True)
         )
@@ -1134,6 +1147,9 @@ class SettingsManager:
                     "position_mode": self.settings.position_mode,
                     "continuous_annotation": self.settings.continuous_annotation,
                     "recursive_scan": self.settings.recursive_scan,
+                    "experimental_mismatch_recovery": (
+                        self.settings.experimental_mismatch_recovery
+                    ),
                     "generate_pdf_on_complete": self.settings.generate_pdf_on_complete,
                     "report_name": self.settings.report_name,
                     "report_image_format": self.settings.report_image_format,

@@ -72,6 +72,7 @@ from mangaproof.review.persistence import (
     progress_path_for_folder,
     progress_path_for_single,
 )
+from mangaproof.review.recovery import ACTION_IGNORE_DIFFERENCES
 from mangaproof.review.state import (
     FAILED,
     PASSED,
@@ -90,6 +91,7 @@ from mangaproof.ui.numbering_worker import (
     KIND_CANCELLED as NUMBERING_CANCELLED,
     NumberingWorker,
 )
+from mangaproof.ui.recovery_dialog import FAILURE_KIND_LABELS, MismatchRecoveryDialog
 from mangaproof.ui.preloader import (
     KIND_EXTRA,
     KIND_OPEN,
@@ -108,6 +110,8 @@ from mangaproof.ui.task_loader import (
     KIND_CANCELLED,
     KIND_MISMATCH,
     KIND_NO_FILES,
+    KIND_TASK_FILE_ERROR,
+    TaskRecoveryWorker,
     TaskLoadWorker,
 )
 from mangaproof.ui.theme import COLOR_ACCENT, COLOR_BG_WIDGET, COLOR_BORDER, COLOR_TEXT
@@ -1027,6 +1031,35 @@ class MainWindow(QMainWindow):
 
     # -- 后台加载（扫描/验证/解析均在工作线程，UI 显示进度，防止假死） ----
 
+    @staticmethod
+    def _selection_progress_path(mode: str, path: Path) -> Path:
+        if mode == "single":
+            return progress_path_for_single(path)
+        return progress_path_for_folder(path)
+
+    def _backup_progress_or_warn(self, progress: Path) -> bool:
+        """复制备份旧进度文件；失败则提示并返回 False（调用方必须中止操作）。"""
+        try:
+            backup = backup_progress_file(progress)
+        except OSError as exc:
+            log.exception("备份进度文件失败：%s", progress)
+            QMessageBox.warning(
+                self,
+                "备份失败",
+                "备份旧进度文件失败，已中止操作，原进度文件未改动。\n\n"
+                f"原因：{exc}",
+            )
+            return False
+        if backup is not None:
+            log.info("已备份进度文件：%s", backup)
+        return True
+
+    def _open_picker_for_current_mode(self) -> None:
+        if self._load_mode == "single":
+            self.open_psd_dialog()
+        else:
+            self.open_folder_dialog()
+
     def _start_load(self, mode: str, path: Path, force_fresh: bool = False) -> None:
         if self._loader is not None and self._loader.isRunning():
             return
@@ -1039,6 +1072,7 @@ class MainWindow(QMainWindow):
             recursive=self.settings.recursive_scan,
             force_fresh=force_fresh,
             layer_cache=self._layer_cache,
+            collect_failures=self.settings.experimental_mismatch_recovery,
         )
         dialog = QProgressDialog("准备…", "取消", 0, 1, self)
         dialog.setWindowTitle("打开任务")
@@ -1088,6 +1122,15 @@ class MainWindow(QMainWindow):
         self._close_load_ui()
         QMessageBox.critical(self, "打开失败", f"加载任务时发生错误：\n{message}")
 
+    def _on_recovery_failed(self, message: str) -> None:
+        self._close_load_ui()
+        QMessageBox.warning(
+            self,
+            "恢复失败",
+            "恢复任务失败，原进度文件未改动。\n\n"
+            f"原因：{message}",
+        )
+
     def _on_load_finished(self, result) -> None:
         self._close_load_ui()
         kind = result.kind
@@ -1098,24 +1141,36 @@ class MainWindow(QMainWindow):
         if kind == KIND_NO_FILES:
             QMessageBox.information(self, "打开文件夹", "该文件夹中没有找到 PSD 文件。")
             return
+        if kind == KIND_TASK_FILE_ERROR:
+            self._handle_task_file_error(result)
+            return
         if kind == KIND_MISMATCH:
-            reselect_file = self._load_mode == "single"
-            if self._ask_discard_or_reselect(
-                "进度文件验证失败", result.reason, reselect_file
-            ):
-                # 用户确认放弃旧进度 → 先备份再强制新建（需求 §7.6 防御）
-                progress = (
-                    progress_path_for_single(self._load_path)
-                    if reselect_file
-                    else progress_path_for_folder(self._load_path)
-                )
-                backup_progress_file(progress)
-                self._start_load(self._load_mode, self._load_path, force_fresh=True)
+            if self.settings.experimental_mismatch_recovery and result.task is not None:
+                self._handle_experimental_mismatch(result)
+            else:
+                self._handle_legacy_mismatch(result)
             return
 
         # KIND_OK：恢复或新建成功
         if result.rebind and not self._strong_rebind_warning():
             return
+
+        is_recovery = bool(result.recovery_action)
+        if is_recovery:
+            # 实验性恢复成功后：更新 source 并以原子写入落盘恢复后的任务
+            result.task.source = str(self._load_path.resolve())
+            progress = self._selection_progress_path(self._load_mode, self._load_path)
+            try:
+                persistence.save_task(result.task, progress)
+            except OSError as exc:
+                log.exception("恢复后的任务文件写入失败：%s", progress)
+                QMessageBox.critical(
+                    self,
+                    "恢复失败",
+                    "恢复后的任务文件写入失败，未打开任务，原进度文件保持不变。\n\n"
+                    f"原因：{exc}",
+                )
+                return
 
         self._attach_task(
             result.task,
@@ -1132,6 +1187,125 @@ class MainWindow(QMainWindow):
                 "部分 PSD 无法读取",
                 "以下文件解析失败，已跳过：\n" + "\n".join(result.file_errors),
             )
+        if is_recovery and result.recovery_action == ACTION_IGNORE_DIFFERENCES:
+            self._show_ignored_differences_warning(result.ignored_failures)
+
+    def _handle_legacy_mismatch(self, result) -> None:
+        """开关关闭：保持原有 QMessageBox 三选项流程（备份失败已改为中止）。"""
+        reselect_file = self._load_mode == "single"
+        if self._ask_discard_or_reselect(
+            "进度文件验证失败", result.reason, reselect_file
+        ):
+            progress = self._selection_progress_path(self._load_mode, self._load_path)
+            if not self._backup_progress_or_warn(progress):
+                return
+            self._start_load(self._load_mode, self._load_path, force_fresh=True)
+
+    def _handle_experimental_mismatch(self, result) -> None:
+        """开关开启：自定义详情对话框，提供两个实验性恢复选项。"""
+        dialog = MismatchRecoveryDialog(result.reason, result.failures, self)
+        dialog.exec()
+        action = dialog.chosen_action
+        if action == MismatchRecoveryDialog.ACTION_RESELECT:
+            self._open_picker_for_current_mode()
+            return
+        if action == MismatchRecoveryDialog.ACTION_ABANDON:
+            progress = self._selection_progress_path(self._load_mode, self._load_path)
+            if not self._backup_progress_or_warn(progress):
+                return
+            self._start_load(self._load_mode, self._load_path, force_fresh=True)
+            return
+        if action in (
+            MismatchRecoveryDialog.ACTION_CLEAR_FAILED,
+            MismatchRecoveryDialog.ACTION_IGNORE_DIFFERENCES,
+        ):
+            self._start_recovery(result, action)
+
+    def _handle_task_file_error(self, result) -> None:
+        """进度文件本身无法读取：三选项，不提供实验性恢复。"""
+        action = self._ask_task_file_error_action(result.reason)
+        if action == "reselect":
+            self._open_picker_for_current_mode()
+        elif action == "backup_new":
+            progress = self._selection_progress_path(self._load_mode, self._load_path)
+            if not self._backup_progress_or_warn(progress):
+                return
+            self._start_load(self._load_mode, self._load_path, force_fresh=True)
+
+    def _ask_task_file_error_action(self, reason: str) -> str:
+        """进度文件读取失败弹窗；返回 reselect / backup_new / cancel。"""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("进度文件读取失败")
+        box.setText(
+            "无法读取进度文件，未恢复任何监制状态。\n\n"
+            f"原因：{reason or '未知错误'}"
+        )
+        reselect_btn = box.addButton("重新选择", QMessageBox.ButtonRole.ActionRole)
+        backup_btn = box.addButton(
+            "备份后新建任务", QMessageBox.ButtonRole.DestructiveRole
+        )
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is reselect_btn:
+            return "reselect"
+        if clicked is backup_btn:
+            return "backup_new"
+        return "cancel"
+
+    def _start_recovery(self, result, action: str) -> None:
+        """启动实验性恢复：先备份旧进度，再后台重建并解析。"""
+        if self._loader is not None and self._loader.isRunning():
+            return
+        progress = self._selection_progress_path(self._load_mode, self._load_path)
+        if not self._backup_progress_or_warn(progress):
+            return
+        self._compare.interrupt()
+        worker = TaskRecoveryWorker(
+            self._load_mode,
+            self._load_path,
+            action,
+            result.task,
+            failures=result.failures,
+            recursive=self.settings.recursive_scan,
+            layer_cache=self._layer_cache,
+        )
+        dialog = QProgressDialog("准备恢复…", "取消", 0, 1, self)
+        dialog.setWindowTitle("恢复任务")
+        dialog.setWindowModality(Qt.WindowModality.WindowModal)
+        dialog.setMinimumDuration(0)
+        dialog.setMinimumWidth(460)
+        dialog.setAutoClose(True)
+        dialog.setAutoReset(False)
+
+        worker.progress.connect(self._on_load_progress)
+        worker.succeeded.connect(self._on_load_finished)
+        worker.failed.connect(self._on_recovery_failed)
+        dialog.canceled.connect(worker.request_cancel)
+
+        self._loader = worker
+        self._load_dialog = dialog
+        self.action_open_psd.setEnabled(False)
+        self.action_open_folder.setEnabled(False)
+        dialog.show()
+        worker.start()
+
+    def _show_ignored_differences_warning(self, failures) -> None:
+        """忽略差异恢复成功后显示一次汇总警告。"""
+        lines = [
+            f"· {failure.relative_path}（"
+            f"{FAILURE_KIND_LABELS.get(failure.kind, failure.kind)}）"
+            for failure in (failures or [])
+        ]
+        if lines:
+            body = (
+                "本次恢复未经过身份验证，以下差异已被忽略：\n\n"
+                + "\n".join(lines)
+            )
+        else:
+            body = "本次恢复未经过身份验证，已按当前目录重建文件记录。"
+        QMessageBox.warning(self, "已忽略差异恢复任务", body)
 
     def _ask_discard_or_reselect(self, title: str, reason: str, reselect_file: bool) -> bool:
         """验证失败：禁止恢复（需求 §7.6），询问用户重新选择或放弃进度。"""

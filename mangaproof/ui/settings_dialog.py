@@ -91,6 +91,7 @@ from mangaproof.config.settings import (
     DEFAULT_COMPARE_MODE,
     DEFAULT_COMPARE_SPEED_HZ,
     DEFAULT_DISPLAY_RATIO,
+    DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY,
     DEFAULT_ISSUE_SCOPE,
     DEFAULT_JPEG_QUALITY,
     DEFAULT_KEYBINDINGS,
@@ -129,13 +130,50 @@ from mangaproof.ui.scheme_dialog import SchemeManagerDialog
 PAGES: Dict[str, tuple[str, str]] = {
     "display": ("缩放与标注显示", "画布上的自动缩放与叠加显示"),
     "compare": ("对比呈现", "对比形式（闪切 / 左右并排）与闪切方式、速度"),
-    "task": ("扫描与运行策略", "打开任务时的扫描方式、控制台窗口与内存回收"),
+    "task": (
+        "扫描与运行策略",
+        "打开任务时的扫描方式、进度恢复策略、控制台窗口与内存回收",
+    ),
     "report": ("返修单参数", "完成监制后自动生成的返修单：名称、页面图像与总览"),
     "shortcut": (
         "快捷键与滚轮",
         "核心功能快捷键、问题类型快捷键方案，以及不按修饰键时的滚轮行为",
     ),
 }
+
+#: 实验性恢复开关的界面文案（需求方指定，不要随意改写）。
+EXPERIMENTAL_RECOVERY_LABEL = "「进度文件验证失败」后提供更多恢复选项 (实验性功能)"
+EXPERIMENTAL_RECOVERY_WARNING_TITLE = "实验性功能风险提示"
+EXPERIMENTAL_RECOVERY_WARNING_TEXT = (
+    "开启后，打开项目时若「进度文件验证失败」，将在原有选项之外额外提供以下两项操作：\n\n"
+    "• 仅清除失败文件的进度：失败文件已有的通过/未通过状态、问题、红框与批注会被清除；"
+    "仍存在的文件会用当前文件重新登记身份；已缺失的文件会从任务中移除。\n\n"
+    "• 忽略差异并保留全部进度：即使现有文件被修改、大小或 SHA-256 不一致，"
+    "也会保留其全部进度，并按当前目录重建全部文件记录；已缺失的文件会从任务中移除。"
+    "该操作可能导致数据错乱，尤其是文件内容已变化时，批注、红框与图层状态可能与实际画面不符，"
+    "运行过程中也可能出现无法预知的问题。\n\n"
+    "两项操作前都会自动备份原进度文件。\n\n"
+    "该功能为实验性功能，请确认理解风险后再开启。"
+)
+EXPERIMENTAL_RECOVERY_WARNING_ACCEPT = "我已了解风险，仍要开启"
+EXPERIMENTAL_RECOVERY_WARNING_CANCEL = "取消"
+
+
+def confirm_experimental_recovery_risk(parent: Optional[QWidget] = None) -> bool:
+    """开启实验性恢复开关时的风险确认；只有明确点确认才返回 True。"""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setWindowTitle(EXPERIMENTAL_RECOVERY_WARNING_TITLE)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setText(EXPERIMENTAL_RECOVERY_WARNING_TEXT)
+    accept_btn = box.addButton(
+        EXPERIMENTAL_RECOVERY_WARNING_ACCEPT, QMessageBox.ButtonRole.AcceptRole
+    )
+    box.addButton(
+        EXPERIMENTAL_RECOVERY_WARNING_CANCEL, QMessageBox.ButtonRole.RejectRole
+    )
+    box.exec()
+    return box.clickedButton() is accept_btn
 
 #: 统一留白基线：控件右缘距窗口右缘、左侧标题/侧边栏/底部按钮的留白都取它
 GUTTER = 24
@@ -448,6 +486,7 @@ class SettingsDialog(QDialog):
         self._kb_dialog: Optional[KeybindingsDialog] = None
         self._kb_reset_defaults = False
         self._scheme_restore_defaults = False
+        self._suppress_experimental_recovery_warning = False
         self._scheme_store.refresh()
 
         #: 分类键（见模块级 PAGES）-> 页面控件 / 行容器 / 滚动区 / 表头部件
@@ -947,6 +986,23 @@ class SettingsDialog(QDialog):
         self.recursive_check = ToggleSwitch()
         self.recursive_check.setChecked(self._settings.recursive_scan)
         self._add_row(rows, "递归扫描子文件夹", self.recursive_check)
+
+        # 进度文件验证失败后的实验性恢复选项（默认关）。
+        # 行文案由需求方指定；开关的 tooltip 要在 _add_row 之前设好（会复制给行文本）。
+        self.experimental_recovery_check = ToggleSwitch()
+        self.experimental_recovery_check.setChecked(
+            self._settings.experimental_mismatch_recovery
+        )
+        self.experimental_recovery_check.setToolTip(
+            "开启后，进度文件验证失败时额外提供「仅清除失败文件的进度」与"
+            "「忽略差异并保留全部进度」。\n"
+            "该功能可能导致数据错乱或运行过程中出现无法预知的问题，请谨慎开启。"
+        )
+        self._add_row(rows, EXPERIMENTAL_RECOVERY_LABEL, self.experimental_recovery_check)
+        self.experimental_recovery_check.toggled.connect(
+            self._on_experimental_recovery_toggled
+        )
+
         # 控制台开关仅 Windows 打包产物有意义（见 mangaproof/console.py）
         import sys as _sys
 
@@ -986,6 +1042,18 @@ class SettingsDialog(QDialog):
                 "三档均会驱逐窗口外文档结构（内存与书本页数无关）。"
             )
         self._add_row(rows, "内存策略：", self.memory_policy_combo, expand=True)
+
+    def _on_experimental_recovery_toggled(self, checked: bool) -> None:
+        """实验性恢复开关从关拨到开时弹风险确认；拒绝则回弹为关。"""
+        if not checked or self._suppress_experimental_recovery_warning:
+            return
+        if confirm_experimental_recovery_risk(self):
+            return
+        self._suppress_experimental_recovery_warning = True
+        try:
+            self.experimental_recovery_check.setChecked(False)
+        finally:
+            self._suppress_experimental_recovery_warning = False
 
     def _build_report_page(self, rows: QVBoxLayout) -> None:
         self.pdf_check = ToggleSwitch()
@@ -1337,6 +1405,14 @@ class SettingsDialog(QDialog):
         idx = self.position_combo.findData(default_position_mode())
         self.position_combo.setCurrentIndex(max(0, idx))
         self.recursive_check.setChecked(False)
+        # 复位到默认关闭：程序化改值不触发风险弹窗
+        self._suppress_experimental_recovery_warning = True
+        try:
+            self.experimental_recovery_check.setChecked(
+                DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY
+            )
+        finally:
+            self._suppress_experimental_recovery_warning = False
         self.console_check.setChecked(True)
         self.pdf_check.setChecked(True)
         self.report_options_check.setChecked(True)
@@ -1388,6 +1464,9 @@ class SettingsDialog(QDialog):
         settings.layer_outline_width = float(self.outline_width_combo.currentData())
         settings.position_mode = str(self.position_combo.currentData())
         settings.recursive_scan = self.recursive_check.isChecked()
+        settings.experimental_mismatch_recovery = (
+            self.experimental_recovery_check.isChecked()
+        )
         settings.generate_pdf_on_complete = self.pdf_check.isChecked()
         settings.report_show_options = self.report_options_check.isChecked()
         settings.report_name = self.report_name_edit.text().strip()

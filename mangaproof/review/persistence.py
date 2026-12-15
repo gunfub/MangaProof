@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -26,6 +28,30 @@ log = logging.getLogger("mangaproof.review.persistence")
 
 PROGRESS_SUFFIX = ".mangaproof.json"
 FOLDER_PROGRESS_NAME = ".mangaproof.json"
+
+# 验证失败的文件级类型（仅详细验证报告使用；旧 verify_* 仍只返回第一条原因）。
+FAILURE_MISSING = "missing"
+FAILURE_UNREADABLE = "unreadable"
+FAILURE_SIZE = "size"
+FAILURE_HASH = "hash"
+
+
+@dataclass(frozen=True)
+class FileFailure:
+    """一个身份验证失败的文件及类型/说明（供实验性详情弹窗使用）。"""
+
+    relative_path: str
+    kind: str
+    detail: str
+
+
+@dataclass
+class VerificationReport:
+    """完整验证结果；reason 始终是第一条失败原因（与旧 verify_* 一致）。"""
+
+    ok: bool
+    reason: str
+    failures: List[FileFailure] = field(default_factory=list)
 
 
 class LoadCancelled(Exception):
@@ -193,6 +219,127 @@ def verify_folder(
     return True, f"验证通过（抽样 {len(samples)} 个 Hash + 全部 Size）"
 
 
+def verify_single_report(task: TaskState, actual_file: Path, progress_cb=None) -> VerificationReport:
+    """单 PSD 的完整验证报告（与 verify_single 同判定，但保留失败详情）。"""
+    if not task.files:
+        return VerificationReport(False, "任务中没有文件记录", [])
+    record = task.files[0]
+    label = record.relative_path or actual_file.name
+    try:
+        size = loader.file_size(actual_file)
+    except OSError as exc:
+        detail = f"无法读取文件：{exc}"
+        return VerificationReport(
+            False, detail, [FileFailure(label, FAILURE_UNREADABLE, detail)]
+        )
+    if size != record.size:
+        detail = (
+            f"文件大小不匹配（任务记录 {record.size} 字节，"
+            f"当前文件 {size} 字节）"
+        )
+        return VerificationReport(
+            False, detail, [FileFailure(label, FAILURE_SIZE, detail)]
+        )
+    if progress_cb:
+        progress_cb(0, 1, f"验证文件身份（SHA-256）：{actual_file.name}")
+    try:
+        sha = loader.file_sha256(actual_file)
+    except OSError as exc:
+        detail = f"无法读取文件：{exc}"
+        return VerificationReport(
+            False, detail, [FileFailure(label, FAILURE_UNREADABLE, detail)]
+        )
+    if record.sample_sha256 and sha != record.sample_sha256:
+        detail = "SHA-256 不匹配：当前文件与任务记录不是同一个 PSD"
+        return VerificationReport(
+            False, detail, [FileFailure(label, FAILURE_HASH, detail)]
+        )
+    return VerificationReport(True, "")
+
+
+def verify_folder_report(
+    task: TaskState,
+    actual_files: List[Path],
+    base_dir: Path,
+    progress_cb=None,
+) -> VerificationReport:
+    """文件夹任务完整验证报告（收集所有失败文件，不再遇错即停）。"""
+    if not task.files:
+        return VerificationReport(False, "任务中没有文件记录", [])
+
+    base = base_dir.resolve()
+    actual_map = {
+        p.resolve().relative_to(base).as_posix(): p.resolve()
+        for p in actual_files
+    }
+    failures: List[FileFailure] = []
+
+    # 与 verify_folder 同顺序：先抽样（大小 + Hash），再其他文件（大小）。
+    samples = [r for r in task.files if r.sample_sha256]
+    for i, record in enumerate(samples):
+        rel = record.relative_path
+        path = actual_map.get(rel)
+        if path is None:
+            detail = f"抽样文件缺失：{rel}"
+            failures.append(FileFailure(rel, FAILURE_MISSING, detail))
+            continue
+        try:
+            size = loader.file_size(path)
+        except OSError as exc:
+            detail = f"无法读取 {rel}：{exc}"
+            failures.append(FileFailure(rel, FAILURE_UNREADABLE, detail))
+            continue
+        if size != record.size:
+            detail = (
+                f"抽样文件大小不匹配：{rel}"
+                f"（任务记录 {record.size}，实际 {size}）"
+            )
+            failures.append(FileFailure(rel, FAILURE_SIZE, detail))
+            continue
+        if progress_cb:
+            progress_cb(
+                i, len(samples),
+                f"验证抽样文件（SHA-256）：{rel}",
+            )
+        try:
+            sha = loader.file_sha256(path)
+        except OSError as exc:
+            detail = f"无法读取 {rel}：{exc}"
+            failures.append(FileFailure(rel, FAILURE_UNREADABLE, detail))
+            continue
+        if sha != record.sample_sha256:
+            detail = f"抽样文件 SHA-256 不匹配：{rel}"
+            failures.append(FileFailure(rel, FAILURE_HASH, detail))
+
+    for record in task.files:
+        if record.sample_sha256:
+            continue
+        rel = record.relative_path
+        path = actual_map.get(rel)
+        if path is None:
+            detail = f"任务文件缺失：{rel}"
+            failures.append(FileFailure(rel, FAILURE_MISSING, detail))
+            continue
+        try:
+            size = loader.file_size(path)
+        except OSError as exc:
+            detail = f"无法读取 {rel}：{exc}"
+            failures.append(FileFailure(rel, FAILURE_UNREADABLE, detail))
+            continue
+        if size != record.size:
+            detail = (
+                f"文件大小不匹配：{rel}"
+                f"（任务记录 {record.size}，实际 {size}）"
+            )
+            failures.append(FileFailure(rel, FAILURE_SIZE, detail))
+
+    if failures:
+        return VerificationReport(False, failures[0].detail, failures)
+    return VerificationReport(
+        True, f"验证通过（抽样 {len(samples)} 个 Hash + 全部 Size）", []
+    )
+
+
 # ---------------------------------------------------------------------------
 # 保存 / 加载（需求 §8、§9、§10）
 # ---------------------------------------------------------------------------
@@ -229,17 +376,21 @@ def load_task(path: Path) -> TaskState:
 
 
 def backup_progress_file(path: Path) -> Optional[Path]:
-    """把冲突的旧进度文件重命名为 .bak-<时间戳>，返回备份路径。"""
+    """把旧进度文件复制备份为 .bak-<时间戳>，保留原文件，返回备份路径。
+
+    文件不存在返回 None；复制失败抛出 OSError，由调用方中止操作并提示。
+    同秒重名时追加序号，避免覆盖已有备份。
+    """
     if not path.exists():
         return None
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = path.with_name(path.name + f".bak-{stamp}")
-    try:
-        os.replace(path, backup)
-        return backup
-    except OSError as exc:
-        log.warning("备份旧进度文件失败：%s", exc)
-        return None
+    serial = 1
+    while backup.exists():
+        backup = path.with_name(path.name + f".bak-{stamp}-{serial}")
+        serial += 1
+    shutil.copy2(path, backup)
+    return backup
 
 
 def create_task_single(psd_path: Path, progress_cb=None) -> Tuple[TaskState, List[Path]]:
