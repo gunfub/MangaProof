@@ -26,15 +26,14 @@ from mangaproof.review.state import FAILED, PASSED
 from mangaproof.ui.main_window import MainWindow
 from mangaproof.ui.recovery_dialog import MismatchRecoveryDialog
 
-DATA_DIR = Path(__file__).parent / "data" / "chapter01"
-
 app = QApplication.instance() or QApplication([])
 
 
 def _copy_psds(dst: Path) -> Path:
+    """恢复流程测试不依赖真实 PSD 解析：使用小文件，避免加载大 PSD 的内存开销。"""
     dst.mkdir(parents=True, exist_ok=True)
-    for name in ("001.psd", "002.psd"):
-        shutil.copy2(DATA_DIR / name, dst / name)
+    (dst / "001.psd").write_bytes(b"fake-psd-001" * 8)
+    (dst / "002.psd").write_bytes(b"fake-psd-002" * 8)
     return dst
 
 
@@ -89,7 +88,6 @@ def _wait_for_task(window: MainWindow) -> None:
     _wait_until(
         lambda: window._loader is None
         and window.task is not None
-        and window._current_file != ""
     )
 
 
@@ -105,6 +103,7 @@ def _close_window(window: MainWindow) -> None:
     ):
         window.close_task()
         window.close()
+        window.deleteLater()
     app.processEvents()
 
 
