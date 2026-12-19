@@ -22,7 +22,7 @@
 
 复用（不重复实现）：
 
-- :func:`mangaproof.update.checksum.verify_file`（内部走 ``utils.hashing``）；
+- :func:`mangaproof_shared.checksum.verify_file`（内部走共享流式哈希）；
 - :mod:`updater.archive` 的格式/结构校验。
 """
 
@@ -35,8 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from mangaproof.update.checksum import ChecksumMismatch, verify_file
-from mangaproof.utils.hashing import file_size
+from mangaproof_shared.checksum import ChecksumMismatch, verify_file
+from mangaproof_shared.hashing import file_size
 
 from updater import archive
 

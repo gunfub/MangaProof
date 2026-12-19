@@ -3,7 +3,7 @@
 
 """用户数据备份与恢复（需求 §47~§49、§56，调研报告 §5.4）。
 
-规则只有一个来源：:data:`mangaproof.config.user_data.USER_DATA_RULES`（需求
+规则只有一个来源：:data:`mangaproof_shared.user_data.USER_DATA_RULES`（需求
 §47/§48：白名单是软件逻辑，安装器**不需要**跟着改）。本模块只负责"按规则复制"。
 
 三条硬约束：
@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Callable, Sequence
 
-from mangaproof.config.user_data import (
+from mangaproof_shared.user_data import (
     USER_DATA_RULES,
     TYPE_DIRECTORY,
     TYPE_FILE,
@@ -80,6 +80,13 @@ def _is_within(child: Path, parent: Path) -> bool:
         return False
 
 
+def _check_separate_roots(source: Path, target: Path) -> None:
+    if _is_within(target, source) or _is_within(source, target):
+        raise BackupError(
+            f"备份目录与安装目录不能互相包含：{source} / {target}（需求 §49）"
+        )
+
+
 def _iter_dir_files(root: Path) -> list[str]:
     """目录内所有文件（相对 posix 路径，排序稳定）；**不跟随软链接目录**。"""
     found: list[str] = []
@@ -109,10 +116,7 @@ def plan_copy(
     validate_rules(rules)
     source = Path(source_root)
     target = Path(target_root)
-    if _is_within(target, source) or _is_within(source, target):
-        raise BackupError(
-            f"备份目录与安装目录不能互相包含：{source} / {target}（需求 §49）"
-        )
+    _check_separate_roots(source, target)
     entries: list[CopyEntry] = []
     missing: list[str] = []
     for abs_path, kind in absolute_targets(source, rules):
@@ -214,6 +218,22 @@ def copy_whitelist(
     )
 
 
+def new_backup_dir(install: Path, root: Path) -> Path:
+    """独占本次备份目录，避免合并残余文件。已有备份仍留在原处。"""
+    root = Path(root)
+    _check_separate_roots(install, root)
+    try:
+        try:
+            root.mkdir(parents=True)
+        except FileExistsError:
+            if not root.is_dir() or root.is_symlink() or root.is_junction():
+                raise BackupError(f"无效的数据备份目录：{root}")
+            return Path(tempfile.mkdtemp(prefix="session-", dir=root))
+        return root
+    except OSError as exc:
+        raise BackupError(f"无法创建独立数据备份目录：{root}（{exc}）") from exc
+
+
 def backup_user_data(
     install_dir: Path,
     backup_dir: Path,
@@ -280,6 +300,7 @@ __all__ = [
     "CopyEntry",
     "backup_user_data",
     "copy_whitelist",
+    "new_backup_dir",
     "plan_copy",
     "remove_backup_dir",
     "restore_user_data",

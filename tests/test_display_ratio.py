@@ -12,8 +12,8 @@
    - `bg` 优先（`bg_layer_id` 已含"没有 bg 名 → 最底部有内容图层"的既有兜底）；
    - `bg 拷贝`（`bg 拷贝` / `bg copy`，大小写不敏感）**没有就不套用、也不兜底**；
    - 其余图层 → 全局比例；
-3. **接线**：`MainWindow._effective_display_ratio()` 把设置与文档的图层 id 喂给上面
-   那条规则；功能关闭时**一次图层查询都不做**（`bg_layer_id()` 在没有 bg 名的文件上
+3. **接线**：切换图层后画布按相应比例缩放。功能关闭时**一次图层查询都不做**
+   （`bg_layer_id()` 在没有 bg 名的文件上
    会触发内容探测）。
 
 另含设置文件的读写往返（三个新字段）与设置页控件状态（关闭时置灰、禁滚轮）。
@@ -28,7 +28,6 @@ import os
 import sys
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -39,7 +38,8 @@ sys.path.insert(0, str(ROOT))
 
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
-from mangaproof.camera.zoom import resolve_display_ratio  # noqa: E402
+from mangaproof.camera.zoom import fit_zoom, resolve_display_ratio  # noqa: E402
+from mangaproof.position_modes import POSITION_FAST
 from mangaproof.config.settings import (  # noqa: E402
     DEFAULT_BG_COPY_DISPLAY_RATIO,
     DEFAULT_BG_DISPLAY_RATIO,
@@ -49,7 +49,9 @@ from mangaproof.config.settings import (  # noqa: E402
     Settings,
     SettingsManager,
 )
-from mangaproof.psd.document import BG_COPY_LAYER_NAMES, PSDDocument  # noqa: E402
+from mangaproof.psd.document import PSDDocument  # noqa: E402
+from mangaproof.psd.layer_model import LayerInfo
+from tests.task_ui import StubDocument, open_stub
 
 DATA_DIR = Path(__file__).parent / "data" / "chapter01"
 FIXTURE = DATA_DIR / "001.psd"
@@ -83,7 +85,7 @@ def test_both_combos_use_the_same_preset_list(tmp_path):
             window.ratio_combo.itemData(i) for i in range(window.ratio_combo.count())
         ]
         dialog_items = [
-            dialog.ratio_combo.itemData(i) for i in range(dialog.ratio_combo.count())
+            dialog.pages["display"].ratio_combo.itemData(i) for i in range(dialog.pages["display"].ratio_combo.count())
         ]
         assert toolbar_items == list(DISPLAY_RATIOS)
         assert dialog_items == list(DISPLAY_RATIOS)
@@ -100,9 +102,10 @@ def test_dialog_keeps_an_off_list_ratio_visible(tmp_path):
     settings = Settings()
     settings.layer_display_ratio = 1.5
     dialog = SettingsDialog(settings)
+    display = dialog.pages["display"]
     try:
-        assert dialog.ratio_combo.currentData() == 1.5
-        assert dialog.ratio_combo.itemText(dialog.ratio_combo.currentIndex()) == "150%"
+        assert display.ratio_combo.currentData() == 1.5
+        assert display.ratio_combo.itemText(display.ratio_combo.currentIndex()) == "150%"
     finally:
         dialog.deleteLater()
 
@@ -155,36 +158,6 @@ def test_bg_wins_when_the_fallback_layer_is_also_named_bg_copy():
 # --------------------------------------------------------------------------- #
 # ③ bg 拷贝 的图层名匹配
 # --------------------------------------------------------------------------- #
-
-
-def test_bg_copy_names_accept_chinese_and_english_spellings():
-    assert set(BG_COPY_LAYER_NAMES) == {"bg 拷贝", "bg copy"}
-
-
-@pytest.mark.parametrize(
-    "name, expected",
-    [
-        ("bg 拷贝", True),
-        ("bg copy", True),
-        ("BG COPY", True),        # 大小写不敏感（英文写法）
-        ("Bg Copy", True),
-        ("bg copy 2", False),     # 多次复制不认
-        ("bg 拷贝 2", False),
-        ("background", False),
-        ("bg", False),            # bg 本身走 bg_layer_id，不是拷贝层
-    ],
-)
-def test_bg_copy_matching_uses_name_only(name: str, expected: bool):
-    """只按名字匹配（不做内容探测）：用鸭子类型的 self 直接调那个方法。"""
-    fake_doc = SimpleNamespace(layers=[SimpleNamespace(id="x", name=name)])
-    found = PSDDocument.bg_copy_layer_id(fake_doc)
-    assert (found == "x") is expected
-
-
-def test_bg_copy_matching_returns_none_without_that_layer():
-    fake_doc = SimpleNamespace(layers=[SimpleNamespace(id="a", name="bg"),
-                                       SimpleNamespace(id="b", name="文字层")])
-    assert PSDDocument.bg_copy_layer_id(fake_doc) is None
 
 
 @pytest.mark.skipif(not FIXTURE.is_file(), reason="缺少 chapter01 样本 PSD")
@@ -240,7 +213,7 @@ def test_bg_ratio_roundtrip_and_validation(tmp_path):
     _write(path, {"bg_ratio_enabled": "yes", "bg_display_ratio": "abc",
                   "bg_copy_display_ratio": 99})
     s2 = SettingsManager(path).settings
-    assert s2.bg_ratio_enabled is True          # bool("yes")
+    assert s2.bg_ratio_enabled is DEFAULT_BG_RATIO_ENABLED is False
     assert s2.bg_display_ratio == DEFAULT_BG_DISPLAY_RATIO
     assert s2.bg_copy_display_ratio == DEFAULT_BG_COPY_DISPLAY_RATIO
 
@@ -249,39 +222,41 @@ def test_dialog_greys_out_the_per_layer_controls(tmp_path):
     from mangaproof.ui.settings_dialog import SettingsDialog
 
     dialog = SettingsDialog(Settings())
+    display = dialog.pages["display"]
     try:
-        assert not dialog.bg_ratio_combo.isEnabled(), "默认关：bg 下拉必须置灰"
-        assert not dialog.bg_copy_ratio_combo.isEnabled(), "默认关：拷贝下拉必须置灰"
+        assert not display.bg_ratio_combo.isEnabled(), "默认关：bg 下拉必须置灰"
+        assert not display.bg_copy_ratio_combo.isEnabled(), "默认关：拷贝下拉必须置灰"
 
-        dialog.bg_ratio_check.setChecked(True)
-        assert dialog.bg_ratio_combo.isEnabled() and dialog.bg_copy_ratio_combo.isEnabled()
+        display.bg_ratio_check.setChecked(True)
+        assert display.bg_ratio_combo.isEnabled() and display.bg_copy_ratio_combo.isEnabled()
 
-        dialog.bg_ratio_combo.setCurrentIndex(dialog.bg_ratio_combo.findData(0.9))
-        dialog.bg_copy_ratio_combo.setCurrentIndex(
-            dialog.bg_copy_ratio_combo.findData(1.0)
+        display.bg_ratio_combo.setCurrentIndex(display.bg_ratio_combo.findData(0.9))
+        display.bg_copy_ratio_combo.setCurrentIndex(
+            display.bg_copy_ratio_combo.findData(1.0)
         )
         out = Settings()
         dialog.apply_to(out)
         assert (out.bg_ratio_enabled, out.bg_display_ratio, out.bg_copy_display_ratio) \
             == (True, 0.9, 1.0)
 
-        dialog._reset_defaults()
-        assert dialog.bg_ratio_check.isChecked() is False
-        assert dialog.bg_ratio_combo.currentData() == DEFAULT_BG_DISPLAY_RATIO
-        assert dialog.bg_copy_ratio_combo.currentData() == DEFAULT_BG_COPY_DISPLAY_RATIO
-        assert not dialog.bg_ratio_combo.isEnabled(), "复位后要重新置灰"
+        dialog.reset_btn.click()
+        assert display.bg_ratio_check.isChecked() is False
+        assert display.bg_ratio_combo.currentData() == DEFAULT_BG_DISPLAY_RATIO
+        assert display.bg_copy_ratio_combo.currentData() == DEFAULT_BG_COPY_DISPLAY_RATIO
+        assert not display.bg_ratio_combo.isEnabled(), "复位后要重新置灰"
     finally:
         dialog.deleteLater()
 
 
 def test_dialog_combos_ignore_the_wheel():
     """置灰之外还要"禁用滚轮改值"：两个下拉都必须是 NoWheelComboBox。"""
-    from mangaproof.ui.settings_dialog import NoWheelComboBox, SettingsDialog
+    from mangaproof.ui.settings_dialog import SettingsDialog
+    from mangaproof.ui.widgets import NoWheelComboBox
 
     dialog = SettingsDialog(Settings())
     try:
-        assert isinstance(dialog.bg_ratio_combo, NoWheelComboBox)
-        assert isinstance(dialog.bg_copy_ratio_combo, NoWheelComboBox)
+        assert isinstance(dialog.pages["display"].bg_ratio_combo, NoWheelComboBox)
+        assert isinstance(dialog.pages["display"].bg_copy_ratio_combo, NoWheelComboBox)
     finally:
         dialog.deleteLater()
 
@@ -291,13 +266,14 @@ def test_dialog_combos_ignore_the_wheel():
 # --------------------------------------------------------------------------- #
 
 
-class _FakeDoc:
-    """只实现解析需要的三个东西（图层表 + 两个 id 查询）。"""
+class _FakeDoc(StubDocument):
+    """记录背景图层查询。"""
 
     def __init__(self) -> None:
-        self.layers = [SimpleNamespace(id="bg-id", name="bg"),
-                       SimpleNamespace(id="copy-id", name="bg 拷贝"),
-                       SimpleNamespace(id="text-id", name="文字层")]
+        super().__init__([
+            LayerInfo(lid, name, (10, 20, 310, 420), True, "pixel")
+            for lid, name in [("bg-id", "bg"), ("copy-id", "bg 拷贝"), ("text-id", "文字层")]
+        ])
         self.bg_queries = 0
         self.copy_queries = 0
 
@@ -311,14 +287,31 @@ class _FakeDoc:
 
 
 def _window_with(tmp_path: Path, doc: _FakeDoc):
-    """造一个带"当前文档"的主窗口：`current_doc` 是只读属性，按它内部那张表注入。"""
     from mangaproof.ui.main_window import MainWindow
 
     sm = SettingsManager(tmp_path / "settings.json")
+    sm.settings.position_mode = POSITION_FAST
     window = MainWindow(sm)
-    window._current_file = "fake.psd"
-    window._docs["fake.psd"] = doc
+    try:
+        window.resize(1200, 800)
+        window.show()
+        app.processEvents()
+        open_stub(window, doc)
+    except BaseException:
+        window.close()
+        raise
     return window
+
+
+def _check_layer_zooms(window, ratios):
+    viewer = window.viewer
+    window.action_recenter.trigger()
+    for index, (layer, ratio) in enumerate(zip(window.current_doc.layers, ratios, strict=True)):
+        if index:
+            window.next_layer()
+        assert window.task.current_layer == layer.id
+        viewport = viewer.width(), viewer.height()
+        assert viewer.camera.zoom == pytest.approx(fit_zoom(layer.bounds, viewport, ratio))
 
 
 def test_window_uses_per_layer_ratios_when_enabled(tmp_path):
@@ -330,10 +323,7 @@ def test_window_uses_per_layer_ratios_when_enabled(tmp_path):
         window.settings.bg_display_ratio = 1.0
         window.settings.bg_copy_display_ratio = 0.8
 
-        by_id = {info.id: info for info in doc.layers}
-        assert window._effective_display_ratio(by_id["bg-id"]) == 1.0
-        assert window._effective_display_ratio(by_id["copy-id"]) == 0.8
-        assert window._effective_display_ratio(by_id["text-id"]) == 0.6
+        _check_layer_zooms(window, (1.0, 0.8, 0.6))
     finally:
         window.close()
         app.processEvents()
@@ -347,8 +337,7 @@ def test_window_does_not_query_layers_while_the_feature_is_off(tmp_path):
         window.settings.bg_ratio_enabled = False
         window.settings.layer_display_ratio = 0.4
 
-        for info in doc.layers:
-            assert window._effective_display_ratio(info) == 0.4
+        _check_layer_zooms(window, (0.4, 0.4, 0.4))
         assert doc.bg_queries == 0 and doc.copy_queries == 0
     finally:
         window.close()

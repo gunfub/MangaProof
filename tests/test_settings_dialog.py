@@ -38,9 +38,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QKeyEvent, QKeySequence, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QComboBox, QDialogButtonBox, QLineEdit
+from PySide6.QtWidgets import QApplication, QComboBox, QDialogButtonBox, QLineEdit, QMessageBox
 
 from mangaproof.config.settings import (
+    ANDROID_SW_DP_ENV,
     DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY,
     DEFAULT_WHEEL_MODE,
     Settings,
@@ -48,32 +49,25 @@ from mangaproof.config.settings import (
 )
 from mangaproof.ui.settings_dialog import (
     DEFAULT_DIALOG_SIZE,
+    GUTTER,
+    MINIMUM_DIALOG_SIZE,
+    NAV_WIDTH,
+    PAGES,
+    KeybindingsDialog,
+    SettingsDialog,
+    SettingsRow,
+)
+from mangaproof.ui.settings_page import ROW_LABEL_GAP, ROW_SPACING, SCROLL_GAP
+from mangaproof.ui.settings_task import (
     EXPERIMENTAL_RECOVERY_LABEL,
     EXPERIMENTAL_RECOVERY_WARNING_ACCEPT,
     EXPERIMENTAL_RECOVERY_WARNING_CANCEL,
     EXPERIMENTAL_RECOVERY_WARNING_TEXT,
     EXPERIMENTAL_RECOVERY_WARNING_TITLE,
-    GUTTER,
-    MINIMUM_DIALOG_SIZE,
-    NAV_WIDTH,
-    PAGES,
-    ROW_LABEL_GAP,
-    ROW_SPACING,
-    SCROLL_GAP,
-    KeybindingsDialog,
-    SettingsDialog,
-    SettingsRow,
 )
 from mangaproof.ui.widgets import NoWheelComboBox, ToggleSwitch
-
-#: 每个分类「有代表性」的一个控件：用来验证切页后右侧只有该页的设置
-_PAGE_WIDGETS = {
-    "display": "ratio_combo",
-    "compare": "compare_mode_combo",
-    "task": "memory_policy_combo",
-    "report": "report_name_edit",
-    "shortcut": "wheel_mode_combo",
-}
+from mangaproof.utils.platform import PlatformFacts, use_platform
+from tests.settings_ui import binding_editor
 
 #: 分类键的顺序 = 侧边栏顺序
 _KEYS = list(PAGES)
@@ -139,10 +133,9 @@ def test_sidebar_categories_match_pages(qapp):
         assert dlg.stack.currentIndex() == 0
         # 每个分类键都有页面 / 行容器 / 滚动区
         for key in _KEYS:
-            assert key in dlg.page_widgets
-            assert key in dlg.page_rows
-            assert key in dlg.page_scrolls
-            assert dlg.page_widgets[key].isAncestorOf(dlg.page_scrolls[key])
+            assert key in dlg.pages
+            assert dlg.pages[key].rows.count() > 0
+            assert dlg.pages[key].isAncestorOf(dlg.pages[key].scroll)
     finally:
         dlg.deleteLater()
 
@@ -155,12 +148,14 @@ def test_switching_category_shows_only_that_page(qapp):
         for row, key in enumerate(_KEYS):
             _go(dlg, key)
             assert dlg.stack.currentIndex() == row
-            assert dlg.stack.currentWidget() is dlg.page_widgets[key]
+            assert dlg.stack.currentWidget() is dlg.pages[key]
             # 本页的控件可见、其它页的控件不可见
-            for other, attr in _PAGE_WIDGETS.items():
-                widget = getattr(dlg, attr)
-                assert dlg.page_widgets[other].isAncestorOf(widget), (key, other)
-                assert widget.isVisibleTo(dlg) is (other == key), (key, other)
+            for other, page in dlg.pages.items():
+                rows = page.findChildren(SettingsRow)
+                assert rows
+                for setting in rows:
+                    assert page.isAncestorOf(setting.control), (key, other)
+                    assert setting.control.isVisibleTo(dlg) is (other == key), (key, other)
     finally:
         dlg.close()
         dlg.deleteLater()
@@ -225,7 +220,8 @@ def test_rows_are_more_spacious_than_before(qapp):
     """同一分类内的设置项行距加大（原来 QFormLayout 默认约 6px）。"""
     dlg = _dialog()
     try:
-        for key, rows in dlg.page_rows.items():
+        for key, page in dlg.pages.items():
+            rows = page.rows
             assert rows.spacing() == ROW_SPACING, key
             assert rows.spacing() >= 12, key
     finally:
@@ -234,7 +230,7 @@ def test_rows_are_more_spacious_than_before(qapp):
 
 def _page_row_widgets(dlg: SettingsDialog, key: str) -> list[SettingsRow]:
     """某分类页里的所有设置行（末尾的 stretch 不算）。"""
-    rows = dlg.page_rows[key]
+    rows = dlg.pages[key].rows
     widgets = [rows.itemAt(i).widget() for i in range(rows.count())]
     return [w for w in widgets if w is not None]
 
@@ -278,6 +274,7 @@ def test_row_layout_label_left_control_right(qapp):
 def test_gutter_baseline_and_button_alignment(qapp):
     """统一基线 GUTTER：四边留白、侧边栏/恢复默认、内容文本、底部按钮都用它。"""
     dlg = _dialog()
+    display = dlg.pages["display"]
     dlg.show()
     qapp.processEvents()
     try:
@@ -289,15 +286,15 @@ def test_gutter_baseline_and_button_alignment(qapp):
         assert dlg.nav_list.geometry().x() == GUTTER
         assert dlg.reset_btn.mapTo(dlg, QPoint(0, 0)).x() == GUTTER
         # 侧边栏右缘 → 内容文本 = 基线
-        title = dlg.page_titles["display"]
+        title = display.title
         assert title.mapTo(dlg, QPoint(0, 0)).x() == (
             dlg.nav_list.geometry().right() + 1 + GUTTER
         )
         # 右侧：下拉框与底部按钮共用同一条右缘（窗口宽 - 基线）
         _go(dlg, "display")
         baseline = dlg.width() - GUTTER
-        assert dlg.ratio_combo.mapTo(
-            dlg, QPoint(dlg.ratio_combo.width(), 0)
+        assert display.ratio_combo.mapTo(
+            dlg, QPoint(display.ratio_combo.width(), 0)
         ).x() == baseline
         assert dlg.button_box.mapTo(
             dlg, QPoint(dlg.button_box.width(), 0)
@@ -314,7 +311,7 @@ def test_header_matches_first_nav_item(qapp):
     qapp.processEvents()
     try:
         nav = dlg.nav_list
-        title = dlg.page_titles["display"]
+        title = dlg.pages["display"].title
         for font in (nav.font(), title.font()):
             assert font.pixelSize() == 15, font.pixelSize()
             assert font.bold() is True
@@ -338,25 +335,24 @@ def test_boolean_settings_are_pill_switches(qapp):
     """所有布尔设置全部是胶囊开关；文本在行标签上，开关本身不显示文字。"""
     dlg = _dialog()
     try:
-        attrs = (
-            "auto_locate_check",
-            "bg_ratio_check",
-            "layer_outline_check",
-            "recursive_check",
-            "experimental_recovery_check",
-            "console_check",
-            "pdf_check",
-            "report_options_check",
-            "report_hide_clean_check",
-        )
-        for attr in attrs:
-            widget = getattr(dlg, attr)
-            assert isinstance(widget, ToggleSwitch), attr
-            assert widget.text() == "", attr
+        switches = dlg.findChildren(ToggleSwitch)
+        assert {w.accessibleName() for w in switches} == {
+            "切换图层时自动定位与缩放",
+            "bg / bg 拷贝 使用独立的自动显示比例",
+            "显示当前图层的蓝色虚线边界框",
+            "递归扫描子文件夹",
+            EXPERIMENTAL_RECOVERY_LABEL,
+            "打包产物关闭控制台窗口（仅 Windows）",
+            "完成监制后自动生成返修单",
+            "生成返修单前显示选项窗口",
+            "总览表隐藏无问题的 PSD（全部图层通过）",
+        }
+        for widget in switches:
+            assert widget.text() == ""
             row = widget.parentWidget()
-            assert isinstance(row, SettingsRow), attr
-            assert row.label.text(), attr
-            assert widget.accessibleName() == row.label.text(), attr
+            assert isinstance(row, SettingsRow)
+            assert row.label.text()
+            assert widget.accessibleName() == row.label.text()
     finally:
         dlg.deleteLater()
 
@@ -364,17 +360,18 @@ def test_boolean_settings_are_pill_switches(qapp):
 def test_clicking_switch_row_updates_setting(qapp):
     """点行最右边的开关 → 状态改变，确定后写回该设置。"""
     dlg = _dialog()
+    display = dlg.pages["display"]
     dlg.show()
     qapp.processEvents()
     try:
         _go(dlg, "display")
-        before = dlg.layer_outline_check.isChecked()
+        before = display.layer_outline_check.isChecked()
         QTest.mouseClick(
-            dlg.layer_outline_check,
+            display.layer_outline_check,
             Qt.MouseButton.LeftButton,
-            pos=dlg.layer_outline_check.rect().center(),
+            pos=display.layer_outline_check.rect().center(),
         )
-        assert dlg.layer_outline_check.isChecked() is (not before)
+        assert display.layer_outline_check.isChecked() is (not before)
         out = Settings()
         dlg.apply_to(out)
         assert out.show_layer_outline is (not before)
@@ -386,6 +383,9 @@ def test_clicking_switch_row_updates_setting(qapp):
 def test_disabled_control_greys_its_row_label(qapp):
     """控件置灰时，该行文本跟着置灰（不能只有下拉框是灰的）。"""
     dlg = _dialog()
+    display = dlg.pages["display"]
+    compare = dlg.pages["compare"]
+    report = dlg.pages["report"]
     try:
         def row_of(control) -> SettingsRow:
             row = control.parentWidget()
@@ -393,28 +393,28 @@ def test_disabled_control_greys_its_row_label(qapp):
             return row
 
         # JPEG 质量：默认 PNG → 整行置灰；切到 JPEG 恢复
-        assert not dlg.report_quality_combo.isEnabled()
-        assert not row_of(dlg.report_quality_combo).label.isEnabled()
-        dlg.report_image_combo.setCurrentIndex(
-            dlg.report_image_combo.findData("jpeg")
+        assert not report.report_quality_combo.isEnabled()
+        assert not row_of(report.report_quality_combo).label.isEnabled()
+        report.report_image_combo.setCurrentIndex(
+            report.report_image_combo.findData("jpeg")
         )
-        assert dlg.report_quality_combo.isEnabled()
-        assert row_of(dlg.report_quality_combo).label.isEnabled()
+        assert report.report_quality_combo.isEnabled()
+        assert row_of(report.report_quality_combo).label.isEnabled()
 
         # bg 独立比例：默认关 → 两个比例行整行置灰；打开开关即恢复
-        assert not dlg.bg_ratio_combo.isEnabled()
-        assert not row_of(dlg.bg_ratio_combo).label.isEnabled()
-        assert not row_of(dlg.bg_copy_ratio_combo).label.isEnabled()
-        dlg.bg_ratio_check.setChecked(True)
-        assert row_of(dlg.bg_ratio_combo).label.isEnabled()
-        assert row_of(dlg.bg_copy_ratio_combo).label.isEnabled()
+        assert not display.bg_ratio_combo.isEnabled()
+        assert not row_of(display.bg_ratio_combo).label.isEnabled()
+        assert not row_of(display.bg_copy_ratio_combo).label.isEnabled()
+        display.bg_ratio_check.setChecked(True)
+        assert row_of(display.bg_ratio_combo).label.isEnabled()
+        assert row_of(display.bg_copy_ratio_combo).label.isEnabled()
 
         # 手动对比 → 切换速度整行置灰
-        dlg.compare_mode_combo.setCurrentIndex(
-            dlg.compare_mode_combo.findData("manual")
+        compare.compare_mode_combo.setCurrentIndex(
+            compare.compare_mode_combo.findData("manual")
         )
-        assert not dlg.compare_speed_combo.isEnabled()
-        assert not row_of(dlg.compare_speed_combo).label.isEnabled()
+        assert not compare.compare_speed_combo.isEnabled()
+        assert not row_of(compare.compare_speed_combo).label.isEnabled()
     finally:
         dlg.deleteLater()
 
@@ -423,7 +423,7 @@ def test_report_quality_combo_offers_low_tiers(qapp):
     """JPEG 质量档位扩到 40～95：新档只有数值，80 保留默认标记。"""
     dlg = _dialog()
     try:
-        combo = dlg.report_quality_combo
+        combo = dlg.pages["report"].report_quality_combo
         assert [combo.itemText(i) for i in range(combo.count())] == [
             "40%", "50%", "60%", "70%", "80%（默认）", "90%", "95%",
         ]
@@ -441,7 +441,7 @@ def test_report_quality_combo_falls_back_to_default(qapp):
     settings.report_jpeg_quality = 55
     dlg = SettingsDialog(settings)
     try:
-        assert dlg.report_quality_combo.currentData() == 80
+        assert dlg.pages["report"].report_quality_combo.currentData() == 80
     finally:
         dlg.deleteLater()
 
@@ -484,9 +484,9 @@ def test_divider_between_hint_and_rows(qapp):
         for key in _KEYS:
             _go(dlg, key)
             qapp.processEvents()
-            hint = dlg.page_hints[key]
-            divider = dlg.page_dividers[key]
-            scroll = dlg.page_scrolls[key]
+            hint = dlg.pages[key].hint
+            divider = dlg.pages[key].divider
+            scroll = dlg.pages[key].scroll
             assert divider.height() == 1, key
             above = divider.mapTo(dlg, QPoint(0, 0)).y() - (
                 hint.mapTo(dlg, QPoint(0, 0)).y() + hint.height()
@@ -504,6 +504,7 @@ def test_divider_between_hint_and_rows(qapp):
 def test_header_stays_fixed_while_scrolling(qapp):
     """标题 / 说明 / 分割线在滚动时不动（它们在滚动区之外）。"""
     dlg = _dialog()
+    display = dlg.pages["display"]
     dlg.setMinimumSize(0, 0)
     dlg.show()
     dlg.resize(720, 300)
@@ -513,12 +514,12 @@ def test_header_stays_fixed_while_scrolling(qapp):
         _go(dlg, "display")
         qapp.processEvents()
         fixeds = [
-            dlg.page_titles["display"],
-            dlg.page_hints["display"],
-            dlg.page_dividers["display"],
+            display.title,
+            display.hint,
+            display.divider,
         ]
         before = [w.mapTo(dlg, QPoint(0, 0)).y() for w in fixeds]
-        bar = dlg.page_scrolls["display"].verticalScrollBar()
+        bar = display.scroll.verticalScrollBar()
         assert bar.maximum() > 0, "压矮后应可滚动"
         bar.setValue(bar.maximum())
         qapp.processEvents()
@@ -532,18 +533,19 @@ def test_header_stays_fixed_while_scrolling(qapp):
 def test_scrollbar_sits_on_baseline_and_controls_keep_gap(qapp):
     """滚动条右缘压基线；控件右缘让到滚动条左侧 SCROLL_GAP；无滚动条时回基线。"""
     dlg = _dialog()
+    display = dlg.pages["display"]
     dlg.setMinimumSize(0, 0)
     dlg.show()
     qapp.processEvents()
     try:
         _go(dlg, "display")
         qapp.processEvents()
-        scroll = dlg.page_scrolls["display"]
+        scroll = display.scroll
         bar = scroll.verticalScrollBar()
 
         # 1) 不滚动：滚动条隐藏，控件压基线
         assert not bar.isVisible()
-        assert _right(dlg.ratio_combo, dlg) == dlg.width() - GUTTER
+        assert _right(display.ratio_combo, dlg) == dlg.width() - GUTTER
 
         # 2) 压矮：滚动条出现在最右（右缘 = 基线），控件让出 6px
         dlg.resize(720, 300)
@@ -552,15 +554,15 @@ def test_scrollbar_sits_on_baseline_and_controls_keep_gap(qapp):
         assert bar.isVisible()
         baseline = dlg.width() - GUTTER
         assert _right(bar, dlg) == baseline
-        assert _right(dlg.ratio_combo, dlg) == _right(bar, dlg) - SCROLL_GAP - bar.width()
-        assert bar.mapTo(dlg, QPoint(0, 0)).x() - _right(dlg.ratio_combo, dlg) == SCROLL_GAP
+        assert _right(display.ratio_combo, dlg) == _right(bar, dlg) - SCROLL_GAP - bar.width()
+        assert bar.mapTo(dlg, QPoint(0, 0)).x() - _right(display.ratio_combo, dlg) == SCROLL_GAP
 
         # 3) 恢复高度：滚动条隐藏，控件回到基线
         dlg.resize(*DEFAULT_DIALOG_SIZE)
         qapp.processEvents()
         qapp.processEvents()
         assert not bar.isVisible()
-        assert _right(dlg.ratio_combo, dlg) == dlg.width() - GUTTER
+        assert _right(display.ratio_combo, dlg) == dlg.width() - GUTTER
     finally:
         dlg.close()
         dlg.deleteLater()
@@ -619,7 +621,7 @@ def test_keyboard_still_changes_combo(qapp):
     dlg.show()
     qapp.processEvents()
     try:
-        combo = dlg.issue_scope_combo
+        combo = dlg.pages["display"].issue_scope_combo
         combo.setFocus()
         qapp.processEvents()
         before = combo.currentIndex()
@@ -645,19 +647,21 @@ def test_cross_category_edits_all_applied_on_ok(qapp):
     """在三个分类里各改几项 → 确定：全部写回（不是只保存当前显示的那一页）。"""
     out = Settings()
     dlg = _dialog(Settings())
+    display = dlg.pages["display"]
     try:
         # 显示：自动显示比例 60% → 40%
-        dlg.ratio_combo.setCurrentIndex(dlg.ratio_combo.findData(0.4))
+        display.ratio_combo.setCurrentIndex(display.ratio_combo.findData(0.4))
         # 返修单：填名称、关掉完成后自动生成
         _go(dlg, "report")
-        dlg.report_name_edit.setText("第 5 话 返修")
-        dlg.pdf_check.setChecked(False)
+        dlg.pages["report"].report_name_edit.setText("第 5 话 返修")
+        dlg.pages["report"].pdf_check.setChecked(False)
         # 快捷键与滚轮：裸滚轮改为缩放
         _go(dlg, "shortcut")
-        dlg.wheel_mode_combo.setCurrentIndex(dlg.wheel_mode_combo.findData("zoom"))
+        wheel = dlg.shortcuts.wheel_mode_combo
+        wheel.setCurrentIndex(wheel.findData("zoom"))
         # 再切回显示页：先前改的值还在（切页不重建控件）
         _go(dlg, "display")
-        assert dlg.ratio_combo.currentData() == 0.4
+        assert display.ratio_combo.currentData() == 0.4
 
         dlg.apply_to(out)
         assert out.layer_display_ratio == 0.4
@@ -674,12 +678,14 @@ def test_cancel_discards_edits_from_every_category(qapp):
     before = copy.deepcopy(settings)
     dlg = _dialog(settings)
     try:
-        dlg.ratio_combo.setCurrentIndex(dlg.ratio_combo.findData(0.4))
+        ratio = dlg.pages["display"].ratio_combo
+        ratio.setCurrentIndex(ratio.findData(0.4))
         _go(dlg, "report")
-        dlg.report_name_edit.setText("不该保存")
-        dlg.pdf_check.setChecked(False)
+        dlg.pages["report"].report_name_edit.setText("不该保存")
+        dlg.pages["report"].pdf_check.setChecked(False)
         _go(dlg, "shortcut")
-        dlg.wheel_mode_combo.setCurrentIndex(dlg.wheel_mode_combo.findData("zoom"))
+        wheel = dlg.shortcuts.wheel_mode_combo
+        wheel.setCurrentIndex(wheel.findData("zoom"))
         assert settings == before, "改控件期间不允许碰 Settings"
 
         dlg.reject()
@@ -689,10 +695,10 @@ def test_cancel_discards_edits_from_every_category(qapp):
         # 重新打开：显示的是原设置（用户视角就是"没改过"）
         again = _dialog(settings)
         try:
-            assert again.report_name_edit.text() == ""
-            assert again.pdf_check.isChecked() is True
-            assert again.wheel_mode_combo.currentData() == DEFAULT_WHEEL_MODE
-            assert again.ratio_combo.currentData() == before.layer_display_ratio
+            assert again.pages["report"].report_name_edit.text() == ""
+            assert again.pages["report"].pdf_check.isChecked() is True
+            assert again.shortcuts.wheel_mode_combo.currentData() == DEFAULT_WHEEL_MODE
+            assert again.pages["display"].ratio_combo.currentData() == before.layer_display_ratio
         finally:
             again.deleteLater()
     finally:
@@ -704,13 +710,98 @@ def test_keybindings_subdialog_discarded_by_cancel(qapp):
     settings = Settings()
     dlg = _dialog(settings)
     try:
-        kb = KeybindingsDialog(settings)
-        kb._core_edits["prev_psd"].setKeySequence(QKeySequence("F1"))
-        dlg._kb_dialog = kb
-        dlg.reject()
+        def rebind(kb):
+            binding_editor(kb, "上一个 PSD").setKeySequence(QKeySequence("F1"))
+            kb.accept()
+            return kb.result()
+
+        with patch.object(KeybindingsDialog, "exec", rebind):
+            dlg.shortcuts.kb_button.click()
+        draft = Settings()
+        dlg.apply_to(draft)
+        assert draft.binding("prev_psd") == "F1"
+        dlg.button_box.button(QDialogButtonBox.StandardButton.Cancel).click()
         assert settings.keybindings["prev_psd"] == "Up"
     finally:
         dlg.deleteLater()
+
+
+def test_reopen_keybindings_preserves_last_accepted_edit_and_reset(qapp):
+    settings = Settings()
+    settings.keybindings["prev_psd"] = "F2"
+    dialog = _dialog(settings)
+    seen = []
+
+    def edit(kb):
+        editor = binding_editor(kb, "上一个 PSD")
+        seen.append(editor.keySequence().toString())
+        editor.setKeySequence(QKeySequence("F3" if len(seen) == 1 else "F4"))
+        if len(seen) == 2:
+            kb.reject()
+        else:
+            kb.accept()
+        return kb.result()
+
+    try:
+        with patch.object(KeybindingsDialog, "exec", edit):
+            dialog.shortcuts.kb_button.click()
+            dialog.shortcuts.kb_button.click()
+            assert seen == ["F2", "F3"]
+            draft = Settings()
+            dialog.apply_to(draft)
+            assert draft.binding("prev_psd") == "F3"
+            dialog.reset_btn.click()
+            dialog.shortcuts.kb_button.click()
+            assert seen[-1] == "Up"
+            dialog.apply_to(draft)
+            assert draft.binding("prev_psd") == "F4"
+        assert settings.binding("prev_psd") == "F2"
+    finally:
+        dialog.deleteLater()
+
+
+@pytest.mark.parametrize(
+    "platform, width_dp, position_mode, memory_policy, ui_scale",
+    [
+        (PlatformFacts("linux", "x86_64"), "1097", "visual", "balanced", 1.0),
+        (PlatformFacts("android", "arm64"), "393", "fast", "aggressive", 0.55),
+        (PlatformFacts("android", "arm64"), "1097", "fast", "aggressive", 0.75),
+    ],
+    ids=["desktop", "android-phone", "android-tablet"],
+)
+def test_reset_and_commit_all_categories_preserves_other_settings(
+    qapp, monkeypatch, platform, width_dp, position_mode, memory_policy, ui_scale,
+):
+    monkeypatch.setenv(ANDROID_SW_DP_ENV, width_dp)
+    settings = Settings(
+        layer_display_ratio=1.5, auto_locate=False, bg_ratio_enabled=True,
+        bg_display_ratio=0.53, bg_copy_display_ratio=0.47,
+        issue_scope="layer", show_layer_outline=False, layer_outline_width=6.0,
+        compare_form="split", compare_mode="manual", compare_speed_hz=3,
+        recursive_scan=True, experimental_mismatch_recovery=True, hide_console=False,
+        generate_pdf_on_complete=False, report_show_options=False, report_name="草稿",
+        report_image_format="jpeg", report_jpeg_quality=40, report_hide_clean_files=False,
+        wheel_mode="zoom", issue_scheme="问题大类", continuous_annotation=True,
+    )
+    settings.update.proxy = "http://localhost:9000"
+    settings.poprako.nickname = "测试"
+    settings.keybindings["prev_psd"] = "F2"
+    before = copy.deepcopy(settings)
+    committed = []
+    with use_platform(platform):
+        dialog = SettingsDialog(settings, commit_settings=lambda draft: committed.append(draft) or True)
+        try:
+            dialog.reset_btn.click()
+            assert settings == before and not committed
+            dialog.button_box.button(QDialogButtonBox.StandardButton.Ok).click()
+            assert dialog.result() == SettingsDialog.DialogCode.Accepted
+            expected = Settings(
+                position_mode=position_mode, memory_policy=memory_policy, ui_scale=ui_scale,
+                continuous_annotation=True, update=before.update, poprako=before.poprako,
+            )
+            assert committed == [expected]
+        finally:
+            dialog.deleteLater()
 
 
 def test_main_window_ok_saves_every_category(qapp):
@@ -724,14 +815,15 @@ def test_main_window_ok_saves_every_category(qapp):
         qapp.processEvents()
         try:
             def fake_exec(dialog):          # 模拟用户操作后点「确定」
-                dialog.ratio_combo.setCurrentIndex(
-                    dialog.ratio_combo.findData(0.4)
+                dialog.pages["display"].ratio_combo.setCurrentIndex(
+                    dialog.pages["display"].ratio_combo.findData(0.4)
                 )
                 dialog.nav_list.setCurrentRow(_KEYS.index("report"))
                 QApplication.processEvents()
-                dialog.report_name_edit.setText("跨分类")
-                dialog.pdf_check.setChecked(False)
-                return SettingsDialog.DialogCode.Accepted
+                dialog.pages["report"].report_name_edit.setText("跨分类")
+                dialog.pages["report"].pdf_check.setChecked(False)
+                dialog.accept()
+                return dialog.result()
 
             with patch.object(SettingsDialog, "exec", fake_exec):
                 window.open_settings_dialog()
@@ -778,6 +870,7 @@ def test_intro_sits_above_categories(qapp):
 
 def test_experimental_recovery_switch_location_and_default(qapp):
     dlg = _dialog()
+    task = dlg.pages["task"]
     dlg.show()
     qapp.processEvents()
     try:
@@ -789,10 +882,10 @@ def test_experimental_recovery_switch_location_and_default(qapp):
             EXPERIMENTAL_RECOVERY_LABEL,
             "打包产物关闭控制台窗口（仅 Windows）",
         ]
-        assert isinstance(dlg.experimental_recovery_check, ToggleSwitch)
-        assert dlg.experimental_recovery_check.isChecked() is False
-        assert dlg.experimental_recovery_check.accessibleName() == EXPERIMENTAL_RECOVERY_LABEL
-        assert dlg.experimental_recovery_check.toolTip()
+        assert isinstance(task.experimental_recovery_check, ToggleSwitch)
+        assert task.experimental_recovery_check.isChecked() is False
+        assert task.experimental_recovery_check.accessibleName() == EXPERIMENTAL_RECOVERY_LABEL
+        assert task.experimental_recovery_check.toolTip()
         # 新行遵守右对齐规范（开关宽度保持自身尺寸、贴右缘）
         row = rows[1]
         assert row.control.width() == row.control.sizeHint().width()
@@ -820,40 +913,28 @@ def test_experimental_recovery_warning_copy():
 
 def test_experimental_recovery_warning_accept_and_revert(qapp):
     dlg = _dialog()
+    switch = dlg.pages["task"].experimental_recovery_check
+    questions = []
+    answers = iter(["取消", "我已了解风险，仍要开启", "我已了解风险，仍要开启"])
+
+    def respond(box):
+        questions.append((box.windowTitle(), box.text()))
+        answer = next(answers)
+        button, = (b for b in box.buttons() if b.text() == answer)
+        button.click()
+        return box.result()
+
     try:
-        with patch(
-            "mangaproof.ui.settings_dialog.confirm_experimental_recovery_risk",
-            return_value=False,
-        ) as ask:
-            dlg.experimental_recovery_check.setChecked(True)
-            assert dlg.experimental_recovery_check.isChecked() is False
-            assert ask.call_count == 1
-
-        with patch(
-            "mangaproof.ui.settings_dialog.confirm_experimental_recovery_risk",
-            return_value=True,
-        ) as ask:
-            dlg.experimental_recovery_check.setChecked(True)
-            assert dlg.experimental_recovery_check.isChecked() is True
-            assert ask.call_count == 1
-
-        # 关闭不弹窗
-        with patch(
-            "mangaproof.ui.settings_dialog.confirm_experimental_recovery_risk",
-            side_effect=AssertionError("关闭开关不应弹窗"),
-        ):
-            dlg.experimental_recovery_check.setChecked(False)
-            assert dlg.experimental_recovery_check.isChecked() is False
-
-        # 每次重新开启都弹
-        with patch(
-            "mangaproof.ui.settings_dialog.confirm_experimental_recovery_risk",
-            return_value=True,
-        ) as ask:
-            dlg.experimental_recovery_check.setChecked(True)
-            assert dlg.experimental_recovery_check.isChecked() is True
-            assert ask.call_count == 1
-
+        with patch.object(QMessageBox, "exec", respond):
+            switch.click()
+            assert not switch.isChecked()
+            assert questions == [("实验性功能风险提示", EXPERIMENTAL_RECOVERY_WARNING_TEXT)]
+            switch.click()
+            assert switch.isChecked() and len(questions) == 2
+            switch.click()
+            assert not switch.isChecked() and len(questions) == 2
+            switch.click()
+            assert switch.isChecked() and len(questions) == 3
         out = Settings()
         dlg.apply_to(out)
         assert out.experimental_mismatch_recovery is True
@@ -862,22 +943,16 @@ def test_experimental_recovery_warning_accept_and_revert(qapp):
 
 
 def test_reset_defaults_resets_experimental_recovery_without_warning(qapp):
-    settings = Settings()
-    settings.experimental_mismatch_recovery = True
-    dlg = _dialog(settings)
-    try:
-        assert dlg.experimental_recovery_check.isChecked() is True
-        with patch(
-            "mangaproof.ui.settings_dialog.confirm_experimental_recovery_risk",
-            side_effect=AssertionError("复位不应弹窗"),
-        ) as ask:
-            dlg._reset_defaults()
-            assert dlg.experimental_recovery_check.isChecked() is (
-                DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY
-            )
-            assert ask.call_count == 0
-    finally:
-        dlg.deleteLater()
+    with patch.object(QMessageBox, "exec") as ask:
+        dlg = _dialog(Settings(experimental_mismatch_recovery=True))
+        try:
+            switch = dlg.pages["task"].experimental_recovery_check
+            assert switch.isChecked()
+            dlg.reset_btn.click()
+            assert switch.isChecked() is DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY
+            ask.assert_not_called()
+        finally:
+            dlg.deleteLater()
 
 
 def test_experimental_recovery_settings_persistence(tmp_path):

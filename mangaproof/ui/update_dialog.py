@@ -43,9 +43,8 @@
 4. **源码运行只检查、不下载**（2026-09-26 补充）：更新包是打包好的二进制发行版
    （.zip / .tar.gz / .apk，见 ``update/detector.py`` 的 ``_TARGETS``），对源码树
    没有意义 —— 源码运行的正确更新方式是 ``git pull``。判定走
-   `utils.platform.is_source_run()`，**在构造时定一次**，只由
-   :meth:`UpdateDialog._download_enabled` / :meth:`UpdateDialog._download_tooltip`
-   读出，于是右侧按钮恒置灰（仍遵守第 2 条的"常驻置灰、不做 show/hide"）；
+   `utils.platform.is_source_run()`，**在构造时定一次**。更新会话禁止下载，
+   右侧按钮恒置灰（仍遵守第 2 条的"常驻置灰、不做 show/hide"）。
    「该怎么更新」写进输出区（:data:`SOURCE_RUN_HINT`）且**插在版本行之后**——
    输出区固定 180px、每个新动作又把滚动位置归零，提示只有落在首屏才读得到。
    源码运行下永远拿不到已下载的包，所以「安装更新」分支天然不可达，
@@ -96,6 +95,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
@@ -116,25 +117,30 @@ from PySide6.QtWidgets import (
 
 from mangaproof import APP_NAME
 from mangaproof.config.settings import (
-    R2_PUBLIC_BASE,
     SPEED_LIMIT_CHOICES,
     UPDATE_BRANCHES,
     UPDATE_CHANNELS,
     Settings,
     UpdateSettings,
 )
+from mangaproof.ui.update_jobs import UpdateJobs
 from mangaproof.ui.update_worker import (
     CacheClearWorker,
-    CheckOutcome,
     ProxyTestWorker,
     UpdateCheckWorker,
     UpdateDownloadWorker,
 )
 from mangaproof.ui.theme import COLOR_BORDER, COLOR_TEXT_DIM
 from mangaproof.update import cdk_store
-from mangaproof.update.errors import UpdateError
+from mangaproof.update.cache import CacheClearReport
 from mangaproof.update.humanize import human_size, human_speed
-from mangaproof.update.models import CheckResult
+from mangaproof.update.models import CheckOutcome, DownloadedPackage
+from mangaproof.update.session import (
+    PackageAction,
+    UpdatePhase,
+    UpdateSelection,
+    UpdateSession,
+)
 from mangaproof.utils.platform import is_android_strict, is_source_run
 from mangaproof.ui.widgets import PROXY_PLACEHOLDER, NoWheelComboBox
 
@@ -174,11 +180,6 @@ BUTTON_GAP = 10
 #: 的两条推理：下限保证表单永不被压缩；上不封顶则让**多余高度归输出区**。
 #: 取值权衡：够放"发现新版本 + 文件 + 大小"而不用滚动，又不至于让空闲窗口太高。
 STATUS_AREA_HEIGHT = 180
-
-#: 关窗/取消时等待后台线程自行退出的时长（ms）。
-#: 只等"一定很快退出"的线程；等不到就脱离交给主窗口托管，**绝不长时间阻塞 UI**
-#: （原来的 2000ms 等待就是"卡死一小会"的来源）。
-_ABORT_WAIT_MS = 250
 
 #: 渠道显示名（值 → UI 文案）
 CHANNEL_LABELS: dict[str, str] = {
@@ -256,12 +257,11 @@ def _speed_label(value: int) -> str:
 class UpdateDialog(QDialog):
     """「关于 → 更新」打开的更新页面。"""
 
-    #: 用户在对话框里确认了配置（点「保存并检查更新」或「下载更新」）→ 主窗口负责写 settings.json
+    #: 提交成功后通知观察者。主窗口通过同步回调决定是否可以继续检查或下载。
     settings_committed = Signal()
-    #: 更新包已下载并校验通过，请求主程序启动安装器并退出（需求 §46）。
-    #: 载荷是 ``(包路径, SHA-256)`` —— 校验值必须随信号一起递出去，因为本对话框
-    #: 在 emit 之后立刻 accept() 关闭，主窗口不能再回来向它要（需求 §53：
-    #: 安装器要拿这个值在替换文件前复核，缺失就只能跳过哈希校验）。
+    #: 关闭对话框前把已校验的路径、摘要与本次下载的目标版本一并交给主窗口。
+    package_install_requested = Signal(object)  # DownloadedPackage
+    #: 兼容已有的二元组订阅者，两个信号只需订阅其一。
     install_requested = Signal(object)      # (Path, str)
 
     def __init__(
@@ -271,6 +271,8 @@ class UpdateDialog(QDialog):
         source_run: bool | None = None,
         android: bool | None = None,
         parent: QWidget | None = None,
+        commit_settings: Callable[[Settings], bool] | None = None,
+        jobs: UpdateJobs | None = None,
     ):
         """``source_run`` / ``android`` 仅供测试注入运行形态（照
         `utils/platform.is_source_run` 的可注入做法）：默认 ``None`` 表示按真实
@@ -285,33 +287,17 @@ class UpdateDialog(QDialog):
         self.setMinimumWidth(DIALOG_MIN_WIDTH)
 
         self._settings = settings
-        #: 是否源码运行：源码运行只允许「检查更新」，不提供更新包下载
-        #: （见 SOURCE_RUN_HINT）。整个更新页只有这一处读它，其余判定都走
-        #: _download_enabled() / _download_tooltip()，避免判据散落。
-        self._source_run = bool(is_source_run() if source_run is None else source_run)
-        #: 是否 Android（需求 §65）：安装由**系统包管理器**完成，因此
-        #: ①「清理升级缓存」置灰（那两个目录是桌面安装器体系的东西）；
-        #: ②完成态文案不说"启动安装器/程序会退出重启"。
-        self._android = bool(is_android_strict() if android is None else android)
+        self._commit_settings = commit_settings
+        self._session = UpdateSession(
+            source_run=is_source_run() if source_run is None else source_run,
+            android=is_android_strict() if android is None else android,
+        )
         # draft：点「取消」时丢弃，点「保存并检查更新」（或「下载更新」）时提交
         # （需求 §13）。**下载前也提交**：否则检查之后改的代理/限速只改界面，
         # 既不下发给下载线程也不写盘。
         self._draft = UpdateSettings.from_dict(settings.update.to_dict())
-        self._check_worker: UpdateCheckWorker | None = None
-        self._download_worker: UpdateDownloadWorker | None = None
-        self._proxy_worker: ProxyTestWorker | None = None
-        self._cache_worker: CacheClearWorker | None = None
-        self._result: CheckResult | None = None
-        self._outcome: CheckOutcome | None = None
-        self._package: Path | None = None
-        self._package_sha256: str = ""       # 下载后本地算出的 SHA-256（传给安装器复核）
-        self._state = "idle"        # idle / checking / checked / no_update / update_available / downloading / done
-        #: 本轮检查用的分支/渠道：用来判断"检查完之后有没有被改过"（改了 → 结果失效）
-        self._checked_branch: str | None = None
-        self._checked_channel: str | None = None
-        #: 关窗时"脱离"出去的线程（信号已摘，等它自己收尾）——主窗口会接管它们，
-        #: 见 MainWindow._adopt_update_workers
-        self._orphaned_workers: list[object] = []
+        self._jobs = jobs if jobs is not None else UpdateJobs()
+        self._closed = False
 
         self._build_ui()
         self._load_draft()
@@ -501,7 +487,7 @@ class UpdateDialog(QDialog):
         # 左：语义恒定（保存 + 检查）。右：常驻置灰，按状态在"下载 / 安装"间切换。
         self.check_btn = QPushButton(CHECK_BTN_TEXT)
         self.check_btn.setDefault(True)
-        self.check_btn.clicked.connect(self._on_check_clicked)
+        self.check_btn.clicked.connect(self._start_check)
 
         self.download_btn = QPushButton(DOWNLOAD_BTN_TEXT)
         self.download_btn.clicked.connect(self._on_download_clicked)
@@ -522,7 +508,7 @@ class UpdateDialog(QDialog):
         self.download_btn.setText(DOWNLOAD_BTN_TEXT)
 
         self.cancel_btn = QPushButton("取消")
-        self.cancel_btn.clicked.connect(self._on_cancel)
+        self.cancel_btn.clicked.connect(self.reject)
         # 需求 §11.7：动作按钮在左、取消在右 —— 用 HBox 固定，不交给 QDialogButtonBox。
         # 三个动作按钮**紧挨着排在最左**（清理升级缓存属于更新流程的一部分，
         # 不跟「取消」凑在一起），右侧留 stretch 把取消推到边上。
@@ -681,9 +667,9 @@ class UpdateDialog(QDialog):
         （"Token 用来绕过 IP 限速"写在输入框的占位文案里：框为空时那段字
         就是唯一的说明，比堆在这里更贴近用户正在看的地方。）
         """
-        # 用构造时定下的 self._android，而不是再调一次 is_android_strict()：
+        # 用构造时定下的 self._session.android，而不是再调一次 is_android_strict()：
         # 同一页里的运行形态判据只应有一个来源（也便于测试注入）。
-        if self._android:
+        if self._session.android:
             storage = "凭证保存在应用私有目录（受安卓沙箱保护）"
         elif cdk_store.keyring_available():
             storage = "凭证保存在系统凭据库（keyring），不写入配置文件"
@@ -705,7 +691,7 @@ class UpdateDialog(QDialog):
         self._draft.github_token = self.token_edit.text().strip()
         return self._draft
 
-    def _commit(self, *, save_cdk: bool = True) -> None:
+    def _commit(self) -> bool:
         """把 draft 提交到真实设置并发信号（需求 §13：保存由两个动作按钮触发）。
 
         「取消」不调用它 —— 未执行任何动作的修改直接丢弃。
@@ -715,35 +701,59 @@ class UpdateDialog(QDialog):
         见 :mod:`mangaproof.update.cdk_store`。
         """
         draft = self._collect_draft()
-        if save_cdk:
-            # 写入 keyring 成功时 draft.cdk / draft.github_token 会被清空（需求 §14）
-            cdk_store.save_cdk(draft, self.cdk_edit.text().strip())
-            cdk_store.save_github_token(draft, self.token_edit.text().strip())
-        self._settings.update = draft
+        restore = cdk_store.credential_rollback() if self._commit_settings is not None else None
+        # 写入 keyring 成功时 draft.cdk / draft.github_token 会被清空（需求 §14）
+        cdk_store.save_cdk(draft, self.cdk_edit.text().strip())
+        cdk_store.save_github_token(draft, self.token_edit.text().strip())
+        # 下一次收集表单时会改动 draft，不要让它与已生效配置共用引用。
+        candidate = replace(self._settings, update=replace(draft))
+        if self._commit_settings is not None:
+            if not self._commit_settings(candidate):
+                if restore is not None and not restore():
+                    self._show_hint("设置保存失败，无法确认系统凭据库已恢复，请核对 CDK 和 Token。")
+                else:
+                    self._show_hint("设置保存失败，请重试。")
+                return False
+        else:
+            self._settings.update = candidate.update
         self.settings_committed.emit()
+        return True
 
     # -- 按钮行为 ----------------------------------------------------------
 
-    def _on_check_clicked(self) -> None:
-        """左键：语义永远只有"保存配置 + 检查更新"（需求 §13）。
+    def _selection(self) -> UpdateSelection:
+        return UpdateSelection(
+            self.branch_combo.currentData(), self.channel_combo.currentData(),
+        )
 
-        不再像旧版那样按状态改文案去兼做下载/安装 —— 那正是"检查完之后改的设置
-        既不生效也不落盘"的来源（保存只挂在这一支上，而它随时会变成别的动作）。
-        """
-        if self._state in ("checking", "downloading"):
-            return
-        self._start_check()
+    def _package_action(self) -> PackageAction:
+        return self._session.package_action(
+            self._selection(), has_cdk=bool(self.cdk_edit.text().strip()),
+        )
 
     def _on_download_clicked(self) -> None:
-        """右键：``update_available`` → 下载（先保存配置）；``done`` → 启动安装器。"""
-        if self._state == "done" and self._package is not None:
-            # 需求 §46：由主窗口负责"启动安装器 → 确认拉起成功 → 主程序退出"；
-            # 先发信号（主窗口可能弹错误框），再关闭本对话框。
-            self.install_requested.emit((self._package, self._package_sha256))
-            self.accept()
+        """点击时重新判断，阻止排队信号绕过按钮置灰或提交无效配置。"""
+        if self._closed:
             return
-        if self._state == "update_available":
+        action = self._package_action()
+        if action is PackageAction.INSTALL:
+            package = self._session.package
+            if package is not None:
+                # 桌面安装需要退出主程序。Android 直接交给系统，关窗时照常托管线程。
+                if not self._session.android and not self._jobs.cancel_and_wait():
+                    self._show_hint("更新后台任务仍在收尾，请稍后点击「安装更新」重试。")
+                    return
+                self.package_install_requested.emit(package)
+                self.install_requested.emit((package.path, package.sha256))
+                self.accept()
+        elif action is PackageAction.DOWNLOAD:
             self._start_download()
+        elif action is PackageAction.NEEDS_CDK:
+            self._show_hint(MIRRORCHYAN_NEEDS_CDK)
+        elif action is PackageAction.STALE:
+            self._sync_actions()
+        elif action is PackageAction.SOURCE_RUN:
+            self._show_hint(SOURCE_RUN_HINT)
 
     def _on_selection_changed(self, *_args) -> None:
         """分支/渠道被改动 → 重新判定右侧按钮（可能失效，也可能改回原值而恢复）。"""
@@ -757,26 +767,20 @@ class UpdateDialog(QDialog):
         默认按钮是「取消」：这是唯一一个会删掉用户磁盘上东西的动作，
         虽然都落在临时目录里，也不该一个回车就执行。
         """
-        if self._state in ("checking", "downloading", "clearing"):
+        if self._closed or not self._session.can_clear or not self._confirm_cache_clear():
             return
-        # Android：按钮恒置灰，这里再挡一次（防"信号/时序"绕过）。被拒绝的操作
-        # 不产生副作用 —— 与下载守卫 0 同一个原则。
-        if self._android:
+        if self._closed or not self._session.start_clear():
             return
-        if not self._confirm_cache_clear():
-            return
-
-        self._state = "clearing"
+        self._set_form_enabled(False)
         self._clear_output()
         self.status_label.setText("正在清理升级缓存……")
         self.progress.setRange(0, 0)         # 不确定进度：目录里可能有上百 MB
         self._show_progress()
         self._sync_actions()
 
-        worker = CacheClearWorker(parent=self)
-        worker.finished_with.connect(self._on_cache_cleared)
-        self._cache_worker = worker
-        worker.start()
+        self._jobs.start(
+            self, CacheClearWorker(), success=self._on_cache_cleared, writes_files=True,
+        )
 
     def _confirm_cache_clear(self) -> bool:
         """弹窗确认（正文由 :func:`mangaproof.update.cache.confirm_text` 提供）。"""
@@ -794,70 +798,39 @@ class UpdateDialog(QDialog):
         box.exec()
         return box.clickedButton() is clear_btn
 
-    def _on_cache_cleared(self, report: object) -> None:
+    def _on_cache_cleared(self, report: CacheClearReport) -> None:
         """清理结束：如实展示结果，并让本轮检查结果作废（必须重新检查）。"""
-        # 注意：此刻 _state 已经是 "clearing"，不能拿它判断"原本有没有结果"；
-        # 看 _result/_package 更准（两者都还在，直到下面被清掉）。
-        had_result = self._result is not None or self._package is not None
+        if self._session.phase is not UpdatePhase.CLEARING:
+            return
+        had_result = self._session.finish_clear()
         self._reset_progress()
-        self._state = "checked"          # 通用"当前没有可执行动作"状态
-        self._result = None              # 结果作废：缓存没了，包也随之没了
-        # 已下载的包就在被删掉的目录里，哈希与路径必须一起丢掉，
-        # 绝不能让「安装更新」还亮着指向一个已经不存在的文件。
-        self._package = None
-        self._package_sha256 = ""
         self._set_form_enabled(True)
         self._clear_output()
         self.cancel_btn.setText("取消")
 
-        summary = getattr(report, "summary", None)
-        lines = [summary() if callable(summary) else "升级缓存清理结束"]
+        lines = [report.summary()]
         if had_result:
             lines += ["", CACHE_CLEARED_HINT]
         self.status_label.setText("\n".join(lines))
-        if not bool(getattr(report, "ok", False)):
+        if not report.ok:
             log.warning("升级缓存未完全清理：%s", self.status_label.text())
         self._sync_actions()
 
     # -- 按钮/提示的唯一推导出口 -------------------------------------------
 
-    def _selection_matches_checked(self) -> bool:
-        """当前分支/渠道是否仍与"这一轮检查用的"一致。
-
-        包是按检查时的分支与渠道定位的（文件名、R2 前缀、Release 目标都不同），
-        所以要改这两项就只能重新检查 —— 绝不能让用户以为在下 beta。
-        """
-        return (
-            self.branch_combo.currentData() == self._checked_branch
-            and self.channel_combo.currentData() == self._checked_channel
-        )
-
-    def _download_enabled(self) -> bool:
-        # 源码运行：右侧按钮**恒置灰**（需求：只检查、不下载）。
-        # 这一条判在状态机之前 —— 它不依赖状态，源码运行下任何状态都不该可下载。
-        if self._source_run:
-            return False
-        if self._state == "done":
-            return self._package is not None
-        if self._state != "update_available" or self._result is None:
-            return False
-        return self._selection_matches_checked()
-
-    def _download_tooltip(self) -> str:
-        # 同上：运行形态的解释优先于状态解释，否则用户会看到"下载并校验更新包"
-        # 这种与灰按钮自相矛盾的提示。
-        if self._source_run:
+    def _download_tooltip(self, action: PackageAction) -> str:
+        if action is PackageAction.SOURCE_RUN:
             return SOURCE_RUN_TOOLTIP
-        if self._state == "checking":
-            return "正在检查更新，请稍候"
-        if self._state == "downloading":
-            return "正在下载更新包，请稍候"
-        if self._state == "done":
-            return "启动安装器安装已下载的更新包（安装时程序会退出并重启）"
-        if self._state == "update_available":
-            if self._selection_matches_checked():
-                return "下载并校验更新包"
+        if action is PackageAction.STALE:
             return STALE_SELECTION_HINT
+        if action is PackageAction.INSTALL:
+            return "启动安装器安装已下载的更新包（安装时程序会退出并重启）"
+        if action.enabled:
+            return "下载并校验更新包"
+        if self._session.phase is UpdatePhase.CHECKING:
+            return "正在检查更新，请稍候"
+        if self._session.phase is UpdatePhase.DOWNLOADING:
+            return "正在下载更新包，请稍候"
         return "请先点击「保存并检查更新」"
 
     def _sync_actions(self) -> None:
@@ -866,8 +839,9 @@ class UpdateDialog(QDialog):
         集中在这里的原因：旧版散落 7 处 ``setText``（检查/立即更新/立即安装并重启），
         状态一多就出现"按钮停在上一个动作的文案上"这类漂移。
         """
-        busy = self._state in ("checking", "downloading", "clearing")
-        done = self._state == "done" and self._package is not None
+        busy = self._session.busy
+        done = self._session.phase is UpdatePhase.READY
+        action = self._package_action()
 
         # 三个动作按钮：忙碌时全部不可点（取消仍可用）
         self.check_btn.setText(CHECK_BTN_TEXT)
@@ -877,16 +851,16 @@ class UpdateDialog(QDialog):
         )
 
         self.download_btn.setText(INSTALL_BTN_TEXT if done else DOWNLOAD_BTN_TEXT)
-        self.download_btn.setEnabled(self._download_enabled())
-        self.download_btn.setToolTip(self._download_tooltip())
+        self.download_btn.setEnabled(action.enabled)
+        self.download_btn.setToolTip(self._download_tooltip(action))
 
         self.cache_btn.setText(CACHE_BTN_TEXT)
         # Android：**恒置灰**（需求方决策）。那两个目录（更新包 / 安装器副本）是
         # 桌面安装器体系的东西：安卓没有独立安装器，更新包也已落到系统 Download
         # （不在那两个目录里），清它既无事可做、又会让人以为能清掉已下载的 APK。
         # 沿用"常驻置灰、不做 show/hide"的既有约定。
-        self.cache_btn.setEnabled(not busy and not self._android)
-        if self._android:
+        self.cache_btn.setEnabled(self._session.can_clear)
+        if self._session.android:
             tooltip = "Android 的更新包由系统包管理器管理，无需在此清理"
         elif busy:
             tooltip = "正在忙，请等待当前动作结束"
@@ -907,69 +881,32 @@ class UpdateDialog(QDialog):
         判据直接看详情行当前文本，不另存一个布尔量 —— 那一行还可能被下载进度
         （"已下载 / 总量 + 速度"）或 CDK 缺失提示占用，多存一份状态就会不一致。
         """
-        stale = (
-            self._state == "update_available"
-            and self._result is not None
-            and not self._selection_matches_checked()
-        )
-        if stale:
+        if self._session.stale(self._selection()):
             if self.detail_label.text() != STALE_SELECTION_HINT:
                 self._show_hint(STALE_SELECTION_HINT)
         elif self.detail_label.text() == STALE_SELECTION_HINT:
             self.detail_label.clear()
             self.detail_label.setVisible(False)
 
-    def _on_cancel(self) -> None:
-        self._orphaned_workers = self._abort_workers()
-        self.reject()
-
-    def _abort_workers(self) -> list[object]:
-        """请求取消全部后台线程并**安全脱离**，返回仍需托管收尾的线程。
-
-        实测故障：下载途中点取消 → 窗口消失后主界面卡死一小会然后闪退。两个原因：
-
-        1. 原来只对下载线程调 ``request_cancel()``，而取消要等"下一个数据块到达"
-           才生效；网络读一旦阻塞在 socket 上，就要等 read 超时（30 秒）。
-           期间窗口已经 ``accept()`` 关闭、``exec()`` 返回，模态对话框随即析构——
-           作为其子对象的 QThread 仍在运行 → Qt 报
-           ``QThread: Destroyed while thread is still running`` 并**直接 abort**
-           （闪退）。
-        2. 唯一被 ``wait()`` 等待的是代理测试线程，而且固定等 2 秒 ——
-           主线程被堵住，就是"卡死一小会"。
-
-        所以这里改成：**只发取消、短暂等一下、等不到就脱离**。脱离后的线程交给
-        主窗口托管（:meth:`MainWindow._adopt_update_workers`），在后台自然收尾；
-        信号已被 ``disown()`` 摘掉，不会再有回调去碰已析构的窗口。
-        """
-        pending: list[object] = []
-        for worker in (
-            self._check_worker, self._download_worker,
-            self._proxy_worker, self._cache_worker,
-        ):
-            if worker is None or not worker.isRunning():
-                continue
-            worker.request_cancel()
-            # 只有"一定能很快退出"的线程值得等：下载线程可能阻塞在 socket 读上
-            if worker.wait(_ABORT_WAIT_MS):
-                continue
-            worker.disown()
-            pending.append(worker)
-        return pending
+    def done(self, result: int) -> None:
+        # Esc、取消、标题栏关闭和安装后的 accept 都经过这里。
+        if self._closed:
+            return
+        self._closed = True
+        self._jobs.cancel_and_wait()
+        super().done(result)
 
     # -- 检查更新 ----------------------------------------------------------
 
     def _start_check(self) -> None:
-        self._commit()                       # 需求 §13：保存当前配置后再检查
-
-        self._state = "checking"
-        self._result = None
-        # 新一轮检查 → 上一轮下载的包作废：否则「安装更新」会留着指向旧包，
-        # 用户在"又查了一次、这次没更新"之后仍可能点到它（误装旧版本）。
-        self._package = None
-        self._package_sha256 = ""
-        # 记下本轮用的分支/渠道：之后被改动即判为"结果失效"，见 _refresh_stale_hint
-        self._checked_branch = self._draft.branch
-        self._checked_channel = self._draft.channel
+        if self._closed or self._session.busy:
+            return
+        if not self._commit() or self._closed:
+            return
+        # 只有提交成功才清除旧包。记录实际传给检查线程的分支与渠道。
+        selection = UpdateSelection(self._draft.branch, self._draft.channel)
+        if not self._session.start_check(selection):
+            return
         self._set_form_enabled(False)
         self._clear_output()
         self.cancel_btn.setText("取消")      # 下载完成后这里是「稍后」，新一轮要还原
@@ -985,34 +922,30 @@ class UpdateDialog(QDialog):
             # GitHub 渠道的"大小探测"要带 token（与下载阶段同一个请求）。
             # 必须读控件：_commit() 写 keyring 成功时 draft.github_token 已被清空。
             github_token=self.token_edit.text().strip(),
-            parent=self,
         )
-        worker.progress.connect(self.status_label.setText)
-        worker.succeeded.connect(self._on_check_ok)
-        worker.failed.connect(self._on_check_failed)
-        self._check_worker = worker
-        worker.start()
+        self._jobs.start(
+            self, worker, progress=self.status_label.setText,
+            success=self._on_check_ok, failure=self._on_check_failed,
+        )
 
     def _on_check_ok(self, outcome: CheckOutcome) -> None:
+        if not self._session.finish_check(outcome):
+            return
         self._reset_progress()
         self._set_form_enabled(True)
-        self._outcome = outcome
         # GitHub Token 被拒后回落匿名、或大小探测失败的具体原因：写到提示行，
         # 正文只报结论（"发现新版本 …"），原因读得到但不干扰。
         if outcome.notice:
             self._show_notice(outcome.notice)
 
-        if outcome.kind == "unsupported":
-            self._state = "no_update"
+        result = outcome.result
+        if result is None:
             self.status_label.setText(outcome.message)
             self._sync_actions()
             return
 
-        result = outcome.result
-        self._result = result
-        if not result.has_update:
+        if self._session.phase is UpdatePhase.UP_TO_DATE:
             # 需求 §32
-            self._state = "no_update"
             self.status_label.setText(
                 "当前已经是最新版本\n\n"
                 f"当前版本：{result.current_display}\n"
@@ -1022,7 +955,6 @@ class UpdateDialog(QDialog):
             return
 
         # 需求 §33：不自动下载，等用户点「下载更新」
-        self._state = "update_available"
         size_text = human_size(outcome.filesize) if outcome.filesize else (
             outcome.size_note or "—"
         )
@@ -1031,7 +963,7 @@ class UpdateDialog(QDialog):
         # 位置不是随手放的 —— 输出区固定 180px（STATUS_AREA_HEIGHT）且每个新动作
         # 都会把滚动位置归零（_clear_output），提示必须落在**首屏**，否则用户只看到
         # 一个灰掉的「下载更新」而读不到原因。文件/大小仍按需求照旧显示，只是排在后面。
-        guidance = f"\n\n{SOURCE_RUN_HINT}" if self._source_run else ""
+        guidance = f"\n\n{SOURCE_RUN_HINT}" if self._session.source_run else ""
         self.status_label.setText(
             "发现新版本\n\n"
             f"当前版本：{result.current_display}\n"
@@ -1043,43 +975,21 @@ class UpdateDialog(QDialog):
         )
         self._sync_actions()
 
-    def _on_check_failed(self, error: object) -> None:
+    def _on_check_failed(self, error: Exception) -> None:
+        if not self._session.fail_check():
+            return
         self._reset_progress()
         self._set_form_enabled(True)
-        self._state = "checked"
-        self._result = None
         self.status_label.setText(self._error_text(error))
         self._sync_actions()
 
     # -- 下载 --------------------------------------------------------------
 
     def _start_download(self) -> None:
-        # 守卫 0：源码运行不提供更新包下载（与 _download_enabled() 同一个判据）。
-        # 按钮此刻恒为灰的，这里再挡一次是为了防"信号/时序"绕过 —— 绝不发下载请求；
-        # 也**不落盘**（与守卫 2 同一个理由：被拒绝的操作不该产生副作用）。
-        if self._source_run:
-            self._show_hint(SOURCE_RUN_HINT)
-            return
-        if self._result is None:
-            return
-        # 守卫 1：分支/渠道被改过 → 查到的包已不对应，要求重查（按钮此刻也是灰的，
-        # 这里再挡一次是为了防"信号/时序"绕过，绝不发错包的请求）。
-        if not self._selection_matches_checked():
-            self._refresh_stale_hint()
-            self._sync_actions()
-            return
-        # 守卫 2：MirrorChyan 渠道必须先有 CDK（需求 §11.8/§18）。放在最前面**且不落盘**：
-        # 被拒绝的操作不该产生副作用；底层为空的措辞是内部术语
-        # （"CDK 为空：不得发起 MirrorChyan 下载信息请求"），不能原样丢给用户。
-        if (
-            self.channel_combo.currentData() == "mirrorchyan"
-            and not self.cdk_edit.text().strip()
-        ):
-            self._show_hint(MIRRORCHYAN_NEEDS_CDK)
-            return
         # 需求 §13 的补强：下载前把"用户此刻看到的配置"提交并落盘。
         # 旧版不提交 —— 检查完之后改的代理/限速既不下发也不保存，改了等于没改。
-        self._commit()
+        if not self._commit() or self._closed:
+            return
 
         from mangaproof.update import detector
 
@@ -1088,7 +998,18 @@ class UpdateDialog(QDialog):
             self.status_label.setText("当前系统架构暂不支持更新")
             return
 
-        self._state = "downloading"
+        cdk = self.cdk_edit.text().strip()
+        release = self._session.start_download(self._selection(), has_cdk=bool(cdk))
+        if release is None:
+            self._sync_actions()
+            return
+        # 目录准备也可能失败。先作废代理回调，避免它覆盖下载错误。
+        self._jobs.cancel()
+        try:
+            dest_dir = self._download_dir()
+        except OSError as exc:
+            self._on_download_failed(exc)
+            return
         self._set_form_enabled(False)
         self._clear_output()
         self.status_label.setText("正在准备下载……")
@@ -1100,23 +1021,19 @@ class UpdateDialog(QDialog):
         worker = UpdateDownloadWorker(
             branch=self._draft.branch,
             source=self._draft.channel,
-            release=self._result.release,
+            release=release,
             target=target,
-            dest_dir=self._download_dir(),
+            dest_dir=dest_dir,
             proxy=self._draft.proxy,
             speed_limit_mbps=self._draft.speed_limit,
-            cdk=self.cdk_edit.text().strip(),
+            cdk=cdk,
             github_token=self.token_edit.text().strip(),
-            parent=self,
         )
-        worker.progress.connect(self._on_download_progress)
-        # plan.notes（Token 被拒后回落匿名、跳过校验…）走独立提示行，
-        # 不走 progress —— 后者的文案每 100ms 被覆盖一次。
-        worker.notice.connect(self._show_notice)
-        worker.succeeded.connect(self._on_download_ok)
-        worker.failed.connect(self._on_download_failed)
-        self._download_worker = worker
-        worker.start()
+        self._jobs.start(
+            self, worker, progress=self._on_download_progress, notice=self._show_notice,
+            success=lambda _path: self._on_download_ok(worker.package),
+            failure=self._on_download_failed, writes_files=True,
+        )
 
     def _download_dir(self) -> Path:
         """更新包下载目录。
@@ -1131,9 +1048,9 @@ class UpdateDialog(QDialog):
           `MANAGE_EXTERNAL_STORAGE`，见 scripts/android/build_android.py）；
           未授予时这里会在下载阶段如实报错，不会静默失败。
         """
-        if self._android:
+        if self._session.android:
             # 直接取 android 模块，不走 platform.current()：后者按**真实**平台分发，
-            # 而这个分支由构造时定下的 self._android 决定（测试可注入）。生产环境里
+            # 而这个分支由构造时定下的 self._session.android 决定（测试可注入）。生产环境里
             # 两者一致，但显式取模块才能让"安卓分支"在桌面单测里也跑得起来。
             from mangaproof.update.platform import android as android_platform
 
@@ -1143,7 +1060,7 @@ class UpdateDialog(QDialog):
         return update_package_dir()
 
     def _on_download_progress(
-        self, done: int, total: object, speed: object, phase: str
+        self, done: int, total: int | None, speed: float | None, phase: str
     ) -> None:
         self.status_label.setText(f"{phase}…" if phase.endswith("…") is False else phase)
         total_int = int(total) if isinstance(total, int) and total > 0 else None
@@ -1162,42 +1079,44 @@ class UpdateDialog(QDialog):
         self.detail_label.setVisible(True)
         self.detail_label.setText("　".join(parts))
 
-    def _on_download_ok(self, path: object) -> None:
-        from mangaproof.update import checksum
-
+    def _on_download_ok(self, package: DownloadedPackage | None) -> None:
+        if package is None:
+            self._on_download_failed(ValueError("未收到已校验的更新包"))
+            return
+        try:
+            if not self._session.finish_package(package):
+                return
+        except ValueError as exc:
+            self._on_download_failed(exc)
+            return
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
-        self._state = "done"
-        self._package = Path(str(path))
-        # 这里算出的 SHA-256 在桌面端会作为 --sha256 传给安装器，让它在替换文件前
-        # 再校验一次（需求 §53）。**Android 不需要**：安装由系统包管理器完成，
-        # 它自己做签名校验，主程序只负责"下载时校验"这一层（决策 D）。
-        digest = checksum.sha256_of(self._package)
-        self._package_sha256 = digest
+        path, digest = package.path, package.sha256
         tail = (
             "点击「安装更新」将调起系统安装器完成安装。"
-            if self._android
+            if self._session.android
             else "点击「安装更新」将启动安装器：程序会退出并在安装完成后重启。"
         )
         self.status_label.setText(
             "更新包已下载并通过校验\n\n"
-            f"文件：{self._package.name}\n"
+            f"文件：{path.name}\n"
             f"SHA-256：{digest}\n\n"
             f"{tail}"
         )
-        self.detail_label.setText(str(self._package))
+        self.detail_label.setText(str(path))
         self.detail_label.setVisible(True)
         self._set_form_enabled(False)
         self.cancel_btn.setText("稍后")
         self._sync_actions()
 
-    def _on_download_failed(self, error: object) -> None:
+    def _on_download_failed(self, error: Exception) -> None:
         from mangaproof.update.downloader import DownloadCancelled
 
+        if not self._session.fail_download():
+            return
         self._reset_progress()
         self._set_form_enabled(True)
         self.detail_label.setVisible(False)
-        self._state = "update_available"
         if isinstance(error, DownloadCancelled):
             self.status_label.setText("已取消下载。")
         else:
@@ -1207,16 +1126,15 @@ class UpdateDialog(QDialog):
     # -- 代理测试 ----------------------------------------------------------
 
     def _on_test_proxy(self) -> None:
+        if self._closed or not self.proxy_test_btn.isEnabled():
+            return
         proxy = self.proxy_edit.text().strip()
         self.proxy_test_btn.setEnabled(False)
         self.proxy_test_btn.setText("测试中…")
         # 输出区只留本次结果：把上一轮的结论/进度先清掉
         self._clear_output()
         self.status_label.setText("正在测试代理……")
-        worker = ProxyTestWorker(proxy=proxy, parent=self)
-        worker.finished_with.connect(self._on_proxy_result)
-        self._proxy_worker = worker
-        worker.start()
+        self._jobs.start(self, ProxyTestWorker(proxy=proxy), success=self._on_proxy_result)
 
     def _on_proxy_result(self, ok: bool, message: str) -> None:
         self.proxy_test_btn.setEnabled(True)
@@ -1226,6 +1144,7 @@ class UpdateDialog(QDialog):
     # -- 辅助 --------------------------------------------------------------
 
     def _set_form_enabled(self, enabled: bool) -> None:
+        self.proxy_test_btn.setText("测试代理")
         for widget in (
             self.branch_combo, self.channel_combo, self.cdk_edit,
             self.token_edit,
@@ -1248,20 +1167,15 @@ class UpdateDialog(QDialog):
         return "\n".join(p for p in parts if p)
 
     @staticmethod
-    def _error_text(error: object) -> str:
-        if isinstance(error, UpdateError):
-            return f"更新失败：\n{error}"
+    def _error_text(error: Exception) -> str:
         return f"更新失败：\n{error}"
-
-    def closeEvent(self, event) -> None:      # noqa: N802 - Qt 命名
-        self._orphaned_workers = self._abort_workers()
-        super().closeEvent(event)
 
     # -- 供主窗口调用 ------------------------------------------------------
 
     def take_package(self) -> Path | None:
         """取走已校验的更新包路径（主窗口用它启动安装器）。"""
-        return self._package
+        package = self._session.package
+        return package.path if package else None
 
     def take_package_sha256(self) -> str:
         """取走更新包的 SHA-256（主窗口作为 ``--sha256`` 传给安装器，需求 §53）。
@@ -1270,7 +1184,8 @@ class UpdateDialog(QDialog):
         它是"下载到手的字节"的指纹，让安装器在替换文件前再校验一次，
         而不是打一句"未提供 --sha256，本次不做哈希校验"就跳过。
         """
-        return self._package_sha256
+        package = self._session.package
+        return package.sha256 if package else ""
 
 
 __all__ = [

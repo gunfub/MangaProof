@@ -39,6 +39,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from mangaproof_shared.platform_dirs import STATE_FILE_NAME
+from mangaproof_shared.update_recovery import normalize_version, read_marker
+
 log = logging.getLogger("mangaproof.updater.state")
 
 #: 状态机（需求 §78 的安装器部分，顺序即合法推进顺序）
@@ -123,15 +126,21 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
         prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
     )
     tmp = Path(tmp_name)
+    replaced = False
     try:
         with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, target)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError as exc:
+                # 保留原始写入错误或中断，便于安装器正确决定回滚和退出方式。
+                log.warning("状态临时文件清理失败：%s（%s）", tmp, exc)
 
 
 def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -170,6 +179,10 @@ class UpdateState:
     package_sha256: str = ""
     #: 是否已经执行了 ``MangaProof → MangaProof.old``（回滚的前置条件）
     renamed_old: bool = False
+    #: 安装目录同级的会话号，以及实际改名和解压得到的目录标识。
+    session: str = ""
+    old_id: str = ""
+    install_id: str = ""
     message: str = ""
     error: str = ""
     rollback_reason: str = ""
@@ -193,6 +206,9 @@ class UpdateState:
             "child_pid": int(self.child_pid),
             "package_sha256": self.package_sha256,
             "renamed_old": bool(self.renamed_old),
+            "session": self.session,
+            "old_id": self.old_id,
+            "install_id": self.install_id,
             "message": self.message,
             "error": self.error,
             "rollback_reason": self.rollback_reason,
@@ -249,7 +265,7 @@ class StateStore:
         assert_no_secrets(payload)
         try:
             atomic_write_json(self.path, payload)
-        except OSError as exc:  # 状态写不进去不能阻断安装（例如目录只读）
+        except OSError as exc:  # 普通进度尽力保存，改名前由安装器回读并确认
             log.warning("状态文件写入失败：%s（%s）", self.path, exc)
 
     def transition(
@@ -269,9 +285,6 @@ class StateStore:
 # 成功标记（需求 §57~§59）
 # --------------------------------------------------------------------------- #
 
-#: 状态文件名（主程序侧的约定；安装器只读写 ``--status-file`` 指向的这一个文件）
-STATE_FILE_NAME = "installer-state.json"
-
 #: 新版主程序启动参数的 flag 约定（安装器 → 主程序，**跨进程契约，不要改名**）
 ARG_TOKEN = "--update-token"
 ARG_MARKER = "--success-marker"
@@ -279,11 +292,6 @@ ARG_VERSION = "--update-version"
 
 MARKER_TOKEN_KEY = "token"
 MARKER_VERSION_KEY = "version"
-
-
-def normalize_version(value: str) -> str:
-    """版本号归一：去空白、去前缀 ``v``、小写（``v1.1.0.alpha`` == ``1.1.0.Alpha``）。"""
-    return (value or "").strip().lstrip("vV").lower()
 
 
 @dataclass(frozen=True)
@@ -302,35 +310,6 @@ class MarkerCheck:
     @property
     def version(self) -> str:
         return str(self.data.get(MARKER_VERSION_KEY, ""))
-
-
-def read_marker(path: Path) -> dict[str, Any] | None:
-    """读成功标记。
-
-    主格式是 JSON（:func:`write_marker`）；同时容忍 ``key=value`` 文本行，
-    方便主程序在极端情况下用一行 shell 写标记。
-    """
-    try:
-        raw = Path(path).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
-    text = raw.strip()
-    if not text:
-        return {}
-    try:
-        data = json.loads(text)
-        if isinstance(data, dict):
-            return data
-    except ValueError:
-        pass
-    parsed: dict[str, Any] = {}
-    for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        parsed[key.strip()] = value.strip()
-    return parsed or None
 
 
 def check_marker(path: Path, token: str, version: str) -> MarkerCheck:

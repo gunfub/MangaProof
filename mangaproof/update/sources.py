@@ -45,6 +45,7 @@ import time
 
 import httpx
 
+from mangaproof.service_urls import R2_PUBLIC_BASE
 from mangaproof.update import detector
 from mangaproof.update.checksum import normalize_sha256
 from mangaproof.update.errors import (
@@ -100,7 +101,7 @@ def r2_plan(
     ``with_sha256=False`` 时跳过 manifest 请求（用于只想拿文件名/大小的场景）。
     """
     filename = detector.artifact_name(version, target)
-    url = detector.r2_url(_r2_base(), branch, filename)
+    url = detector.r2_url(R2_PUBLIC_BASE, branch, filename)
     sha256 = None
     notes: list[str] = []
     if with_sha256:
@@ -111,15 +112,9 @@ def r2_plan(
         if sha256 is None:
             notes.append("R2 manifest 中没有该文件的 SHA-256，将跳过校验")
     return DownloadPlan(
-        filename=filename, url=url, sha256=sha256, filesize=None,
+        filename=filename, url=url, sha256=sha256, filesize=None, version=version,
         use_proxy=True, use_speed_limit=True, source="r2", notes=notes,
     )
-
-
-def _r2_base() -> str:
-    from mangaproof.config.settings import R2_PUBLIC_BASE
-
-    return R2_PUBLIC_BASE
 
 
 def _r2_manifest_sha256(
@@ -137,7 +132,7 @@ def _r2_manifest_sha256(
     同版本重发时可能读到 4 小时内的旧副本（见调研报告 §3.2）。
     """
     name = detector.sha256_manifest_name(version)
-    url = detector.r2_url(_r2_base(), branch, name)
+    url = detector.r2_url(R2_PUBLIC_BASE, branch, name)
     bust = f"{url}?t={int(time.time())}"
     try:
         with _probe_client(proxy, transport=transport) as client:
@@ -262,7 +257,7 @@ def github_plan(
         if not url:
             raise DownloadError(f"GitHub 资产 {filename} 缺少下载地址")
         return DownloadPlan(
-            filename=filename, url=url, sha256=sha256,
+            filename=filename, url=url, sha256=sha256, version=version,
             filesize=(int(asset["size"]) if str(asset.get("size", "")).isdigit() else None),
             use_proxy=True, use_speed_limit=True, source="github", notes=notes,
         )
@@ -273,7 +268,7 @@ def github_plan(
     )
     return DownloadPlan(
         filename=filename, url=url, use_proxy=True, use_speed_limit=True,
-        source="github", notes=notes,
+        source="github", notes=notes, version=version,
     )
 
 
@@ -430,6 +425,7 @@ def mirrorchyan_plan(
         )
     return DownloadPlan(
         filename=_mirrorchyan_filename(release, target),
+        version=str(release.version),
         url=release.url,
         sha256=sha256,
         filesize=release.filesize,

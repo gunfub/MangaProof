@@ -22,7 +22,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -36,7 +35,6 @@ import mangaproof.ui.settings_dialog as sd_mod
 from mangaproof.config.settings import (
     ANDROID_DEFAULT_UI_SCALE,
     ANDROID_LARGE_UI_SCALE,
-    ANDROID_PHONE_MAX_SW_DP,
     ANDROID_PHONE_UI_SCALE,
     ANDROID_SW_DP_ENV,
     DEFAULT_UI_SCALE,
@@ -51,22 +49,16 @@ from mangaproof.config.settings import (
     reconcile_android_ui_scale,
     resolve_ui_scale,
     ui_scale_choices,
+    use_ui_scale,
 )
-from mangaproof.utils.platform import is_android_strict
+from mangaproof.utils.platform import PlatformFacts, is_android_strict, use_platform
 
 
 @pytest.fixture(autouse=True)
-def _reset_scale_state(monkeypatch):
-    """每个用例都从"本次启动还没应用过缩放、环境里没有缩放相关变量"开始。
-
-    `MANGAPROOF_SW_DP` 也清掉：单测里设备形态一律由用例显式给出，避免依赖
-    offscreen 屏幕尺寸（否则分类结果会随运行环境变化）。
-    """
-    settings_mod._effective_ui_scale = None
+def _clear_scale_environment(monkeypatch):
+    """由用例显式提供设备形态及已有的 Qt 缩放值。"""
     monkeypatch.delenv("QT_SCALE_FACTOR", raising=False)
     monkeypatch.delenv(ANDROID_SW_DP_ENV, raising=False)
-    yield
-    settings_mod._effective_ui_scale = None
 
 
 @pytest.fixture(scope="module")
@@ -114,9 +106,10 @@ def test_desktop_never_scales(monkeypatch, tmp_path):
     _write_raw(tmp_path, {"ui_scale": 0.5})
 
     assert resolve_ui_scale(tmp_path) == DEFAULT_UI_SCALE
-    assert apply_startup_ui_scale(tmp_path) == DEFAULT_UI_SCALE
-    assert "QT_SCALE_FACTOR" not in os.environ
-    assert effective_ui_scale() == DEFAULT_UI_SCALE
+    with use_ui_scale(tmp_path) as scale:
+        assert scale == DEFAULT_UI_SCALE
+        assert "QT_SCALE_FACTOR" not in os.environ
+        assert effective_ui_scale() == DEFAULT_UI_SCALE
 
 
 def test_effective_scale_defaults_to_one_without_apply():
@@ -138,9 +131,12 @@ def test_android_uses_stored_value_and_writes_env(monkeypatch, tmp_path):
     _write_raw(tmp_path, {"ui_scale": 0.9})
 
     assert resolve_ui_scale(tmp_path) == 0.9
-    assert apply_startup_ui_scale(tmp_path) == 0.9
-    assert os.environ["QT_SCALE_FACTOR"] == "0.9"
-    assert effective_ui_scale() == 0.9
+    with use_ui_scale(tmp_path) as scale:
+        assert scale == apply_startup_ui_scale(tmp_path) == 0.9
+        assert os.environ["QT_SCALE_FACTOR"] == "0.9"
+        assert effective_ui_scale() == 0.9
+    assert "QT_SCALE_FACTOR" not in os.environ
+    assert effective_ui_scale() == DEFAULT_UI_SCALE
 
 
 @pytest.mark.parametrize("bad", ["abc", None, 0.1, 3.0, -1, float("nan")])
@@ -193,8 +189,9 @@ def test_android_phone_default_flows_into_startup(monkeypatch, tmp_path):
     """手机（393 dp）首次启动就用 0.55（不是先 0.75 再重启）。"""
     monkeypatch.setattr(settings_mod, "is_android_strict", lambda: True)
     monkeypatch.setenv(ANDROID_SW_DP_ENV, "393")
-    assert apply_startup_ui_scale(tmp_path) == ANDROID_PHONE_UI_SCALE
-    assert os.environ["QT_SCALE_FACTOR"] == "0.55"
+    with use_ui_scale(tmp_path) as scale:
+        assert scale == ANDROID_PHONE_UI_SCALE
+        assert os.environ["QT_SCALE_FACTOR"] == "0.55"
 
 
 def test_android_class_from_screen_fallback(monkeypatch):
@@ -215,39 +212,43 @@ def test_explicit_setting_beats_device_default(monkeypatch, tmp_path):
 
 def test_reconcile_writes_device_default_only_when_unset(monkeypatch, tmp_path):
     """兜底自愈：机型信息缺失时按 QScreen 判定并写回设置；已有设置则不覆盖。"""
-    monkeypatch.setattr(settings_mod, "is_android_strict", lambda: True)
-    monkeypatch.setattr(settings_mod.paths, "settings_path", lambda: tmp_path / "settings.json")
-    monkeypatch.setattr(settings_mod, "_sw_dp_from_screen", lambda: 393)   # 手机
-
-    manager = SettingsManager(tmp_path / "settings.json")
-    manager.save()                       # 文件存在但**没有** ui_scale 键？→ 会写入 0.75
-    raw = json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))
-    raw.pop("ui_scale", None)            # 清掉，模拟"从未确定过"
-    (tmp_path / "settings.json").write_text(json.dumps(raw), encoding="utf-8")
-
-    monkeypatch.setattr(settings_mod, "_effective_ui_scale", ANDROID_LARGE_UI_SCALE)
-    assert reconcile_android_ui_scale(manager) == ANDROID_PHONE_UI_SCALE
-    assert json.loads((tmp_path / "settings.json").read_text(encoding="utf-8"))["ui_scale"] == 0.55
-
-    # 已经有 ui_scale 键 → 不再改写
-    assert reconcile_android_ui_scale(manager) is None
+    path = _write_raw(tmp_path, {})
+    monkeypatch.setattr(settings_mod, "_sw_dp_from_screen", lambda: None)
+    with use_platform(PlatformFacts("android", "arm64")), use_ui_scale(tmp_path):
+        assert effective_ui_scale() == ANDROID_LARGE_UI_SCALE
+        monkeypatch.setattr(settings_mod, "_sw_dp_from_screen", lambda: 393)
+        manager = SettingsManager(path)
+        assert reconcile_android_ui_scale(manager) == ANDROID_PHONE_UI_SCALE
+        assert json.loads(path.read_text(encoding="utf-8"))["ui_scale"] == 0.55
+        assert reconcile_android_ui_scale(manager) is None
 
 
 def test_reconcile_noop_when_scale_already_matches(monkeypatch, tmp_path):
-    monkeypatch.setattr(settings_mod, "is_android_strict", lambda: True)
-    monkeypatch.setattr(settings_mod.paths, "settings_path", lambda: tmp_path / "settings.json")
-    monkeypatch.setattr(settings_mod, "_sw_dp_from_screen", lambda: 800)   # 平板口径
-    manager = SettingsManager(tmp_path / "settings.json")
-    (tmp_path / "settings.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(settings_mod, "_effective_ui_scale", ANDROID_LARGE_UI_SCALE)
-    assert reconcile_android_ui_scale(manager) is None
+    path = _write_raw(tmp_path, {})
+    monkeypatch.setenv(ANDROID_SW_DP_ENV, "800")
+    with use_platform(PlatformFacts("android", "arm64")), use_ui_scale(tmp_path):
+        assert effective_ui_scale() == ANDROID_LARGE_UI_SCALE
+        assert reconcile_android_ui_scale(SettingsManager(path)) is None
+        assert json.loads(path.read_text(encoding="utf-8")) == {}
 
 
 def test_reconcile_disabled_on_desktop(monkeypatch, tmp_path):
     monkeypatch.setattr(settings_mod, "is_android_strict", lambda: False)
-    monkeypatch.setattr(settings_mod.paths, "settings_path", lambda: tmp_path / "settings.json")
     manager = SettingsManager(tmp_path / "settings.json")
     assert reconcile_android_ui_scale(manager) is None
+
+
+def test_reconcile_respects_explicit_setting_in_other_directory(monkeypatch, tmp_path):
+    from mangaproof.config.paths import PathContext, use_paths
+
+    monkeypatch.setenv(ANDROID_SW_DP_ENV, "393")
+    path = _write_raw(tmp_path, {"ui_scale": 0.85})
+    other = PathContext(tmp_path / "other", tmp_path / "python")
+    with use_platform(PlatformFacts("android", "arm64")), use_paths(other):
+        manager = SettingsManager(path)
+        assert reconcile_android_ui_scale(manager) is None
+        assert manager.settings.ui_scale == 0.85
+        assert json.loads(path.read_text(encoding="utf-8")) == {"ui_scale": 0.85}
 
 
 def test_existing_env_value_is_never_overwritten(monkeypatch, tmp_path):
@@ -256,9 +257,34 @@ def test_existing_env_value_is_never_overwritten(monkeypatch, tmp_path):
     monkeypatch.setenv("QT_SCALE_FACTOR", "1.5")
     _write_raw(tmp_path, {"ui_scale": 0.75})
 
-    assert apply_startup_ui_scale(tmp_path) == 1.5      # 实际生效值 = 环境变量
-    assert os.environ["QT_SCALE_FACTOR"] == "1.5"       # 原值保留
-    assert effective_ui_scale() == 1.5
+    with use_ui_scale(tmp_path) as scale:
+        assert scale == effective_ui_scale() == 1.5
+        assert os.environ["QT_SCALE_FACTOR"] == "1.5"
+    assert os.environ["QT_SCALE_FACTOR"] == "1.5"
+
+
+def test_nested_startup_failure_restores_outer_scale(tmp_path):
+    _write_raw(tmp_path, {"ui_scale": 0.85})
+    with use_platform(PlatformFacts("android", "arm64")), use_ui_scale(tmp_path):
+        with pytest.raises(RuntimeError, match="startup"):
+            with use_platform(PlatformFacts("linux", "x86_64")), use_ui_scale(tmp_path):
+                assert "QT_SCALE_FACTOR" not in os.environ
+                assert effective_ui_scale() == DEFAULT_UI_SCALE
+                raise RuntimeError("startup")
+        assert os.environ["QT_SCALE_FACTOR"] == "0.85"
+        assert effective_ui_scale() == 0.85
+    assert "QT_SCALE_FACTOR" not in os.environ
+
+
+def test_scale_changed_by_host_during_startup_is_preserved(tmp_path):
+    _write_raw(tmp_path, {"ui_scale": 0.85})
+    try:
+        with use_platform(PlatformFacts("android", "arm64")), use_ui_scale(tmp_path):
+            os.environ["QT_SCALE_FACTOR"] = "1.1"
+            assert effective_ui_scale() == 0.85
+        assert os.environ["QT_SCALE_FACTOR"] == "1.1"
+    finally:
+        os.environ.pop("QT_SCALE_FACTOR", None)
 
 
 def test_ui_scale_choices_are_50_to_150_by_5():
@@ -325,7 +351,7 @@ def test_settings_dialog_hides_ui_scale_on_desktop(monkeypatch, qapp):
     monkeypatch.setattr(settings_mod, "is_android_strict", lambda: False)
     dialog = sd_mod.SettingsDialog(Settings())
     try:
-        assert dialog.ui_scale_combo is None
+        assert dialog.pages["display"].ui_scale_combo is None
     finally:
         dialog.deleteLater()
 
@@ -338,7 +364,7 @@ def test_settings_dialog_shows_choices_and_writes_back_on_android(monkeypatch, q
 
     dialog = sd_mod.SettingsDialog(settings)
     try:
-        combo = dialog.ui_scale_combo
+        combo = dialog.pages["display"].ui_scale_combo
         assert combo is not None
         assert combo.count() == 21
         assert combo.currentData() == ANDROID_DEFAULT_UI_SCALE
@@ -349,15 +375,51 @@ def test_settings_dialog_shows_choices_and_writes_back_on_android(monkeypatch, q
         assert out.ui_scale == 1.25
 
         # 恢复默认 → 平台默认（平板 75%），而不是硬编码 1.0
-        dialog._reset_defaults()
+        dialog.reset_btn.click()
         assert combo.currentData() == ANDROID_DEFAULT_UI_SCALE
 
         # 手机口径下恢复默认 → 55%
         monkeypatch.setenv(ANDROID_SW_DP_ENV, "393")
-        dialog._reset_defaults()
+        dialog.reset_btn.click()
         assert combo.currentData() == ANDROID_PHONE_UI_SCALE
     finally:
         dialog.deleteLater()
+
+
+def test_restart_prompt_uses_window_startup_scale(monkeypatch, qapp, tmp_path):
+    """后续设置对话框使用创建窗口时的显示比例，改回原值时不询问。"""
+    from PySide6.QtWidgets import QMessageBox
+
+    from mangaproof.ui.main_window import MainWindow
+
+    notices = []
+    chosen = iter([0.9, 0.75])
+
+    def accept_scale(dialog):
+        combo = dialog.pages["display"].ui_scale_combo
+        combo.setCurrentIndex(combo.findData(next(chosen)))
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(sd_mod.SettingsDialog, "exec", accept_scale)
+    monkeypatch.setattr(QMessageBox, "information", lambda _, title, text: notices.append((title, text)))
+    monkeypatch.setattr("mangaproof.console.apply_console_visibility", lambda settings: None)
+    path = _write_raw(tmp_path, {"ui_scale": 0.75})
+    with use_platform(PlatformFacts("android", "arm64")):
+        with use_ui_scale(tmp_path):
+            window = MainWindow(SettingsManager(path))
+        try:
+            assert effective_ui_scale() == DEFAULT_UI_SCALE
+            window.open_settings_dialog()
+            assert json.loads(path.read_text(encoding="utf-8"))["ui_scale"] == 0.9
+            assert len(notices) == 1
+            title, text = notices[0]
+            assert title == "界面缩放"
+            assert "75%" in text and "90%" in text and "重启应用" in text
+            window.open_settings_dialog()
+            assert len(notices) == 1
+        finally:
+            window.close()
 
 
 # ---------------------------------------------------------------- 菜单栏

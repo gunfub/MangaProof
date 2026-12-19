@@ -18,8 +18,9 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
-import sys
 from pathlib import Path
+
+from mangaproof.update.install_permissions import probe_name, probe_writable
 
 log = logging.getLogger("mangaproof.update.platform.macos")
 
@@ -28,11 +29,11 @@ OSASCRIPT_CANCEL = -128
 
 def executable_path() -> Path:
     """主程序可执行文件（.app 内是 ``Contents/MacOS/MangaProof``）。"""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve()
-    from mangaproof.config import paths
+    from mangaproof.config.paths import current_paths
+    from mangaproof.utils.platform import is_frozen
 
-    return paths.get_app_dir() / "MangaProof"
+    paths = current_paths()
+    return paths.executable if is_frozen() else paths.app_dir / "MangaProof"
 
 
 def install_dir() -> Path:
@@ -47,14 +48,8 @@ def parent_dir() -> Path:
     return install_dir().parent
 
 
-def probe_name() -> str:
-    return "MangaProof-upgrade-test"
-
-
 def needs_elevation() -> bool:
     """需求 §39：实测 ``/Applications`` 这类父目录是否可写。"""
-    from mangaproof.update.platform import probe_writable
-
     return not probe_writable(parent_dir(), probe_name=probe_name())
 
 

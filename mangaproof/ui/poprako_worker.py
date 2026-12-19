@@ -3,68 +3,140 @@
 
 """Poprako 同步的后台线程（需求 §13；设计文档 §9）。
 
-网络动作一律在 QThread 里跑，界面线程只收发结果：
+网络动作在后台线程执行，界面线程只收发结果：
 
 - :class:`CallWorker`：跑一个无参可调用，成功把返回值原样递回主线程；
 - :class:`UploadWorker`：导入 + 回读校验（两次请求），结果合成
   :class:`UploadOutcome`。
 
-两条与既有 ``ui/update_worker.py`` 相同的约定：
-
-1. 线程**不碰任何控件**，只发信号；异常在这里就翻译成中文文案
-   （:func:`mangaproof.poprako.errors.user_message`），界面只负责显示；
-2. 对话框关闭时若线程还在跑，:func:`adopt_worker` 把它从对话框名下"摘"出来托管
-   ——QThread 在被析构时仍在运行会让 Qt 直接 abort 进程。
+线程只发信号。PoprakoRequests 持有每次操作至线程结束，关闭后丢弃界面回调。
 """
 
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from threading import Event, Lock, RLock, Thread, current_thread
 from typing import Callable, Optional
 
-from PySide6.QtCore import QThread, Signal
+from PySide6.QtCore import QCoreApplication, QDeadlineTimer, QEvent, QObject, Signal
 
 from mangaproof.poprako.client import PoprakoClient, mask_proxy, probe_connection
-from mangaproof.poprako.errors import PoprakoError, user_message
-from mangaproof.poprako.models import ImportResult
+from mangaproof.poprako.errors import PoprakoAuthError, PoprakoError, PoprakoNetworkError, user_message
+from mangaproof.poprako.operation import OPERATION_TIMEOUT, OperationStopped, check_operation, operation
 from mangaproof.poprako.title_match import rank_comics
+from mangaproof.poprako.upload import UploadOutcome
 
 log = logging.getLogger("mangaproof.ui.poprako_worker")
 
 __all__ = [
+    "RequestWorker",
     "CallWorker",
     "ComicsLoadWorker",
     "ProxyProbeWorker",
     "UploadWorker",
     "UploadOutcome",
-    "adopt_worker",
 ]
 
-#: 已从对话框"脱离"、尚未结束的线程。必须留引用，否则 QThread 被 GC 时
-#: 若仍在运行，Qt 会 abort 整个进程。
-_LINGERING: set[QThread] = set()
+
+class _Notification(QEvent):
+    """信号统一回到对象所在的线程派发。已排队的通知在退出时可以作废。"""
+
+    kind = QEvent.Type(QEvent.registerEventType())
+
+    def __init__(self, name: str, args: tuple):
+        super().__init__(self.kind)
+        self.name = name
+        self.args = args
 
 
-def adopt_worker(worker: QThread) -> None:
-    """接管一个仍在运行的线程：断开界面回调，等它自己收尾后回收。"""
-    for signal in (getattr(worker, "succeeded", None), getattr(worker, "failed", None)):
-        if signal is None:
-            continue
+class RequestWorker(QObject):
+    """一次请求的 Qt 信号端点。线程只持有连接和参数，退出时不依赖事件循环。"""
+
+    finished = Signal()
+    timeout = OPERATION_TIMEOUT
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cancel = Event()
+        self._thread = Thread(target=self.run, name=f"Poprako-{type(self).__name__}", daemon=True)
+        self._lock = Lock()
+        self._delivery = RLock()
+        self._done = False
+        self._detached = False
+        self._cleanup: Callable[[], None] | None = None
+        self.login_expired = False
+
+    def _report_error(self, error: PoprakoError, *, imported: bool = False) -> None:
+        """保留错误分类供请求结束时处理，界面文案仍只通过原有信号传递。"""
+        self.login_expired = isinstance(error, PoprakoAuthError)
+        message = user_message(error)
+        if imported:
+            self._post("failed_partial", f"已导入，但回读校验失败：{message}")
+        else:
+            self._post("failed", message)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def requestInterruption(self) -> None:  # noqa: N802
+        self._cancel.set()
+
+    def wait(self, timeout: QDeadlineTimer | int) -> bool:
+        ms = timeout.remainingTime() if isinstance(timeout, QDeadlineTimer) else timeout
+        if self._thread is current_thread():
+            return False
+        if self._thread.ident is not None:
+            self._thread.join(max(0, ms) / 1000)
+        return not self._thread.is_alive()
+
+    def detach(self, cleanup: Callable[[], None]) -> None:
+        """宿主退出时不再派发任何信号，工作完成后由原线程释放自己的资源。"""
+        with self._delivery, self._lock:
+            if self._detached:
+                return
+            self._detached = True
+            self._cancel.set()
+            if not self._done:
+                self._cleanup = cleanup
+                return
+        cleanup()
+
+    def _post(self, name: str, *args) -> None:
+        # 界面槽可以重入 detach 或等待工作线程。入队和派发不能共用一把锁。
+        background = self._thread is current_thread()
+        with self._lock if background else self._delivery:
+            if self._detached or (self._cancel.is_set() and name != "finished"):
+                return
+            if background:
+                QCoreApplication.postEvent(self, _Notification(name, args))
+            else:
+                # 单独调用 run() 时沿用调用线程的同步派发。
+                getattr(self, name).emit(*args)
+
+    def customEvent(self, event: QEvent) -> None:  # noqa: N802
+        if isinstance(event, _Notification):
+            self._post(event.name, *event.args)
+        else:
+            super().customEvent(event)
+
+    def run(self) -> None:
         try:
-            signal.disconnect()
-        except (RuntimeError, TypeError):
-            pass
-    _LINGERING.add(worker)
-    worker.finished.connect(lambda: _release(worker))
+            with operation(seconds=self.timeout, cancel=self._cancel):
+                self.execute()
+        finally:
+            with self._lock:
+                self._done = True
+                cleanup, self._cleanup = self._cleanup, None
+            if cleanup is not None:
+                cleanup()
+            else:
+                self._post("finished")
+
+    def execute(self) -> None:
+        raise NotImplementedError
 
 
-def _release(worker: QThread) -> None:
-    _LINGERING.discard(worker)
-    worker.deleteLater()
-
-
-class CallWorker(QThread):
+class CallWorker(RequestWorker):
     """跑一个无参可调用，把结果或错误文案发回主线程。"""
 
     succeeded = Signal(object)
@@ -74,37 +146,24 @@ class CallWorker(QThread):
         super().__init__(parent)
         self._fn = fn
 
-    def run(self) -> None:  # noqa: D102 —— QThread 约定
+    def execute(self) -> None:
         try:
+            check_operation()
             result = self._fn()
+            check_operation()
         except PoprakoError as exc:
             log.info("Poprako 操作失败：%s", type(exc).__name__)
-            self.failed.emit(user_message(exc))
+            self._report_error(exc)
             return
-        except Exception:
-            log.exception("Poprako 操作出现未预期异常")
-            self.failed.emit("操作失败：内部错误（已记录日志）")
+        except Exception as exc:
+            # 客户端异常可能带登录密码、Authorization 或代理认证信息。
+            log.error("Poprako 操作出现未预期异常：%s", type(exc).__name__)
+            self._post("failed", "操作失败：内部错误（已记录日志）")
             return
-        self.succeeded.emit(result)
+        self._post("succeeded", result)
 
 
-@dataclass(frozen=True, slots=True)
-class UploadOutcome:
-    """一次上传的结果：服务端计数 + 回读校验得到的实际计数。"""
-
-    result: ImportResult
-    remote_page_count: int
-    remote_issue_count: int
-
-    @property
-    def counts_match(self) -> bool:
-        return (
-            self.result.imported_issue_count == self.remote_issue_count
-            and self.result.imported_page_count >= self.remote_page_count
-        )
-
-
-class UploadWorker(QThread):
+class UploadWorker(RequestWorker):
     """导入问题 → 回读校验（需求 §9.4：只有校验通过才算成功）。
 
     ``progress(done, total, text)`` 只报两个阶段（导入 / 回读校验），界面据此把
@@ -130,39 +189,47 @@ class UploadWorker(QThread):
         self._chapter_id = chapter_id
         self._payload = payload
 
-    def run(self) -> None:  # noqa: D102 —— QThread 约定
-        self.progress.emit(0, 2, "正在导入…")
+    def execute(self) -> None:
+        self._post("progress", 0, 2, "正在导入…")
         try:
+            check_operation()
             result = self._client.import_issues(self._chapter_id, self._payload)
+        except (OperationStopped, PoprakoNetworkError) as exc:
+            reason = exc.connection_hint if isinstance(exc, PoprakoNetworkError) else str(exc)
+            self._post("failed", f"{reason}。无法确认是否已写入，请在平台核对后再操作")
+            return
         except PoprakoError as exc:
             log.info("Poprako 上传失败：%s", type(exc).__name__)
-            self.failed.emit(user_message(exc))
+            self._report_error(exc)
             return
-        except Exception:
-            log.exception("Poprako 上传出现未预期异常")
-            self.failed.emit("上传失败：内部错误（已记录日志）")
+        except Exception as exc:
+            log.error("Poprako 上传出现未预期异常：%s", type(exc).__name__)
+            self._post("failed", "上传遇到内部错误，无法确认是否已写入，请在平台核对")
             return
 
         # 从这里开始数据**已经写进平台**：之后的失败只能叫"回读校验失败"
-        self.progress.emit(1, 2, "正在回读校验…")
+        self._post("progress", 1, 2, "正在回读校验…")
         try:
+            check_operation()
             rows = self._client.issues(self._chapter_id)
+            check_operation()
+            pages = {row.page_artwork_id for row in rows}
+            outcome = UploadOutcome(
+                result=result, remote_page_count=len(pages), remote_issue_count=len(rows),
+            )
         except PoprakoError as exc:
             log.info("Poprako 回读校验失败：%s", type(exc).__name__)
-            self.failed_partial.emit(f"已导入，但回读校验失败：{user_message(exc)}")
+            self._report_error(exc, imported=True)
             return
-        except Exception:
-            log.exception("Poprako 回读校验出现未预期异常")
-            self.failed_partial.emit("已导入，但回读校验失败：内部错误（已记录日志）")
+        except Exception as exc:
+            log.error("Poprako 回读校验出现未预期异常：%s", type(exc).__name__)
+            self._post("failed_partial", "已导入，但回读校验失败：内部错误（已记录日志）")
             return
 
-        pages = {row.page_artwork_id for row in rows}
-        self.succeeded.emit(UploadOutcome(result=result,
-                                          remote_page_count=len(pages),
-                                          remote_issue_count=len(rows)))
+        self._post("succeeded", outcome)
 
 
-class ProxyProbeWorker(QThread):
+class ProxyProbeWorker(RequestWorker):
     """用候选代理（留空 = 直连）访问 poprako.com，**只测不存**（需求：测试不落盘）。
 
     ``finished_with(是否连通, 说明文本, 往返毫秒)``：延迟由客户端量出来，
@@ -170,23 +237,28 @@ class ProxyProbeWorker(QThread):
     """
 
     finished_with = Signal(bool, str, int)     # 是否连通, 说明文本, 毫秒
+    timeout = 10.0
 
     def __init__(self, proxy: str, parent: Optional[object] = None):
         super().__init__(parent)
         self._proxy = proxy
 
-    def run(self) -> None:  # noqa: D102 —— QThread 约定
+    def execute(self) -> None:
         try:
+            check_operation()
             ok, message, elapsed_ms = probe_connection(self._proxy)
+            check_operation()
+        except OperationStopped as exc:
+            ok, message, elapsed_ms = False, str(exc), 0
         except Exception as exc:      # pragma: no cover —— probe_connection 已兜底
-            ok, message, elapsed_ms = False, f"代理测试失败：{exc}", 0
+            ok, message, elapsed_ms = False, f"代理测试失败：{type(exc).__name__}", 0
         # 日志只记遮罩后的地址（代理可能带账号密码）
         log.info("Poprako 代理测试：%s（%s，%d ms）",
                  "成功" if ok else "失败", mask_proxy(self._proxy), elapsed_ms)
-        self.finished_with.emit(ok, message, elapsed_ms)
+        self._post("finished_with", ok, message, elapsed_ms)
 
 
-class ComicsLoadWorker(QThread):
+class ComicsLoadWorker(RequestWorker):
     """读取作品列表（分页）→ 按名称匹配打分 → 排序。
 
     三个阶段都通过 ``progress(done, total, text)`` 报给界面：
@@ -208,32 +280,38 @@ class ComicsLoadWorker(QThread):
         self._workset_id = workset_id
         self._task_name = task_name
 
-    def run(self) -> None:  # noqa: D102 —— QThread 约定
+    def execute(self) -> None:
         try:
-            self.progress.emit(0, 0, "正在读取作品…")
+            check_operation()
+            self._post("progress", 0, 0, "正在读取作品…")
 
             def _on_page(pages: int, rows: int) -> None:
-                self.progress.emit(
+                check_operation()
+                self._post(
+                    "progress",
                     0, 0, f"正在读取作品…（第 {pages} 页，已获取 {rows} 条）"
                 )
 
             comics = self._client.comics(self._workset_id, progress=_on_page)
+            check_operation()
             total = len(comics)
             if not comics:
-                self.succeeded.emit([])
+                self._post("succeeded", [])
                 return
 
-            self.progress.emit(0, total, f"正在匹配名称…（0/{total}）")
+            self._post("progress", 0, total, f"正在匹配名称…（0/{total}）")
 
             def _on_rank(done: int, amount: int) -> None:
-                self.progress.emit(done, amount, f"正在匹配名称…（{done}/{amount}）")
+                check_operation()
+                self._post("progress", done, amount, f"正在匹配名称…（{done}/{amount}）")
 
             ranked = rank_comics(self._task_name, comics, progress=_on_rank)
-            self.progress.emit(total, total, "正在排序…")
-            self.succeeded.emit(ranked)
+            check_operation()
+            self._post("progress", total, total, "正在排序…")
+            self._post("succeeded", ranked)
         except PoprakoError as exc:
             log.info("Poprako 读取作品失败：%s", type(exc).__name__)
-            self.failed.emit(user_message(exc))
-        except Exception:
-            log.exception("Poprako 读取作品出现未预期异常")
-            self.failed.emit("读取作品失败：内部错误（已记录日志）")
+            self._report_error(exc)
+        except Exception as exc:
+            log.error("Poprako 读取作品出现未预期异常：%s", type(exc).__name__)
+            self._post("failed", "读取作品失败：内部错误（已记录日志）")

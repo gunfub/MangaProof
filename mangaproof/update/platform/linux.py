@@ -26,8 +26,9 @@ import logging
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
+
+from mangaproof.update.install_permissions import probe_name, probe_writable
 
 log = logging.getLogger("mangaproof.update.platform.linux")
 
@@ -40,8 +41,6 @@ _ASKPASS_CANDIDATES = ("ssh-askpass", "lxqt-openssh-askpass", "ksshaskpass")
 
 def install_dir() -> Path:
     """需求 §38：Linux 的安装目录 = 主程序可执行文件所在目录。"""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
     # 直接跑源码时，可执行文件是 python —— 用程序目录（settings.json 同处）
     from mangaproof.config import paths
 
@@ -52,14 +51,8 @@ def parent_dir() -> Path:
     return install_dir().parent
 
 
-def probe_name() -> str:
-    return "MangaProof-upgrade-test"
-
-
 def needs_elevation() -> bool:
     """需求 §39：实测父目录可写性（不依赖 ``os.access``）。"""
-    from mangaproof.update.platform import probe_writable
-
     return not probe_writable(parent_dir(), probe_name=probe_name())
 
 

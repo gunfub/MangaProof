@@ -11,9 +11,13 @@
 from __future__ import annotations
 
 import sys
+from contextlib import ExitStack
 from pathlib import Path
+from typing import NoReturn
 
 from mangaproof import APP_NAME, __version__
+from mangaproof.config import paths
+from mangaproof.utils.platform import PlatformFacts, current_platform, use_platform
 from mangaproof.utils.shutdown import exit_app
 
 
@@ -28,18 +32,13 @@ def apply_app_icon(app, icon_path: Path | None = None) -> Path | None:
     """
     from PySide6.QtGui import QIcon
 
-    from mangaproof.config import paths
     from mangaproof.utils.logging_setup import get_logger
 
     log = get_logger("main")
-    candidates: list[Path] = []
     if icon_path is not None:
-        candidates.append(Path(icon_path))
+        candidates = [Path(icon_path)]
     else:
-        candidates.append(paths.get_app_dir() / "ico" / "ico.png")
-        meipass = getattr(sys, "_MEIPASS", None)
-        if meipass:
-            candidates.append(Path(meipass) / "ico" / "ico.png")
+        candidates = paths.resource_candidates(Path("ico/ico.png"))
 
     for path in candidates:
         if path.exists():
@@ -82,17 +81,34 @@ def configure_android_menu_bar() -> bool:
     return True
 
 
-def main(argv=None) -> int:
-    argv = list(sys.argv if argv is None else argv)
+def bootstrap(*, entry_file: str | None = None) -> NoReturn:
+    """脚本、模块和控制台命令共用的进程入口。退出策略使用启动时的快照。"""
+    facts = current_platform()
+    context = paths.PathContext.detect(entry_file=entry_file, facts=facts)
+    code = main(facts=facts, path_context=context)
+    exit_app(code, facts=facts)
 
-    # 程序目录（兼容 python main.py / PyInstaller onedir）
-    from mangaproof.config import paths
+
+def main(
+    argv=None, *, facts: PlatformFacts | None = None,
+    path_context: paths.PathContext | None = None,
+) -> int:
+    """嵌入调用只返回事件循环退出码，保留宿主 Qt 对象与仍在收尾的后台线程。"""
+    from mangaproof.utils.logging_setup import use_logging
+
+    facts = facts or current_platform()
+    with ExitStack() as startup:
+        startup.enter_context(use_platform(facts))
+        context = path_context or paths.current_paths()
+        startup.enter_context(paths.use_paths(context))
+        startup.enter_context(use_logging(context.app_dir))
+        return _run(list(sys.argv if argv is None else argv), facts, startup)
+
+
+def _run(argv: list[str], facts: PlatformFacts, startup: ExitStack) -> int:
+    from mangaproof.utils.logging_setup import get_logger
 
     app_dir = paths.get_app_dir()
-
-    from mangaproof.utils.logging_setup import get_logger, setup_logging
-
-    setup_logging(app_dir)
     log = get_logger("main")
     log.info("%s v%s 启动，程序目录：%s", APP_NAME, __version__, app_dir)
 
@@ -128,24 +144,28 @@ def main(argv=None) -> int:
     from mangaproof.config.settings import (
         android_device_class,
         android_sw_dp,
-        apply_startup_ui_scale,
+        reconcile_android_memory_policy,
+        reconcile_android_ui_scale,
+        use_ui_scale,
     )
-    from mangaproof.utils.platform import is_android_strict, qt_os_type_name
 
-    ui_scale = apply_startup_ui_scale(app_dir)
-    sw_dp = android_sw_dp() if is_android_strict() else None
+    ui_scale = startup.enter_context(use_ui_scale(app_dir))
+    sw_dp = android_sw_dp() if facts.android else None
     log.info(
         "界面缩放 = %.2f（Qt 平台类型：%s，Android 专有判定：%s%s）",
         ui_scale,
-        qt_os_type_name(),
-        "是" if is_android_strict() else "否",
+        facts.qt_os_type,
+        "是" if facts.android else "否",
         f"，最小宽度 {sw_dp} dp → {android_device_class()}" if sw_dp else "",
     )
 
-    from PySide6.QtCore import QTimer
+    from PySide6.QtCore import QTimer, Qt
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     app = QApplication(qt_argv)
+    if facts.android:
+        attr = Qt.ApplicationAttribute.AA_DontUseNativeMenuBar
+        startup.callback(QApplication.setAttribute, attr, QApplication.testAttribute(attr))
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(__version__)
     app.setOrganizationName("MangaProof")
@@ -157,6 +177,7 @@ def main(argv=None) -> int:
     from mangaproof.config.settings import SettingsManager
     from mangaproof.console import apply_console_visibility
     from mangaproof.fonts import load_app_fonts, load_symbol_fallback_families
+    from mangaproof.poprako.account import clear_legacy_login
     from mangaproof.ui.dark_titlebar import install_dark_titlebar
     from mangaproof.ui.main_window import MainWindow
     from mangaproof.ui.theme import apply_dark_theme
@@ -175,42 +196,46 @@ def main(argv=None) -> int:
     )
     install_dark_titlebar(app)
     apply_app_icon(app)
-    settings_manager = SettingsManager()
-    # Android 兜底自愈：万一机型信息没能提前注入（provider 未生效），此时用 QScreen
-    # 重新判定，把按机型该用的默认缩放写回设置（下次启动生效）。正常情况下无事发生。
-    from mangaproof.config.settings import (
-        reconcile_android_memory_policy,
-        reconcile_android_ui_scale,
-    )
-
-    reconcile_android_ui_scale(settings_manager)
-    # Android 内存策略锁定为激进：读取时已强制（运行值一定对），这里把值写回
-    # settings.json，免得文件里留下一个永不生效的旧档位。桌面端直接返回。
-    reconcile_android_memory_policy(settings_manager)
+    settings_manager = SettingsManager(paths.settings_path())
     # 控制台可见性：直接运行 py 始终保留；打包产物默认隐藏（设置可关）
-    apply_console_visibility(settings_manager.settings)
+    apply_console_visibility(settings_manager.settings, facts=facts)
 
     window = MainWindow(settings_manager)
-    window.show()
 
-    # 需求 §57：主程序启动 + 核心初始化 + 旧数据成功加载（settings 在 156 行载入、
-    # recent 在 MainWindow.__init__ 载入、窗口已 show）之后，才主动写成功标记。
-    # 放在 show() 之后而不是更早，是为了让安装器判定的是"新版真的能跑起来"。
-    mark_update_launch_success(handshake)
+    def on_started() -> None:
+        # 设备默认值和内存策略在读取时已确定。等到事件循环确实启动再写回，
+        # 避免 show 或 exec 失败后覆盖原设置，或提前创建配置跳过首次引导。
+        if not window.isVisible():
+            return
+        reconcile_android_ui_scale(settings_manager)
+        reconcile_android_memory_policy(settings_manager)
+        if settings_manager.last_save_error:
+            window.statusBar().showMessage(
+                f"设备默认设置未能写入。{settings_manager.last_save_error}", 10000
+            )
+        if not clear_legacy_login(settings_manager):
+            window.statusBar().showMessage(
+                f"Poprako 旧令牌已停用，但清理失败。{settings_manager.last_save_error}", 10000
+            )
+        if recovery_needs_ui:
+            # 需求 §64：上一次更新没走完，只提示、不擅自改动当前程序。
+            QMessageBox.warning(window, "更新未完成", recovery_message(recovery))
+        window.maybe_prompt_first_run_settings()
 
-    if recovery_needs_ui:
-        # 需求 §64：上一次更新没走完 —— 只提示、不擅自改动当前程序
-        QTimer.singleShot(
-            0, lambda: QMessageBox.warning(window, "更新未完成", recovery_message(recovery))
-        )
-    # 首次使用（既没有 settings.json 也没有 recent.json）：把设置页面直接打开，
-    # 让用户自己过一遍——只展示，不预设、不推荐、不写文件。用 singleShot 让
-    # 主窗口先画出来，用户能看到设置是在哪个程序里弹的。
-    QTimer.singleShot(0, window.maybe_prompt_first_run_settings)
-    return app.exec()
+    try:
+        window.show()
+        # 需求 §57：核心初始化、旧数据加载和窗口显示均完成后才通知安装器。
+        mark_update_launch_success(handshake)
+        QTimer.singleShot(0, window, on_started)
+        return app.exec()
+    finally:
+        # 宿主直接 exit(code) 时 exec 正常返回，但不经过主窗口的 closeEvent。
+        try:
+            window.dispose()
+        except Exception:
+            # 仅清理自有窗口。二次故障不能替换启动异常或退出请求。
+            log.exception("清理主窗口失败")
 
 
 if __name__ == "__main__":
-    # 与仓库根 main.py 保持一致：Android 上跳过收尾（QTBUG-85449 家族），
-    # 桌面仍是 sys.exit 语义。
-    exit_app(main())
+    bootstrap(entry_file=__file__)

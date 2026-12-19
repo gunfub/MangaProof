@@ -16,8 +16,11 @@ from __future__ import annotations
 
 import io
 import logging
+import queue
 import re
+import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -114,20 +117,23 @@ def test_console_reporter_tolerates_missing_stdout(monkeypatch):
     assert any("解压" in line for line in reporter.lines)
 
 
-def test_console_reporter_tolerates_broken_stream():
-    class Broken:
-        def write(self, _text):
-            raise ValueError("closed")
+def test_console_reporter_tolerates_broken_stream(capsys):
+    stream = io.StringIO()
+    stream.close()
+    reporter = ui.ConsoleReporter(stream)
+    reporter.phase("VALIDATE")
+    reporter.progress(1, 2)
+    output = capsys.readouterr().out
+    assert "正在校验安装参数" in output and "1/2" in output
 
-        def flush(self):
-            raise ValueError("closed")
 
-        def isatty(self):
-            return False
-
-    reporter = ui.ConsoleReporter(Broken())
-    reporter.phase("VALIDATE")  # 不得抛异常
-    assert reporter.lines
+def test_full_event_queue_reports_only_event_kind(caplog):
+    events = queue.Queue(maxsize=1)
+    reporter = ui.TkReporter(events, window=None)
+    reporter.phase("INIT")
+    reporter.log("敏感内容")
+    assert events.get_nowait() == ("phase", "INIT")
+    assert "log" in caplog.text and "敏感内容" not in caplog.text
 
 
 def test_progress_with_unknown_total_is_accepted():
@@ -212,9 +218,21 @@ def test_tkinter_availability_is_consistent():
         assert "tkinter" in reason or "图形" in reason
 
 
-@pytest.mark.skipif(ui.tkinter_available(), reason="本机有 tkinter 时这一步没有意义")
-def test_missing_tkinter_reason_is_recorded():
-    assert ui.tkinter_unavailable_reason() is not None
+def test_missing_tkinter_reason_is_recorded(tmp_path):
+    """独立进程模拟 Python 未安装 tkinter，防止已有的可用性缓存影响降级测试。"""
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+sys.modules["tkinter"] = None
+from updater import ui
+assert "tkinter" in ui.tkinter_unavailable_reason()
+assert ui.run_with_ui(lambda reporter: 42) == 42
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", "-X", "utf8", "-c", script, str(ROOT)],
+        cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=10, check=True,
+    )
+    assert "退出码 42" in result.stdout
 
 
 # --------------------------------------------------------------------------- #
@@ -460,6 +478,7 @@ def _install_fake_tk(monkeypatch) -> None:
     WIDGETS.clear()
     MAINLOOP.clear()
     module = types.ModuleType("tkinter")
+    module.TclError = type("TclError", (Exception,), {})
     module.Tk = _FakeWidget
     module.Frame = _FakeWidget
     module.Label = _FakeWidget
@@ -569,3 +588,62 @@ def test_dark_notice_uses_the_shared_topmost_helper(monkeypatch):
     ui._show_dark_notice("缺少启动参数：--package")
 
     assert ("-topmost", True) in getattr(WIDGETS[0], "attributes_calls", [])
+
+
+@pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(46)])
+@pytest.mark.parametrize("reported", [False, True])
+def test_window_propagates_worker_exit_without_waiting_for_user(monkeypatch, stop, reported):
+    _install_fake_tk(monkeypatch)
+    monkeypatch.setattr(ui, "pick_font_family", lambda root: "MiSans")
+    window = ui.InstallerWindow(title="安装测试")
+    pending = []
+
+    def mainloop():
+        deadline = time.monotonic() + 1
+        while pending and not window.root.destroyed and time.monotonic() < deadline:
+            pending.pop(0)()
+            time.sleep(0.001)
+
+    window.root.after = lambda delay, callback: pending.append(callback)
+    window.root.mainloop = mainloop
+
+    def work(reporter):
+        if reported:
+            reporter.finish(False, "中断，已回滚")
+        raise stop
+
+    with pytest.raises(type(stop)) as info:
+        window.run(work)
+    assert info.value is stop
+    assert window.root.destroyed
+
+
+def test_failed_window_close_exits_loop_and_preserves_worker_exit(monkeypatch, caplog):
+    _install_fake_tk(monkeypatch)
+    monkeypatch.setattr(ui, "pick_font_family", lambda root: None)
+    window = ui.InstallerWindow(title="安装测试")
+    pending = []
+    exited = []
+
+    def mainloop():
+        deadline = time.monotonic() + 1
+        while pending and not exited and time.monotonic() < deadline:
+            pending.pop(0)()
+            time.sleep(0.001)
+
+    def broken_destroy():
+        raise window.tk.TclError("窗口无法销毁")
+
+    stop = SystemExit(49)
+
+    def work(reporter):
+        raise stop
+
+    window.root.after = lambda delay, callback: pending.append(callback)
+    window.root.mainloop = mainloop
+    window.root.destroy = broken_destroy
+    window.root.quit = lambda: exited.append(True)
+    with pytest.raises(SystemExit) as info:
+        window.run(work)
+    assert info.value is stop
+    assert exited and "窗口无法销毁" in caplog.text

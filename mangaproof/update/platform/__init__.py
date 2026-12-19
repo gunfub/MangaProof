@@ -20,78 +20,73 @@ Android 不在本包实现安装逻辑（需求 §65：Android 不使用独立�
 
 from __future__ import annotations
 
-import logging
-import sys
-from pathlib import Path
-from types import ModuleType
+from types import MappingProxyType, ModuleType
 
-from mangaproof.utils.platform import is_android_strict
-
-log = logging.getLogger("mangaproof.update.platform")
+from mangaproof.update.install_permissions import probe_writable
+from mangaproof.utils.platform import (
+    OS_ANDROID, OS_LINUX, OS_MACOS, OS_WINDOWS, PlatformFacts, current_platform,
+)
 
 
 class UnsupportedPlatformError(RuntimeError):
     """当前平台不支持该更新操作（例如 Android 没有独立安装器）。"""
 
 
-def _module_name() -> str:
-    if is_android_strict():
-        return "android"
-    if sys.platform == "win32":
-        return "windows"
-    if sys.platform == "darwin":
-        return "macos"
-    return "linux"
+def _load_android() -> ModuleType:
+    from . import android
+
+    return android
 
 
-#: ``current()`` 可能用到的全部平台模块名（= 本包的子模块）。
-#: **打包必须靠它**：``current()`` 里的导入是拼接出来的运行时导入，
-#: PyInstaller 的静态分析看不到，漏声明就会打出"检查更新能用、点安装就
-#: No module named 'mangaproof.update.platform.windows'"的残废包
-#: （三份 ``packaging/main_*.spec`` 都把它并进 hiddenimports）。
-PLATFORM_MODULES = ("android", "windows", "macos", "linux")
+def _load_windows() -> ModuleType:
+    from . import windows
+
+    return windows
 
 
-def current() -> ModuleType:
+def _load_macos() -> ModuleType:
+    from . import macos
+
+    return macos
+
+
+def _load_linux() -> ModuleType:
+    from . import linux
+
+    return linux
+
+
+# OS 标识与实现模块同名。打包使用同一份登记表，无需加载各平台实现。
+_LOADERS = MappingProxyType({
+    OS_ANDROID: _load_android,
+    OS_WINDOWS: _load_windows,
+    OS_MACOS: _load_macos,
+    OS_LINUX: _load_linux,
+})
+PLATFORM_MODULES = tuple(_LOADERS)
+PLATFORM_IMPORTS = tuple(f"{__name__}.{name}" for name in PLATFORM_MODULES)
+
+
+def current(facts: PlatformFacts | None = None) -> ModuleType:
     """导入并返回当前平台的模块（唯一入口）。"""
-    name = _module_name()
-    module = __import__(f"mangaproof.update.platform.{name}", fromlist=["_"])
-    return module
-
-
-def current_name() -> str:
-    """当前平台模块名（日志用，避免为写日志而导入模块）。"""
-    return _module_name()
-
-
-def probe_writable(directory: Path, *, probe_name: str) -> bool:
-    """实测"能否在 ``directory`` 里创建并删除条目"（需求 §39）。
-
-    需求明确**禁止只用** ``os.access()`` 判断：在 ACL、只读挂载、
-    macOS 的 TCC、Windows 的虚拟化重定向下，``os.access`` 会给出错误答案。
-    因此这里真的建一个探针文件再删掉。
-    """
-    probe = Path(directory) / probe_name
+    name = current_name(facts)
     try:
-        probe.mkdir(parents=True, exist_ok=True)
-        probe.rmdir()
-        return True
-    except OSError:
-        # 失败也要尽力清理残留（需求 §39：失败 → 清理残留 → 需要提权）
-        try:
-            if probe.is_dir():
-                probe.rmdir()
-            elif probe.exists():
-                probe.unlink()
-        except OSError:
-            pass
-        return False
+        load = _LOADERS[name]
+    except KeyError as exc:
+        raise UnsupportedPlatformError(f"不支持的更新平台：{name}") from exc
+    return load()
+
+
+def current_name(facts: PlatformFacts | None = None) -> str:
+    """当前平台模块名（日志用，避免为写日志而导入模块）。"""
+    return (facts or current_platform()).os_key
 
 
 __all__ = [
     "current",
     "current_name",
     "probe_writable",
+    "PLATFORM_IMPORTS",
     "PLATFORM_MODULES",
     "UnsupportedPlatformError",
 ]

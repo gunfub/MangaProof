@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
 
 from mangaproof.update.version import AppVersion
 
@@ -94,6 +96,38 @@ class CheckResult:
         return self.current.display()
 
 
+@dataclass(frozen=True)
+class CheckOutcome:
+    """检查更新的结果：要么拿到 :class:`CheckResult`，要么是"当前架构不支持"。"""
+
+    kind: Literal["ok", "unsupported"]
+    result: CheckResult | None = None
+    message: str = ""
+    #: 需求 §33 要显示的"文件 / 大小"。检查响应里没有这些字段（检查不带 CDK），
+    #: 所以 R2/GitHub 渠道额外探一次；探不到就留空，UI 显示"—"，不阻断流程。
+    filename: str = ""
+    filesize: int | None = None
+    size_note: str = ""
+    #: 需要额外告知用户的一条提示（2026-10-20）：典型是 GitHub Token 被拒后
+    #: 回落匿名、或大小探测失败的具体原因。存成一句完整的话，更新页直接显示，
+    #: 不做二次拼接（错误文案本来就已脱敏）。
+    notice: str = ""
+
+    def __post_init__(self) -> None:
+        expected = "ok" if self.result is not None else "unsupported"
+        if self.kind != expected:
+            raise ValueError("更新检查结果与状态不一致")
+
+
+@dataclass(frozen=True)
+class DownloadedPackage:
+    """正式文件路径、改名前校验的本地摘要与下载计划中的目标版本。"""
+
+    path: Path
+    sha256: str
+    version: str = ""  # 旧接口仅提供路径和摘要。
+
+
 @dataclass
 class DownloadPlan:
     """"立即更新"阶段确定下来的下载计划（UI 与下载器共用）。"""
@@ -109,3 +143,5 @@ class DownloadPlan:
     #: 溯源信息，写进日志与诊断
     source: str = "r2"
     notes: list[str] = field(default_factory=list)
+    #: MirrorChyan 会刷新发布信息，必须使用实际提供下载地址的版本。
+    version: str = ""

@@ -14,10 +14,11 @@
 from __future__ import annotations
 
 import logging
-import sys
 
 from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtWidgets import QApplication, QWidget
+
+from mangaproof.utils.platform import is_windows
 
 log = logging.getLogger("mangaproof.ui.dark_titlebar")
 
@@ -26,7 +27,7 @@ _DWMWA_USE_IMMERSIVE_DARK_MODE_1809 = 19   # Windows 10 1809+
 
 
 def _apply_dwm_dark(hwnd: int) -> None:
-    if sys.platform != "win32":
+    if not is_windows():
         return
     try:
         import ctypes
@@ -56,7 +57,7 @@ def _apply_dwm_dark(hwnd: int) -> None:
 
 def apply_dark_title_bar(window: QWidget) -> None:
     """对单个顶层窗口应用暗色标题栏（仅 Windows 生效，其他平台 no-op）。"""
-    if sys.platform != "win32":
+    if not is_windows():
         return
     try:
         hwnd = int(window.winId())

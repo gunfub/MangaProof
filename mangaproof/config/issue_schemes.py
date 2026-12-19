@@ -25,6 +25,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Optional
@@ -85,6 +86,10 @@ class SchemeValidationError(ValueError):
 
 class SchemeWriteError(RuntimeError):
     """方案文件写入失败（磁盘/权限/文件占用等）。"""
+
+
+class SchemeCleanupError(SchemeWriteError):
+    """当前方案和设置均已提交，仅旧文件清理失败。"""
 
 
 # ---------------------------------------------------------------------------
@@ -642,9 +647,14 @@ class IssueSchemeStore:
         self.refresh()
 
     def rename_scheme(
-        self, old_name: str, new_name: str, types: Optional[Iterable[dict]] = None
-    ) -> None:
-        """重命名（可同时提交新内容）。旧方案无效时也允许借重命名保存为合法方案。"""
+        self,
+        old_name: str,
+        new_name: str,
+        types: Optional[Iterable[dict]] = None,
+        *,
+        commit_name: Optional[Callable[[str], bool]] = None,
+    ) -> bool:
+        """改名并保存内容。新文件写好后才提交外部引用，提交失败保留旧文件并返回 False。"""
         record = self.get(old_name)
         if record is None:
             raise SchemeValidationError(f"方案不存在：{old_name}")
@@ -662,30 +672,36 @@ class IssueSchemeStore:
         old_path = record.path
         new_path = self.path_for(new_name)
         try:
-            if old_path == new_path:
-                write_scheme_file(new_path, normalized)
-            elif old_name.casefold() == new_name.casefold():
-                # 仅大小写不同：先把旧文件挪开，避免大小写不敏感文件系统互相覆盖
-                backup = old_path.with_name(old_path.name + ".rename-tmp")
-                old_path.rename(backup)
-                try:
-                    write_scheme_file(new_path, normalized)
-                except SchemeWriteError:
-                    backup.rename(old_path)
-                    raise
-                else:
-                    backup.unlink(missing_ok=True)
+            if old_name == new_name:
+                write_scheme_file(old_path, normalized)
             else:
-                write_scheme_file(new_path, normalized)
+                with ExitStack() as rollback:
+                    # Windows 上仅大小写不同的 Path 也会相等，按原始名称判断。
+                    original = old_path
+                    if old_name.casefold() == new_name.casefold():
+                        original = old_path.with_name(old_path.name + ".rename-tmp")
+                        if original.exists():
+                            raise SchemeWriteError(f"请先检查上次改名保留的文件：{original}")
+                        old_path.rename(original)
+                        rollback.callback(original.rename, old_path)
+                    write_scheme_file(new_path, normalized)
+                    rollback.callback(new_path.unlink)
+                    if commit_name is not None and not commit_name(new_name):
+                        return False
+                    rollback.pop_all()
                 try:
-                    old_path.unlink()
+                    original.unlink()
                 except OSError as exc:
-                    raise SchemeWriteError(
-                        f"删除旧方案文件失败：{old_path}（{exc}）"
+                    if commit_name is None:
+                        raise
+                    self.refresh()
+                    raise SchemeCleanupError(
+                        f"已改名为「{new_name}」，但未能删除旧文件：{original}（{exc}）"
                     ) from exc
         except OSError as exc:
             raise SchemeWriteError(f"重命名方案失败：{exc}") from exc
         self.refresh()
+        return True
 
     def delete_scheme(self, name: str) -> None:
         record = self.get(name)
@@ -729,6 +745,7 @@ __all__ = [
     "SCHEME_SCHEMA_VERSION",
     "SCHEME_SUFFIX",
     "IssueSchemeStore",
+    "SchemeCleanupError",
     "SchemeRecord",
     "SchemeValidationError",
     "SchemeWriteError",

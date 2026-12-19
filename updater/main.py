@@ -46,6 +46,7 @@ from typing import Sequence
 if __package__ in (None, ""):  # pragma: no cover - 只在直接执行时进入
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from mangaproof_shared import platform_dirs  # noqa: E402
 from updater import INSTALLER_NAME, privilege, ui  # noqa: E402
 from updater import state as state_mod  # noqa: E402
 from updater.installer import (  # noqa: E402
@@ -55,6 +56,7 @@ from updater.installer import (  # noqa: E402
     Runtime,
     rerun_argv_from_process,
 )
+from updater.processes import max_process_id  # noqa: E402
 
 log = logging.getLogger("mangaproof.updater.main")
 
@@ -124,9 +126,13 @@ def normalize_path(value: str) -> Path:
 
 
 def parse_options(argv: Sequence[str], parser: argparse.ArgumentParser | None = None) -> InstallerOptions:
-    """解析并校验参数；路径不合法时抛 :class:`ValueError`。"""
+    """解析并校验参数，路径或父进程号不合法时抛 :class:`ValueError`。"""
     parser = parser or build_parser()
     ns = parser.parse_args(list(argv))
+    # 0 保留为未提供父进程。拒绝可能被底层 API 截断成另一个 PID 的参数。
+    maximum = max_process_id(windows=ns.platform == "windows")
+    if not 0 <= ns.parent_pid <= maximum:
+        raise ValueError(f"--parent-pid 必须在 0 到 {maximum} 之间")
     return InstallerOptions(
         install_dir=normalize_path(ns.install_dir),
         package=normalize_path(ns.package),
@@ -136,7 +142,7 @@ def parse_options(argv: Sequence[str], parser: argparse.ArgumentParser | None = 
         token=str(ns.token),
         platform=str(ns.platform),
         sha256=str(ns.sha256 or "").strip(),
-        parent_pid=int(ns.parent_pid or 0),
+        parent_pid=ns.parent_pid,
         status_file=normalize_path(ns.status_file) if ns.status_file else None,
         cli=bool(ns.cli),
         allow_direct_launch=bool(ns.allow_direct_launch),
@@ -179,10 +185,8 @@ def _direct_launch_log_dir() -> Path | None:
     能一起清掉。**不存在就不创建**：不能让一次误双击凭空造出目录。
     """
     try:
-        from mangaproof.update import platform_dirs
-
         candidate = platform_dirs.installer_dir(create=False)
-    except Exception as exc:  # pragma: no cover - 主程序模块缺失等异常情况
+    except (OSError, RuntimeError) as exc:  # 临时根目录或用户目录无法解析
         log.debug("无法解析安装器临时目录：%s", exc)
         return None
     return candidate if candidate.is_dir() else None
@@ -210,6 +214,16 @@ def _log_directory(argv: Sequence[str]) -> Path:
     return Path(tempfile.gettempdir())
 
 
+def _needs_redirect(stream) -> bool:
+    if stream is None:
+        return True
+    try:
+        return bool(getattr(stream, "closed", False))
+    except (ValueError, OSError, RuntimeError):
+        # TextIOWrapper.detach() 后，连读取 closed 也会失败。
+        return True
+
+
 def setup_logging(argv: Sequence[str]) -> Path | None:
     """建 ``installer-<token>.log`` 并（必要时）把 stdout/stderr 接到它上面。
 
@@ -219,7 +233,9 @@ def setup_logging(argv: Sequence[str]) -> Path | None:
     global _LOGGER_READY, _LOGGER_KEY, _LOG_PATH
     token = _scan_value(argv, "--token")
     key = (tuple(argv), token)
-    if _LOGGER_READY and _LOGGER_KEY == key:
+    missing_out = _needs_redirect(sys.stdout)
+    missing_err = _needs_redirect(sys.stderr)
+    if _LOGGER_READY and _LOGGER_KEY == key and not (missing_out or missing_err):
         return _LOG_PATH
 
     stream = None
@@ -234,22 +250,15 @@ def setup_logging(argv: Sequence[str]) -> Path | None:
     handlers: list[logging.Handler] = []
     if stream is not None:
         handlers.append(logging.StreamHandler(stream))
-    # stdout/stderr 为 None（windowed onefile）时，所有输出改走日志文件
-    if sys.stdout is None or sys.stderr is None:
-        if stream is not None:
-            if sys.stdout is None:
-                sys.stdout = stream
-            if sys.stderr is None:
-                sys.stderr = stream
-        else:  # 连日志都建不出来：至少别让 print 炸掉
-            sink = open(os.devnull, "w", encoding="utf-8")
-            if sys.stdout is None:
-                sys.stdout = sink
-            if sys.stderr is None:
-                sys.stderr = sink
-    console = logging.StreamHandler(sys.stderr) if sys.stderr is not None else None
-    if console is not None:
-        handlers.append(console)
+    # argparse 也会直接写标准流，缺失或已关闭时先接到日志文件。
+    if missing_out or missing_err:
+        sink = stream or open(os.devnull, "w", encoding="utf-8")
+        if missing_out:
+            sys.stdout = sink
+        if missing_err:
+            sys.stderr = sink
+    if sys.stderr is not stream:
+        handlers.append(logging.StreamHandler(sys.stderr))
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
@@ -273,15 +282,16 @@ def _record_crash(message: str) -> None:
         payload.pop("history", None)
         state_mod.assert_no_secrets(payload)
         state_mod.atomic_write_json(_STATUS_PATH, payload)
-    except Exception:  # pragma: no cover - 记录失败不影响退出码
-        log.error("状态文件写入失败：%s", _STATUS_PATH)
+    except Exception as exc:
+        # 异常钩子的最后一道防线。保留原始故障，避免把状态内容或敏感字段写入日志。
+        log.error("记录异常状态失败：%s（%s）", _STATUS_PATH, type(exc).__name__)
 
 
 def install_excepthooks() -> None:
     """主线程 + 后台线程的兜底（安装器任何时候被杀/崩溃都要留痕）。"""
 
     def _hook(exc_type, exc_value, exc_tb):
-        if issubclass(exc_type, KeyboardInterrupt):
+        if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
             sys.__excepthook__(exc_type, exc_value, exc_tb)
             return
         text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
@@ -289,6 +299,9 @@ def install_excepthooks() -> None:
         _record_crash(f"{exc_type.__name__}: {exc_value}")
 
     def _thread_hook(args):  # pragma: no cover - 后台线程异常
+        if issubclass(args.exc_type, (KeyboardInterrupt, SystemExit)):
+            threading.__excepthook__(args)
+            return
         text = "".join(
             traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
         )
@@ -394,7 +407,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         message = f"安装器参数错误：{exc}"
         log.error("%s", message)
-        print(message, file=sys.stderr)
+        ui.write_stderr(message)
         return int(ExitCode.USAGE)
 
     _STATUS_PATH = options.state_path
@@ -412,24 +425,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     try:
         code = int(run(options))
-    except BaseException as exc:  # UI 层之外的兜底
+    except Exception as exc:  # UI 层之外的兜底，进程退出请求原样传递
         log.error("安装器异常：%s\n%s", exc, traceback.format_exc())
         _record_crash(f"{type(exc).__name__}: {exc}")
         code = int(ExitCode.INTERNAL)
     log.info("安装器结束：退出码 %s", code)
     if code != 0:
         reason = ""
-        payload = state_mod.read_json(_STATUS_PATH) if _STATUS_PATH else None
-        if payload:
+        try:
+            payload = state_mod.read_json(_STATUS_PATH) if _STATUS_PATH else None
+        except RecursionError:
+            # 损坏的 JSON 也可能超出解析器的嵌套深度，诊断失败不改变安装退出码。
+            log.warning("无法读取失败原因，状态文件嵌套过深：%s", _STATUS_PATH)
+            payload = None
+        # 上次成功更新的 .old 若仍被占用，状态文件会保留上次记录供重试。
+        if payload and payload.get("token") == options.token and payload.get("phase") == "FAILED":
             reason = str(payload.get("error") or payload.get("message") or "")
         detail = f"：{reason}" if reason else ""
         message = f"{PROGRAM} 更新失败（退出码 {code}）{detail}"
         if log_path is not None:
             message = f"{message}；详见日志 {log_path}"
-        try:
-            print(message, file=sys.stderr)
-        except Exception:  # pragma: no cover - 流不可用
-            pass
+        ui.write_stderr(message)
     logging.shutdown()
     return code
 

@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from mangaproof.review.state import FAILED, PASSED, UNREVIEWED
+from mangaproof.review.state import FAILED, PASSED, UNREVIEWED, LayerCounts
 from mangaproof.ui.theme import (
     COLOR_ACCENT,
     COLOR_BG_WIDGET,
@@ -118,9 +118,10 @@ class StatisticsPanel(QWidget):
         total_layout.setContentsMargins(4, 4, 4, 4)
         total_layout.setSpacing(6)
 
-        total_title = QLabel("总体统计")
-        total_title.setStyleSheet("font-weight: bold;")
-        total_layout.addWidget(total_title)
+        self.total_title = QLabel("总体统计")
+        self.total_title.setWordWrap(True)
+        self.total_title.setStyleSheet("font-weight: bold;")
+        total_layout.addWidget(self.total_title)
 
         # 总体统计：3×2 卡片
         total_grid = QGridLayout()
@@ -152,6 +153,8 @@ class StatisticsPanel(QWidget):
         layer_names: List[str],
         statuses: List[str],
         issue_counts: List[int],
+        *,
+        counts: LayerCounts | None = None,
     ) -> None:
         self.psd_name_label.setText(f"当前 PSD：{psd_name}")
 
@@ -175,16 +178,12 @@ class StatisticsPanel(QWidget):
         self._layer_names = list(layer_names)
         self._update_chips(statuses, issue_counts)
 
-        passed = statuses.count(PASSED)
-        failed = statuses.count(FAILED)
-        unreviewed = statuses.count(UNREVIEWED)
-        reviewed = passed + failed
-        total = len(statuses)
-
-        self._set_cell(self.psd_cells["reviewed"], f"{reviewed} / {total}")
-        self._set_cell(self.psd_cells["passed"], str(passed))
-        self._set_cell(self.psd_cells["failed"], str(failed))
-        self._set_cell(self.psd_cells["unreviewed"], str(unreviewed))
+        if counts is None:
+            counts = LayerCounts.from_statuses(statuses)
+        self._set_cell(self.psd_cells["reviewed"], f"{counts.reviewed} / {counts.total}")
+        self._set_cell(self.psd_cells["passed"], str(counts.passed))
+        self._set_cell(self.psd_cells["failed"], str(counts.failed))
+        self._set_cell(self.psd_cells["unreviewed"], str(counts.unreviewed))
 
     # -- 总体 --------------------------------------------------------------
 
@@ -201,13 +200,19 @@ class StatisticsPanel(QWidget):
         self._set_cell(self.psd_cells["reviewed"], "0 / 0")
         for key in ("passed", "failed", "unreviewed"):
             self._set_cell(self.psd_cells[key], "0")
-        for key in ("files", "layers", "passed", "failed", "unreviewed", "issues"):
-            self._set_cell(self.total_cells[key], "0")
-        self.progress_bar.setValue(0)
+        self.set_total({**LayerCounts().as_dict(), "files": 0, "issues": 0})
 
-    def set_total(self, counts: dict) -> None:
+    def set_total(self, counts: dict, *, total_files: int | None = None) -> None:
+        """总页数含未读 PSD。进度条的分母只含可读图层，缺页时明确标出范围。"""
         total = counts["total"]
-        self._set_cell(self.total_cells["files"], str(counts["files"]))
+        scanned = counts["files"]
+        if total_files is None:
+            total_files = scanned
+        unread = total_files - scanned
+        self.total_title.setText(
+            f"总体统计（已读 {scanned} / {total_files} 页）" if unread else "总体统计"
+        )
+        self._set_cell(self.total_cells["files"], str(total_files))
         self._set_cell(self.total_cells["layers"], str(total))
         self._set_cell(self.total_cells["passed"], str(counts["passed"]))
         self._set_cell(self.total_cells["failed"], str(counts["failed"]))
@@ -219,6 +224,9 @@ class StatisticsPanel(QWidget):
             color=COLOR_WARN if counts["issues"] > 0 else COLOR_TEXT,
         )
         ratio = counts["reviewed"] / total if total > 0 else 0.0
+        self.progress_bar.setFormat(
+            f"已读图层 {counts['reviewed']} / {total} · {unread} 页未读" if unread else "%p%"
+        )
         self.progress_bar.setValue(int(ratio * 1000))
 
     # -- 内部 --------------------------------------------------------------

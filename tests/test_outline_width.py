@@ -53,7 +53,6 @@ from mangaproof.config.settings import (  # noqa: E402
     SettingsManager,
 )
 from mangaproof.review.issue import Issue  # noqa: E402
-from mangaproof.ui import main_window as mw_mod  # noqa: E402
 from mangaproof.ui import viewer_widget as vw_mod  # noqa: E402
 from mangaproof.ui.main_window import MainWindow  # noqa: E402
 from mangaproof.ui.settings_dialog import SettingsDialog  # noqa: E402
@@ -191,46 +190,49 @@ def test_round_trip():
 
 def test_dialog_lists_six_widths_and_defaults_to_three():
     dlg = SettingsDialog(Settings())
+    display = dlg.pages["display"]
     try:
         values = [
-            dlg.outline_width_combo.itemData(i)
-            for i in range(dlg.outline_width_combo.count())
+            display.outline_width_combo.itemData(i)
+            for i in range(display.outline_width_combo.count())
         ]
         texts = [
-            dlg.outline_width_combo.itemText(i)
-            for i in range(dlg.outline_width_combo.count())
+            display.outline_width_combo.itemText(i)
+            for i in range(display.outline_width_combo.count())
         ]
         assert values == list(OUTLINE_WIDTH_CHOICES)
         assert texts == ["1px", "2px", "3px", "4px", "5px", "6px"]
-        assert dlg.outline_width_combo.currentData() == 3.0
-        assert dlg.outline_width_combo.isEnabled() is True
+        assert display.outline_width_combo.currentData() == 3.0
+        assert display.outline_width_combo.isEnabled() is True
         # 与红框同宽这条只写在 tooltip 里，选项文字保持朴素
-        assert "6px 与问题红框同宽" in dlg.outline_width_combo.toolTip()
+        assert "6px 与问题红框同宽" in display.outline_width_combo.toolTip()
     finally:
         dlg.deleteLater()
 
 
 def test_dialog_greys_out_width_when_outline_disabled():
     dlg = SettingsDialog(Settings())
+    display = dlg.pages["display"]
     try:
-        dlg.layer_outline_check.setChecked(False)
-        assert dlg.outline_width_combo.isEnabled() is False
-        dlg.layer_outline_check.setChecked(True)
-        assert dlg.outline_width_combo.isEnabled() is True
+        display.layer_outline_check.setChecked(False)
+        assert display.outline_width_combo.isEnabled() is False
+        display.layer_outline_check.setChecked(True)
+        assert display.outline_width_combo.isEnabled() is True
     finally:
         dlg.deleteLater()
 
 
 def test_dialog_apply_and_reset():
     dlg = SettingsDialog(Settings())
+    display = dlg.pages["display"]
     try:
-        dlg.outline_width_combo.setCurrentIndex(dlg.outline_width_combo.findData(6.0))
+        display.outline_width_combo.setCurrentIndex(display.outline_width_combo.findData(6.0))
         out = Settings()
         dlg.apply_to(out)
         assert out.layer_outline_width == 6.0
 
-        dlg._reset_defaults()
-        assert dlg.outline_width_combo.currentData() == DEFAULT_OUTLINE_WIDTH
+        dlg.reset_btn.click()
+        assert display.outline_width_combo.currentData() == DEFAULT_OUTLINE_WIDTH
         dlg.apply_to(out)
         assert out.layer_outline_width == DEFAULT_OUTLINE_WIDTH
     finally:
@@ -299,25 +301,17 @@ def test_main_window_pushes_width_at_startup(tmp_path):
 def test_main_window_applies_width_from_settings_dialog(tmp_path):
     """点「确定」后线宽立即下发到 Viewer（无需重启、不需重新定位）。"""
 
-    from PySide6.QtWidgets import QDialog
-
-    class _FakeDialog:
-        DialogCode = QDialog.DialogCode
-
-        def __init__(self, settings, *args, **kwargs):
-            self._settings = settings
-
-        def exec(self):
-            return QDialog.DialogCode.Accepted
-
-        def apply_to(self, settings):
-            settings.layer_outline_width = 6.0
+    def choose_width(dialog):
+        combo = dialog.pages["display"].outline_width_combo
+        combo.setCurrentIndex(combo.findData(6.0))
+        dialog.accept()
+        return dialog.result()
 
     manager = SettingsManager(tmp_path / "settings.json")
     window = MainWindow(manager)
     try:
         assert window.viewer.outline_pen_width == 3.0
-        with patch.object(mw_mod, "SettingsDialog", _FakeDialog):
+        with patch.object(SettingsDialog, "exec", choose_width):
             window.open_settings_dialog()
         assert window.viewer.outline_pen_width == 6.0
         assert manager.settings.layer_outline_width == 6.0

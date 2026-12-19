@@ -41,6 +41,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+from mangaproof_shared.install_permissions import probe_writable
+
 log = logging.getLogger("mangaproof.updater.privilege")
 
 #: Windows UAC 取消（ERROR_CANCELLED）
@@ -175,40 +177,15 @@ def elevation_probe_path(install_dir: Path) -> Path:
 
 
 def can_write_directory(directory: Path) -> bool:
-    """真的建一个目录+文件再删掉，而不是只看 ``os.access``（需求 §39 明令禁止）。"""
-    probe_dir = Path(directory) / f".mangaproof-write-probe-{os.getpid()}-{int(time.time()*1000) % 100000}"
-    probe_file = probe_dir / "probe"
-    try:
-        probe_dir.mkdir(parents=True, exist_ok=False)
-        probe_file.write_bytes(b"")
-        return True
-    except OSError:
-        return False
-    finally:
-        try:
-            if probe_file.exists():
-                probe_file.unlink()
-            if probe_dir.exists():
-                probe_dir.rmdir()
-        except OSError:  # 残留清理失败：只记日志，不影响判定
-            log.debug("写权限探测残留清理失败：%s", probe_dir)
+    """在指定目录实测创建和删除条目的权限（需求 §39）。"""
+    name = f".mangaproof-write-probe-{os.getpid()}-{int(time.time() * 1000) % 100000}"
+    return probe_writable(directory, probe_name=name, write_file=True)
 
 
 def can_write_install_probe(install_dir: Path) -> bool:
     """按 §39 的方式探测"安装目录父目录"的写入能力（含残留清理）。"""
     probe = elevation_probe_path(install_dir)
-    try:
-        probe.mkdir(parents=True, exist_ok=False)
-        (probe / "probe").write_bytes(b"")
-        return True
-    except OSError:
-        return False
-    finally:
-        try:
-            if probe.exists():
-                shutil.rmtree(probe, ignore_errors=True)
-        except OSError:  # pragma: no cover
-            pass
+    return probe_writable(probe.parent, probe_name=probe.name, write_file=True)
 
 
 def needs_elevation(install_dir: Path) -> bool:

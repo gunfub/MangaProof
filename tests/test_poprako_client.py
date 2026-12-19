@@ -15,8 +15,10 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Callable
 
@@ -31,6 +33,7 @@ from mangaproof.poprako.client import (  # noqa: E402
     PROXY_TEST_URL,
     PoprakoClient,
     create_client,
+    upload_target,
 )
 from mangaproof.poprako.errors import (  # noqa: E402
     PoprakoAuthError,
@@ -61,6 +64,24 @@ def make_client(handler: Handler, **kwargs) -> PoprakoClient:
 
 def envelope(data) -> httpx.Response:
     return httpx.Response(200, json={"code": 0, "data": data})
+
+
+def test_upload_target_uses_actual_wire_path_without_credentials():
+    seen = []
+    server = "https://name:private@EXAMPLE.test:443/unused/../api/./v1/"
+
+    def respond(req):
+        seen.append(req.url)
+        return envelope({"imported_page_count": 1})
+
+    with PoprakoClient(server, transport=httpx.MockTransport(respond)) as client:
+        client.import_issues("第 1/话", {"pages": []})
+    key = upload_target(server, "第 1/话")
+    assert key == ("https", b"example.test", None, seen[0].raw_path)
+    assert key == upload_target("https://example.test/api/v1", "第 1/话")
+    assert key != upload_target("https://example.test/api/v2", "第 1/话")
+    assert key != upload_target(server, "第 2/话")
+    assert "private" not in repr(upload_target(server + "?private#private", "ch"))
 
 
 # ---------------------------------------------------------------- 登录 / 鉴权
@@ -463,10 +484,79 @@ def test_default_retries_are_two():
     assert calls["n"] == 3
 
 
+@pytest.mark.parametrize("kind", ["stream", "page", "retry"])
+def test_deadline_includes_entire_operation(monkeypatch, kind):
+    from mangaproof.poprako import operation as control
+
+    now, calls, chunks = [0.0], [], []
+    monkeypatch.setattr(control, "monotonic", lambda: now[0])
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            for chunk in (b"[", b"{}", b"]"):
+                now[0] += 0.6
+                chunks.append(chunk)
+                yield chunk
+
+    def request(req):
+        calls.append(req.extensions["timeout"])
+        if kind == "stream":
+            return httpx.Response(200, stream=Stream())
+        now[0] += 0.6
+        if kind == "retry":
+            raise httpx.ConnectError("offline")
+        return envelope([{}] * PAGE_LIMIT)
+
+    with make_client(request) as client, control.operation(seconds=1):
+        with pytest.raises(control.OperationStopped, match="超时"):
+            client.chapters("comic")
+    assert calls[0]["read"] == 1
+    if kind == "stream":
+        assert len(calls) == 1 and len(chunks) == 2
+    else:
+        assert len(calls) == 2 and calls[1]["read"] == pytest.approx(0.4)
+
+
+def test_compressed_stream_checks_deadline_before_decoder_produces_output(monkeypatch):
+    from mangaproof.poprako import operation as control
+
+    now = [0.0]
+    monkeypatch.setattr(control, "monotonic", lambda: now[0])
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            for byte in gzip.compress(b"[]"):
+                now[0] += 1
+                yield bytes([byte])
+
+    def request(req):
+        return httpx.Response(200, headers={"Content-Encoding": "gzip"}, stream=Stream())
+
+    with make_client(request) as client, control.operation(seconds=2):
+        with pytest.raises(control.OperationStopped):
+            client.my_teams()
+    assert now[0] == 2
+
+
+def test_probe_does_not_wait_for_streamed_body():
+    from mangaproof.poprako.client import probe_connection
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            raise AssertionError("探测不应等待响应正文")
+
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=Stream()))
+    ok, message, _ = probe_connection("", transport=transport)
+    assert ok and "HTTP 200" in message
+
+
 def test_network_error_knows_whether_it_used_a_proxy():
     """异常要能说清走的是代理还是直连（决定提示文案）。"""
 
+    requests = []
+
     def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
         raise httpx.ConnectTimeout("slow", request=request)
 
     direct = make_client(handler, token="tok-1")
@@ -479,6 +569,7 @@ def test_network_error_knows_whether_it_used_a_proxy():
         proxied.chapter("ch_1")
     assert proxy_exc.value.via_proxy is True
     assert "当前为直连" not in user_message(proxy_exc.value)
+    assert len(requests) == 6  # 两条链路都应只经过注入的离线 transport
 
 
 def test_create_client_honours_the_two_argument_contract():
@@ -554,10 +645,10 @@ def test_client_without_proxy_is_direct_and_ignores_env(monkeypatch):
         def __init__(self, **kwargs):
             recorded.update(kwargs)
 
-        def close(self):
+        async def aclose(self):
             return None
 
-    monkeypatch.setattr(client_module.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", _FakeHttpxClient)
     client_module.PoprakoClient(BASE)
 
     assert recorded["trust_env"] is False
@@ -573,10 +664,10 @@ def test_client_uses_explicit_proxy(monkeypatch):
         def __init__(self, **kwargs):
             recorded.update(kwargs)
 
-        def close(self):
+        async def aclose(self):
             return None
 
-    monkeypatch.setattr(client_module.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", _FakeHttpxClient)
     client = client_module.PoprakoClient(BASE, proxy="http://127.0.0.1:7897")
 
     assert recorded["trust_env"] is False
@@ -593,10 +684,10 @@ def test_client_ignores_invalid_proxy(monkeypatch):
         def __init__(self, **kwargs):
             recorded.update(kwargs)
 
-        def close(self):
+        async def aclose(self):
             return None
 
-    monkeypatch.setattr(client_module.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", _FakeHttpxClient)
     client = client_module.PoprakoClient(BASE, proxy="ftp://nope:1")
 
     assert client.proxy == ""
@@ -614,7 +705,7 @@ def test_client_constructs_when_no_proxy_env_is_malformed(monkeypatch):
 
     client = PoprakoClient(BASE)
     try:
-        assert isinstance(client._http, httpx.Client)
+        assert client.base_url == BASE and client.proxy == ""
     finally:
         client.close()
 
@@ -670,17 +761,16 @@ class _FakeProbeClient:
     def __init__(self, **kwargs):
         type(self).last_kwargs = kwargs
 
-    def __enter__(self):
-        return self
+    async def aclose(self):
+        pass
 
-    def __exit__(self, *exc_info):
-        return False
-
-    def get(self, url: str):
+    @asynccontextmanager
+    async def stream(self, method: str, url: str, *, timeout, extensions):
+        assert method == "GET" and timeout > 0
         type(self).last_url = url
         if type(self).error is not None:
             raise type(self).error
-        return type(self).response
+        yield type(self).response
 
 
 @pytest.fixture
@@ -689,7 +779,7 @@ def fake_probe(monkeypatch):
 
     _FakeProbeClient.response = httpx.Response(204)
     _FakeProbeClient.error = None
-    monkeypatch.setattr(client_module.httpx, "Client", _FakeProbeClient)
+    monkeypatch.setattr(client_module.httpx, "AsyncClient", _FakeProbeClient)
     return _FakeProbeClient
 
 
@@ -735,11 +825,12 @@ def test_probe_connection_treats_any_http_response_as_reachable(fake_probe):
 def test_probe_connection_reports_network_error(fake_probe):
     from mangaproof.poprako.client import probe_connection
 
-    fake_probe.error = httpx.ConnectTimeout("timed out")
+    fake_probe.error = httpx.ConnectTimeout("timed out http://user:private@proxy.test")
     ok, message, elapsed_ms = probe_connection("http://127.0.0.1:7897", timeout=1.0)
 
     assert ok is False
     assert "ConnectTimeout" in message
+    assert "private" not in message
     assert "s）" in message, "失败也要说清等了多久"
     assert elapsed_ms >= 0
 

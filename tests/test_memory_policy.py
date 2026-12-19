@@ -20,12 +20,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from mangaproof.config.settings import (
     DEFAULT_MEMORY_POLICY,
+    PRELOAD_WINDOW_OFFSETS_DESKTOP,
     MEMORY_POLICIES,
     SettingsManager,
 )
 from mangaproof.psd.image_cache import LayerImageCache
 from mangaproof.review.state import FileRecord, TaskState
-from mangaproof.ui.task_loader import _window_set
+from mangaproof.preload import page_window
 
 
 def _arr(nbytes: int) -> np.ndarray:
@@ -43,6 +44,39 @@ def test_cache_eviction_respects_budget():
     assert len(cache) == 1            # 120 > 100，最旧的被逐出
     assert cache.get("a", "1") is None
     assert cache.get("a", "2") is not None
+
+
+def test_cache_does_not_sacrifice_hot_entries_for_an_oversized_image():
+    cache = LayerImageCache(max_bytes=100)
+    hot = _arr(50)
+    cache.put("a", "hot", hot)
+    cache.put("a", "large", _arr(101))
+    assert cache.get("a", "large") is None
+    assert cache.get("a", "hot") is hot
+    cache.set_max_bytes(49)
+    assert len(cache) == 0
+
+
+def test_cache_only_retains_oversized_image_while_pinned():
+    cache = LayerImageCache(max_bytes=100)
+    large = _arr(101)
+    cache.pin("a", "large")
+    cache.put("a", "large", large)
+    assert cache.get("a", "large") is large
+    cache.unpin("a", "large")
+    assert len(cache) == 0 and cache.pinned_count == 0
+
+
+def test_cache_drop_cancels_pending_pins_only_for_this_document():
+    cache = LayerImageCache(max_bytes=0)
+    cache.pin("a", "bg")
+    cache.pin("b", "bg")
+    cache.drop("a")
+    assert cache.pinned_count == 1
+    cache.put("a", "bg", _arr(100))
+    cache.put("b", "bg", _arr(100))
+    assert cache.get("a", "bg") is None
+    assert cache.get("b", "bg") is not None
 
 
 def test_cache_pin_skips_eviction():
@@ -176,14 +210,14 @@ def _task(rels, current):
 
 def test_window_set_keeps_current_and_neighbors():
     task = _task([f"p{i:02d}.psd" for i in range(10)], "p04.psd")
-    keep = _window_set(task)
+    keep = set(page_window(task, PRELOAD_WINDOW_OFFSETS_DESKTOP))
     # 当前(4) + 后3(5,6,7) + 前1(3) + 松弛前2(2)
     assert keep == {"p02.psd", "p03.psd", "p04.psd", "p05.psd", "p06.psd", "p07.psd"}
 
 
 def test_window_set_current_invalid_falls_back_first_page():
     task = _task(["a.psd", "b.psd", "c.psd"], "missing.psd")
-    keep = _window_set(task)
+    keep = set(page_window(task, PRELOAD_WINDOW_OFFSETS_DESKTOP))
     assert keep == {"a.psd", "b.psd", "c.psd"}   # 首页 + 后 3 覆盖全部
 
 

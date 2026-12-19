@@ -58,7 +58,11 @@ class _DialogSpy:
         def _exec(dialog) -> int:
             self.calls += 1
             self.intro = dialog.intro_label.text() if dialog.intro_label else ""
-            return self.result
+            if self.result == ACCEPTED:
+                dialog.accept()
+            else:
+                dialog.reject()
+            return dialog.result()
 
         return _exec
 

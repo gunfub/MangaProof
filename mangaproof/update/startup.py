@@ -14,14 +14,9 @@
 
 **B. 正常启动时（不带这些参数）**
 
-检查上一次更新是否**没有收尾**（需求 §64：安装器被杀、系统关机/重启、断电、
-新版本崩溃）。判据按可靠性排序：
-
-1. 成功标记存在且版本 == 当前版本 → 上次更新其实**成功了**，只是安装器没来得及清理
-   → 由新版自己完成收尾（删 ``.old``、备份、更新包、安装器目录、marker）；
-2. 安装器状态文件停在中间阶段 → 说明更新中断 → 提示用户（并给出手动恢复指引）；
-3. 安装目录里存在 ``MangaProof.old`` 而当前程序能正常启动 → 只清理残留，
-   不动当前程序（**绝不**无条件删除 ``.old``：它可能是用户唯一能跑的副本）。
+检查上次更新的记录（需求 §64）。仅在安装目录、会话、平台及当前版本均一致，
+且上次安装已提交时才清理残留。旧版目录清理失败则保留更新记录以便下次重试。
+两份目录都可能仍含可执行文件，证据不足时只提示用户。
 
 本模块只做"判断 + 收尾"，不做替换（替换是安装器的职责）。
 """
@@ -37,7 +32,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from mangaproof import __version__
-from mangaproof.update import platform_dirs
+from mangaproof.update import platform, platform_dirs
+from mangaproof_shared.update_recovery import (
+    InstallOutcome, normalize_version, previous_install_outcome, release_session,
+)
 
 log = logging.getLogger("mangaproof.update.startup")
 
@@ -133,68 +131,62 @@ class RecoveryReport:
 
 
 def detect_interrupted_update() -> RecoveryReport:
-    """检查上次更新是否留下残留（需求 §64）。
-
-    只读判断 + 安全清理，不做任何替换或删除程序目录的操作。
-    """
+    """与独立安装器复用同一判据，主程序只清理确认已提交的旧版本。"""
     report = RecoveryReport()
-
-    marker = platform_dirs.success_marker_path()
-    data = _read_json(marker)
-    if isinstance(data, dict):
-        marker_version = str(data.get("version", ""))
-        if marker_version in ("", str(__version__)):
-            # 标记的版本就是当前版本 → 上次更新**成功**了，只是没人清理
-            report.finished_marker = True
-            log.info("检测到上次更新已成功（marker 版本 %s），开始收尾清理", marker_version)
-            report.cleaned = _cleanup_after_success()
-            return report
-
-    state = _read_json(platform_dirs.state_file_path())
+    status_file = platform_dirs.state_file_path()
+    state = _read_json(status_file)
     if isinstance(state, dict):
         report.stage = str(state.get("phase", ""))
+    try:
+        install_dir = platform.current().install_dir()
+    except Exception as exc:
+        log.warning("无法定位安装目录，跳过更新恢复检查：%s", exc)
+        return report
 
-    for candidate in _old_dir_candidates():
-        if candidate.exists():
-            report.had_old_dir = True
-            report.old_dir = candidate
-            break
+    old = install_dir.with_name(install_dir.name + ".old")
+    if old.exists():
+        report.had_old_dir = True
+        report.old_dir = old
 
-    if report.had_old_dir and report.old_dir is not None:
-        log.warning(
-            "检测到上次更新残留：%s（阶段 %s）",
-            report.old_dir.name, report.stage or "未知",
+    marker = platform_dirs.success_marker_path()
+    if isinstance(state, dict) and (report.had_old_dir or marker.exists()):
+        outcome = previous_install_outcome(
+            state, install_dir=install_dir, platform=platform.current_name(),
+            status_file=status_file, marker=marker,
         )
+        if (
+            outcome is InstallOutcome.COMMITTED
+            and normalize_version(state["version"]) == normalize_version(str(__version__))
+        ):
+            report.finished_marker = True
+            log.info("上次更新已成功，检查是否仍需清理")
+            report.cleaned = _cleanup_after_success(old, cleanup_cache=marker.is_file())
+            release_session(install_dir, state["session"])
+            return report
+
+    if report.had_old_dir:
+        log.warning("检测到上次更新残留：%s（阶段 %s）", old.name, report.stage or "未知")
     return report
 
 
-def _old_dir_candidates() -> list[Path]:
-    """``MangaProof.old`` 可能出现的位置（按平台）。"""
-    from mangaproof.update import platform as platform_pkg
-
-    try:
-        install_dir = platform_pkg.current().install_dir()
-    except Exception:      # pragma: no cover - 平台模块异常时不影响启动
-        return []
-    name = install_dir.name
-    return [install_dir.with_name(f"{name}.old")]
-
-
-def _cleanup_after_success() -> list[str]:
-    """上次更新已成功但未收尾：删掉旧版本与全部临时目录（需求 §61）。"""
+def _cleanup_after_success(old: Path, *, cleanup_cache: bool) -> list[str]:
+    """用户可在以后重试清理。旧目录仍在时不能删除状态和标记。"""
     import shutil
 
     removed: list[str] = []
-    for path in _old_dir_candidates():
-        if not path.exists():
-            continue
+    if old.exists():
         try:
-            shutil.rmtree(path)
-            removed.append(str(path))
+            shutil.rmtree(old)
         except OSError as exc:
-            log.info("清理 %s 失败（下次再试）：%s", path.name, exc)
-
-    removed.extend(platform_dirs.cleanup_temp_dirs())
+            log.info("清理 %s 失败，保留上次安装记录：%s", old.name, exc)
+            return removed
+        if old.exists() or old.is_symlink():
+            log.info("旧版本目录仍在，保留上次安装记录：%s", old.name)
+            return removed
+        removed.append(str(old))
+    # 仅剩 SUCCESS 记录时，缓存中可能已有下一次下载的更新包。
+    if cleanup_cache:
+        removed.extend(platform_dirs.cleanup_temp_dirs())
     log.info("更新收尾清理完成：%s", removed or "无需清理")
     return removed
 
@@ -221,10 +213,10 @@ def recovery_message(report: RecoveryReport) -> str:
              "无法再从那里恢复用户数据。"
     )
     return (
-        "上一次更新没有正常完成。\n\n"
+        "上一次更新没有正常完成，或无法确认更新结果。\n\n"
         f"旧版本目录仍保留在：\n{where}\n\n"
-        "当前运行的程序可以继续使用。若当前版本存在问题，"
-        "可关闭程序后把上述目录改名为原来的名字，即可回到旧版本；"
+        "当前运行的程序可以继续使用。旧版本目录可能已经部分清理，"
+        "请先备份用户数据并核对目录完整性，再决定是否恢复。\n"
         f"{backup_hint}"
     )
 

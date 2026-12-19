@@ -91,8 +91,8 @@ def plan_numbering(
     顺序上「撤销在前、编号在后」：编号只对撤销后仍然存在的问题计算，不基于
     撤销前的快照（撤销可能连带删除问题）。
     """
-    files = list(task.files)
-    file_rank = {rec.relative_path: idx for idx, rec in enumerate(files)}
+    # 同一个 PSD 可能有多条身份记录。每次检查只能对同一路径的问题编号一次。
+    pages = task.page_rows()
 
     grouped: Dict[str, List[Issue]] = {}
     for issue in task.issues:
@@ -104,18 +104,17 @@ def plan_numbering(
         if rel in layer_ids_by_file
     }
 
-    total_steps = len(files) + 1
+    total_steps = len(pages) + 1
     ordered: List[Issue] = []
     orphans: List[Issue] = []
     # 有问题标记的图层：撤销「未通过」标记时跳过这些图层（集合查询，O(1)）
     issue_layers = {(issue.file, issue.layer_id) for issue in task.issues}
     reset_layers: List[Tuple[str, str]] = []
 
-    for i, record in enumerate(files):
-        rel = record.relative_path
+    for i, (rel, row) in enumerate(pages.items()):
         _emit(
             progress_cb, i, total_steps,
-            f"检查问题编号（{i + 1}/{len(files)}）：{record.file_name}",
+            f"检查问题编号（{i + 1}/{len(pages)}）：{task.files[row].file_name}",
         )
         # 标记未通过但没有注明问题的图层：收集起来，由主线程改回未监制
         revoked_here: set = set()
@@ -152,11 +151,11 @@ def plan_numbering(
         ordered.extend(known)
 
     # 任务文件列表之外的问题（PSD 已从任务移除）→ 同样排在最后
-    extra = [i for i in task.issues if i.file not in file_rank]
+    extra = [i for i in task.issues if i.file not in pages]
     extra.sort(key=lambda x: x.issue_no)
     orphans.extend(extra)
 
-    _emit(progress_cb, len(files), total_steps, "重排问题编号…")
+    _emit(progress_cb, len(pages), total_steps, "重排问题编号…")
     all_items = ordered + orphans
     entries: List[Tuple[Issue, int]] = []
     fixed = 0
@@ -171,7 +170,7 @@ def plan_numbering(
         total=len(entries),
         fixed=fixed,
         orphans=len(orphans),
-        files=len(files),
+        files=len(pages),
         reset_layers=reset_layers,
     )
 

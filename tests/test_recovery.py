@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 gunfub
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""实验性恢复功能的纯逻辑单测：详细失败报告、备份、任务重建。"""
+"""任务恢复纯逻辑单测：身份验证、详细失败报告、备份、任务重建。"""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from mangaproof.review.recovery import (
     rebuild_recovered_task,
 )
 from mangaproof.review.state import FAILED, PASSED, TaskState
+from mangaproof.utils import hashing
 
 
 def _make_files(folder: Path, contents: dict[str, bytes]) -> Path:
@@ -78,6 +79,8 @@ def test_folder_detailed_report_collects_all_failures(tmp_path):
 
     report = persistence.verify_folder_report(task, current, folder)
     assert not report.ok
+    assert persistence.verify_folder(task, current, folder) == (False, report.reason)
+    assert [f.relative_path for f in report.failures] == ["001.psd", "003.psd", "002.psd"]
     by_rel = {failure.relative_path: failure for failure in report.failures}
     assert set(by_rel) == {"001.psd", "002.psd", "003.psd"}
     assert by_rel["001.psd"].kind == FAILURE_HASH
@@ -96,22 +99,132 @@ def test_single_detailed_report_and_unreadable(tmp_path):
     report = persistence.verify_single_report(task, path)
     assert not report.ok
     assert report.failures[0].kind == FAILURE_HASH
+    assert persistence.verify_single(task, path) == (False, report.reason)
 
     path.write_bytes(b"b" * 33)
     report = persistence.verify_single_report(task, path)
     assert report.failures[0].kind == FAILURE_SIZE
+    assert persistence.verify_single(task, path) == (False, report.reason)
 
-    with patch.object(
-        persistence.loader, "file_size", side_effect=OSError("权限不足")
-    ):
+    with patch.object(hashing, "file_size", side_effect=OSError("权限不足")):
         report = persistence.verify_single_report(task, path)
+        assert persistence.verify_single(task, path) == (False, report.reason)
     assert not report.ok
     assert report.failures[0].kind == FAILURE_UNREADABLE
+    assert "权限不足" in report.reason
 
     empty = TaskState(task_type="single")
     report = persistence.verify_single_report(empty, path)
     assert not report.ok and report.failures == []
     assert report.reason == "任务中没有文件记录"
+    assert persistence.verify_single(empty, path) == (False, report.reason)
+    empty_folder = TaskState(task_type="folder")
+    assert persistence.verify_folder_report(empty_folder, [], folder) == report
+    assert persistence.verify_folder(empty_folder, [], folder) == (False, report.reason)
+
+
+def test_single_hash_read_error_after_rename(tmp_path):
+    old = tmp_path / "old.psd"
+    old.write_bytes(b"old")
+    task, _ = persistence.create_task_single(old)
+    renamed = old.rename(tmp_path / "new.psd")
+    events = []
+    with patch.object(hashing, "file_sha256", side_effect=OSError("文件被占用")):
+        report = persistence.verify_single_report(task, renamed, lambda *args: events.append(args))
+        assert events == [(0, 1, "验证文件身份（SHA-256）：new.psd")]
+        assert not report.ok and report.reason == "无法读取文件：文件被占用"
+        assert report.failures == [
+            persistence.FileFailure(old.name, FAILURE_UNREADABLE, report.reason)
+        ]
+        assert persistence.verify_single(task, renamed) == (False, report.reason)
+
+
+@pytest.mark.parametrize("operation", ["file_size", "file_sha256"])
+def test_folder_read_error_stops_at_first_or_collects_all(tmp_path, operation):
+    folder = _make_files(tmp_path, {"1.psd": b"a", "2.psd": b"b", "3.psd": b"c"})
+    task, files = _folder_task(folder)
+    original = getattr(hashing, operation)
+    reads = []
+
+    def read(path):
+        reads.append(path.name)
+        if path.name == "1.psd":
+            raise OSError("权限不足")
+        return original(path)
+
+    files[1].write_bytes(b"bb")
+    files[2].write_bytes(b"d")
+    with patch.object(hashing, operation, read):
+        assert persistence.verify_folder(task, files, folder) == (False, "无法读取 1.psd：权限不足")
+        assert reads == ["1.psd"]
+        report = persistence.verify_folder_report(task, files, folder)
+    assert not report.ok and report.reason == "无法读取 1.psd：权限不足"
+    assert [(f.relative_path, f.kind) for f in report.failures] == [
+        ("1.psd", FAILURE_UNREADABLE), ("3.psd", FAILURE_HASH), ("2.psd", FAILURE_SIZE),
+    ]
+
+
+def test_folder_skips_bad_samples_without_renumbering_progress(tmp_path):
+    folder = _make_files(tmp_path, {f"{n:02}.psd": b"a" for n in range(1, 11)})
+    task, files = _folder_task(folder)
+    files[0].write_bytes(b"aa")
+    files[1].unlink()  # 非抽样文件
+    files[4].unlink()  # 中间抽样文件
+    current = sorted(folder.glob("*.psd"))
+    events = []
+    with patch.object(hashing, "file_sha256", wraps=hashing.file_sha256) as digest:
+        report = persistence.verify_folder_report(
+            task, current, folder, lambda *args: events.append(args)
+        )
+        digest.assert_called_once_with(files[-1].resolve())
+    assert events == [(2, 3, "验证抽样文件（SHA-256）：10.psd")]
+    assert [(f.relative_path, f.kind) for f in report.failures] == [
+        ("01.psd", FAILURE_SIZE), ("05.psd", FAILURE_MISSING), ("02.psd", FAILURE_MISSING),
+    ]
+    assert persistence.verify_folder(task, current, folder) == (False, report.reason)
+
+
+@pytest.mark.parametrize("verify", [persistence.verify_folder, persistence.verify_folder_report])
+def test_folder_checks_saved_samples_only_and_ignores_additions(tmp_path, verify):
+    folder = _make_files(tmp_path, {f"{n}.psd": b"a" for n in range(1, 4)})
+    task, files = _folder_task(folder)
+    files[1].write_bytes(b"x")  # 未抽样文件同大小变化不影响验证
+    (folder / "4.psd").write_bytes(b"d")
+    events = []
+    result = verify(task, sorted(folder.glob("*.psd")), folder, lambda *args: events.append(args))
+    reason = "验证通过（抽样 2 个 Hash + 全部 Size）"
+    if verify is persistence.verify_folder_report:
+        assert result == persistence.VerificationReport(True, reason)
+    else:
+        assert result == (True, reason)
+    assert events == [
+        (0, 2, "验证抽样文件（SHA-256）：1.psd"),
+        (1, 2, "验证抽样文件（SHA-256）：3.psd"),
+    ]
+
+
+@pytest.mark.parametrize("error", [persistence.LoadCancelled, OSError])
+@pytest.mark.parametrize("verify", [
+    persistence.verify_single, persistence.verify_single_report,
+    persistence.verify_folder, persistence.verify_folder_report,
+])
+def test_verification_callback_errors_propagate_before_hash(tmp_path, verify, error):
+    folder = _make_files(tmp_path, {"1.psd": b"a", "2.psd": b"b"})
+    if verify in (persistence.verify_single, persistence.verify_single_report):
+        path = folder / "1.psd"
+        task, _ = persistence.create_task_single(path)
+        args = (task, path)
+    else:
+        task, files = _folder_task(folder)
+        args = (task, files, folder)
+
+    def cancel(*_args):
+        raise error("中止验证")
+
+    with patch.object(hashing, "file_sha256") as digest:
+        with pytest.raises(error, match="中止验证"):
+            verify(*args, progress_cb=cancel)
+        digest.assert_not_called()
 
 
 def test_backup_progress_file_copies_and_never_overwrites(tmp_path):
@@ -301,14 +414,32 @@ def test_single_recovery_keeps_task_identity_and_updates_hash(tmp_path):
     assert persistence.verify_single_report(ignored, path).ok
 
 
+def test_ignore_differences_migrates_single_filename_without_mutating_input(tmp_path):
+    folder = _make_files(tmp_path / "single", {"old.psd": b"old"})
+    old = folder / "old.psd"
+    task, _ = persistence.create_task_single(old)
+    task.current_layer = "l1"
+    task.set_status(old.name, "l1", FAILED)
+    issue = task.add_issue(old.name, "l1", "layer", "其它", "批注", (1, 2, 3, 4))
+    before = task.to_dict()
+    renamed = old.rename(folder / "renamed.psd")
+    recovered = rebuild_recovered_task(
+        task, ACTION_IGNORE_DIFFERENCES, [renamed], folder, renamed,
+        failed_relative_paths={old.name},
+    )
+    assert task.to_dict() == before
+    assert recovered.current_file == renamed.name and recovered.current_layer == "l1"
+    assert recovered.status_of(renamed.name, "l1") == FAILED
+    assert recovered.issues_for(renamed.name, "l1")[0].issue_id == issue.issue_id
+    assert persistence.verify_single_report(recovered, renamed).ok
+
+
 def test_rebuild_identity_read_error_propagates(tmp_path):
     folder = _make_files(tmp_path / "single", {"001.psd": b"a" * 32})
     path = folder / "001.psd"
     task, _ = persistence.create_task_single(path)
-    with patch.object(
-        persistence.loader, "file_sha256", side_effect=OSError("文件被占用")
-    ):
-        with pytest.raises(OSError):
+    with patch.object(hashing, "file_sha256", side_effect=OSError("文件被占用")):
+        with pytest.raises(OSError, match="文件被占用"):
             rebuild_recovered_task(
                 task,
                 ACTION_CLEAR_FAILED,

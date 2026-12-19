@@ -1,10 +1,7 @@
 # SPDX-FileCopyrightText: 2026 gunfub
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""MainWindow 层面的预加载/驱逐窗口分档测试。
-
-补 task_loader 之外的另两处落点：_schedule_preloads 的候选队列与
-_current_keep_set 的驱逐保留窗口，都必须与平台窗口同源。
+"""桌面和 Android 预加载窗口。离屏验证实际解码范围与已保存的位置。
 
 运行：QT_QPA_PLATFORM=offscreen uv run python -m pytest tests/test_android_preload_window.py -v
 """
@@ -28,7 +25,7 @@ from mangaproof.config.settings import (
     PRELOAD_WINDOW_OFFSETS_DESKTOP,
     SettingsManager,
 )
-from mangaproof.review.state import FileRecord, TaskState
+from mangaproof.review import persistence
 from mangaproof.utils.platform import is_android_strict
 
 _ON_ANDROID = is_android_strict()
@@ -51,89 +48,56 @@ def _as_desktop(monkeypatch):
     monkeypatch.setattr(platform_mod, "is_android_strict", lambda: False)
 
 
-def _make_task(n=10, current_index=4):
-    t = TaskState()
-    for i in range(n):
-        rel = f"p{i:02d}.psd"
-        t.files.append(FileRecord(relative_path=rel, file_name=rel, size=1))
-    t.current_file = t.files[current_index].relative_path
-    return t
+def _open_book(window, folder):
+    from PIL import Image
+    from psd_tools import PSDImage
+    from tests.task_ui import wait_for_document
+
+    files = [folder / f"p{i:02d}.psd" for i in range(10)]
+    for path in files:
+        PSDImage.frompil(Image.new("RGB", (32, 32), "white")).save(path)
+    task, _ = persistence.create_task_folder(folder, files)
+    task.current_file = "p04.psd"
+    persistence.save_task(task, persistence.progress_path_for_folder(folder))
+    window.open_folder(folder)
+    wait_for_document(window, task.current_file)
 
 
 @pytest.mark.skipif(_ON_ANDROID, reason="本机就是 Android，无法模拟桌面端")
-def test_current_keep_set_is_platform_scoped(qapp, monkeypatch, tmp_path):
-    """驱逐保留窗口：Android 3 页 / 桌面 6 页。"""
+@pytest.mark.parametrize(("platform", "expected"), [
+    (_as_android, {"p03.psd", "p04.psd", "p05.psd"}),
+    (_as_desktop, {"p02.psd", "p03.psd", "p04.psd", "p05.psd", "p06.psd", "p07.psd"}),
+])
+def test_prepares_only_pages_in_platform_window(qapp, monkeypatch, tmp_path, platform, expected):
+    """从中间页恢复后，核对后台实际预热过的文件。"""
+    import time
+
+    from PySide6.QtTest import QTest
+    from mangaproof.psd.document import PSDDocument
     from mangaproof.ui.main_window import MainWindow
+
+    prepared = set()
+    prepare = PSDDocument.prepare_bg
+
+    def record(doc):
+        prepare(doc)
+        prepared.add(doc.path.name)
 
     window = MainWindow(SettingsManager(tmp_path / "settings.json"))
     try:
-        window.task = _make_task()
-        window._current_file = "p04.psd"      # _current_keep_set 要求它非空
-
-        _as_android(monkeypatch)
-        assert window._current_keep_set() == {"p03.psd", "p04.psd", "p05.psd"}
-
-        _as_desktop(monkeypatch)
-        assert window._current_keep_set() == {
-            "p02.psd", "p03.psd", "p04.psd", "p05.psd", "p06.psd", "p07.psd"
-        }
-        # 窗口内文档（p04）被驱逐保护，窗口外不受保护
-        keep = window._current_keep_set()
-        assert "p04.psd" in keep
-        assert "p00.psd" not in keep
+        platform(monkeypatch)
+        monkeypatch.setattr(PSDDocument, "prepare_bg", record)
+        _open_book(window, tmp_path)
+        deadline = time.monotonic() + 10
+        while window.warmup_label.text() != "图层预热完成" and time.monotonic() < deadline:
+            QTest.qWait(10)
+        assert window.warmup_label.text() == "图层预热完成"
+        assert prepared == expected
     finally:
-        monkeypatch.undo()     # 恢复真实平台判定，closeEvent 才按真实平台收尾
-        window.close()
-
-
-@pytest.mark.skipif(_ON_ANDROID, reason="本机就是 Android，无法模拟桌面端")
-def test_schedule_preloads_queue_is_platform_scoped(qapp, monkeypatch, tmp_path):
-    """预热队列：Android 排 3 个文件（前1/当前/后1），桌面排 5 个。"""
-    from mangaproof.ui import main_window as mw
-
-    window = mw.MainWindow(SettingsManager(tmp_path / "settings.json"))
-    mp = pytest.MonkeyPatch()
-    try:
-        window.task = _make_task()
-        window._current_file = "p04.psd"
-        window._base_dir = tmp_path
-
-        # 用假文档替代真实 PSD：has_bg 返回 False → 每个候选都会被排进
-        # 阶段 B（图层预热），这正是我们要数的东西。
-        class _FakeDoc:
-            all_layers_warmed = True          # 让 _all_layers_warm 直接判就绪
-            def has_merged(self):
-                return False
-            def has_bg(self):
-                return False
-
-        captured = {}
-
-        class _FakeWorker:
-            def set_preloads(self, merged, extra):
-                captured["merged"] = list(merged)
-                captured["extra"] = list(extra)
-            def stop(self):                   # closeEvent 会调用
-                pass
-
-        mp.setattr(window, "_ensure_doc", lambda rel: _FakeDoc())
-        mp.setattr(window, "_preload", _FakeWorker())
-        mp.setattr(mw.MainWindow, "_evict_outside_window", lambda self, keep: None)
-
-        _as_android(monkeypatch)
-        window._schedule_preloads("p04.psd")
-        got = {rel for rel, _ in captured["extra"]}
-        assert got == {"p03.psd", "p04.psd", "p05.psd"}, got
-        assert window._keep_set == got
-
-        _as_desktop(monkeypatch)
-        window._schedule_preloads("p04.psd")
-        got = {rel for rel, _ in captured["extra"]}
-        assert got == {"p02.psd", "p03.psd", "p04.psd",
-                       "p05.psd", "p06.psd", "p07.psd"}, got
-    finally:
-        mp.undo()          # 先恢复真实 _preload，closeEvent 才能停掉 QThread
-        window.close()
+        monkeypatch.undo()
+        assert window.close()
+        window.deleteLater()
+        qapp.processEvents()
 
 
 def test_offset_tables_match_documented_ranges():

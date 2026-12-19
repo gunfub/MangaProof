@@ -17,10 +17,7 @@ VS Code Third Party Notices）：组件名 + 版本 + SPDX 许可证标识 +
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
-
-log = logging.getLogger("mangaproof.third_party")
 
 MIT_LICENSE = """MIT License
 
@@ -350,6 +347,7 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE."""
 
+
 @dataclass(frozen=True)
 class ThirdPartyItem:
     """单个第三方组件条目。"""
@@ -362,397 +360,384 @@ class ThirdPartyItem:
     license_text: str  # 许可证全文或摘要+官方链接
 
 
-def _resolve_version(dist_name: str, fallback: str) -> str:
-    """优先从已安装包元数据解析版本；失败回退到记录值。"""
-    try:
-        from importlib.metadata import version
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _Component:
+    """清单中的版本用于固定展示，指定发行包名时作为元数据缺失的回退值。"""
 
-        return version(dist_name)
-    except Exception:
-        return fallback
+    name: str
+    version: str
+    spdx: str
+    copyright: str
+    homepage: str
+    license_text: str
+    dist_name: str | None = None
+    version_suffix: str = ""
+
+
+# 各平台均按此顺序展示完整清单，包括仅某个平台使用的依赖和构建工具。
+_COMPONENTS: tuple[_Component, ...] = (
+    _Component(
+        name="Python（运行时）",
+        dist_name="Python", version="3.12",
+        spdx="PSF-2.0", license_text=PSF_LICENSE,
+        copyright="© 2001-2026 Python Software Foundation",
+        homepage="https://www.python.org/",
+    ),
+    _Component(
+        name="psd-tools（PSD 解析）",
+        dist_name="psd-tools", version="1.18.0",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© psd-tools contributors",
+        homepage="https://github.com/psd-tools/psd-tools",
+    ),
+    _Component(
+        name="NumPy（图像分析）",
+        dist_name="numpy", version="2.5.2",
+        spdx="BSD-3-Clause", license_text=BSD3_LICENSE,
+        copyright="© 2005-2026 NumPy Developers",
+        homepage="https://numpy.org/",
+    ),
+    _Component(
+        name="PySide6 / Qt（GUI 框架）",
+        dist_name="PySide6", version="6.11.2",
+        version_suffix="（含部署工具 pyside6-deploy / pyside6-android-deploy）",
+        spdx="LGPL-3.0-only", license_text=LGPL3_NOTICE,
+        copyright="© The Qt Company Ltd.",
+        homepage="https://www.qt.io/",
+    ),
+    _Component(
+        name="shiboken6（PySide6 绑定运行时）",
+        dist_name="shiboken6", version="6.11.2",
+        spdx="LGPL-3.0-only（亦可选 GPL-2.0 / GPL-3.0 或商业授权）", license_text=LGPL3_NOTICE,
+        copyright="© The Qt Company Ltd.",
+        homepage="https://pyside.org/",
+    ),
+    _Component(
+        name="reportlab（PDF 生成）",
+        dist_name="reportlab", version="5.0.1",
+        spdx="BSD-3-Clause", license_text=BSD3_LICENSE,
+        copyright="© 2000-2026 ReportLab Inc.",
+        homepage="https://www.reportlab.com/",
+    ),
+    _Component(
+        name="Pillow（图像处理）",
+        dist_name="pillow", version="12.3.0",
+        spdx="HPND（MIT-CMU）", license_text=HPND_LICENSE,
+        copyright="© 1995-2011 Secret Labs AB / Fredrik Lundh；Pillow 贡献者",
+        homepage="https://python-pillow.org/",
+    ),
+    _Component(
+        name="attrs（psd-tools 依赖）",
+        dist_name="attrs", version="26.1.0",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2015-2026 Hynek Schlawack",
+        homepage="https://www.attrs.org/",
+    ),
+    _Component(
+        name="typing-extensions（psd-tools 依赖）",
+        dist_name="typing-extensions", version="4.16.0",
+        spdx="PSF-2.0", license_text=PSF_LICENSE,
+        copyright="© Python Software Foundation 及 typing_extensions 贡献者",
+        homepage="https://github.com/python/typing_extensions",
+    ),
+    _Component(
+        name="charset-normalizer（reportlab 依赖）",
+        dist_name="charset-normalizer", version="3.5.1",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2019-2026 Ahmed TAHRI（jawah）",
+        homepage="https://github.com/jawah/charset_normalizer",
+    ),
+    # -- 自更新系统（需求 §8 httpx / §14 keyring；仅桌面端，Android 不打包 keyring）--
+    # 运行期依赖：全部随桌面产物分发，因此必须出现在本清单与
+    # THIRD_PARTY_LICENSES.md 中（tests/test_third_party_doc.py 逐字节守卫）。
+    _Component(
+        name="httpx（自更新 HTTP 客户端）",
+        dist_name="httpx", version="0.28.1",
+        spdx="BSD-3-Clause", license_text=BSD3_LICENSE,
+        copyright="© 2019 Encode OSS Ltd.",
+        homepage="https://www.python-httpx.org/",
+    ),
+    _Component(
+        name="httpcore（httpx 底层传输）",
+        dist_name="httpcore", version="1.0.9",
+        spdx="BSD-3-Clause", license_text=BSD3_LICENSE,
+        copyright="© 2020 Encode OSS Ltd.",
+        homepage="https://github.com/encode/httpcore",
+    ),
+    _Component(
+        name="h11（HTTP/1.1 协议实现）",
+        dist_name="h11", version="0.16.0",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2016 Nathaniel J. Smith 及贡献者",
+        homepage="https://github.com/python-hyper/h11",
+    ),
+    _Component(
+        name="anyio（异步 I/O 抽象）",
+        dist_name="anyio", version="4.15.1",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2018 Alex Grönholm",
+        homepage="https://github.com/agronholm/anyio",
+    ),
+    _Component(
+        name="sniffio（异步库探测）",
+        dist_name="sniffio", version="1.3.1",
+        spdx="MIT OR Apache-2.0", license_text=MIT_LICENSE,
+        copyright="© 2018 Alex Grönholm 及贡献者",
+        homepage="https://github.com/python-trio/sniffio",
+    ),
+    _Component(
+        name="certifi（CA 证书包）",
+        dist_name="certifi", version="2026.7.22",
+        spdx="MPL-2.0", license_text=MPL2_NOTICE,
+        copyright="© Kenneth Reitz 及 certifi 贡献者",
+        homepage="https://github.com/certifi/python-certifi",
+    ),
+    _Component(
+        name="idna（国际化域名）",
+        dist_name="idna", version="3.20",
+        spdx="BSD-3-Clause", license_text=BSD3_LICENSE,
+        copyright="© 2013-2026 Kim Davies 及贡献者",
+        homepage="https://github.com/kjd/idna",
+    ),
+    _Component(
+        name="socksio（SOCKS 代理支持，httpx[socks]）",
+        dist_name="socksio", version="1.0.0",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2020 Seth Michael Larson",
+        homepage="https://github.com/sethmlarson/socksio",
+    ),
+    _Component(
+        name="keyring（系统凭据库访问）",
+        dist_name="keyring", version="25.7.0",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2011-2026 Jason R. Coombs 及贡献者",
+        homepage="https://github.com/jaraco/keyring",
+    ),
+    _Component(
+        name="jaraco.classes（keyring 依赖）",
+        dist_name="jaraco.classes", version="3.4.0",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© Jason R. Coombs",
+        homepage="https://github.com/jaraco/jaraco.classes",
+    ),
+    _Component(
+        name="jaraco.context（keyring 依赖）",
+        dist_name="jaraco.context", version="6.1.2",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© Jason R. Coombs",
+        homepage="https://github.com/jaraco/jaraco.context",
+    ),
+    _Component(
+        name="jaraco.functools（keyring 依赖）",
+        dist_name="jaraco.functools", version="4.6.0",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© Jason R. Coombs",
+        homepage="https://github.com/jaraco/jaraco.functools",
+    ),
+    _Component(
+        name="more-itertools（jaraco.functools 依赖）",
+        dist_name="more-itertools", version="11.1.0",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2012 Erik Rose",
+        homepage="https://github.com/more-itertools/more-itertools",
+    ),
+    _Component(
+        name="SecretStorage（keyring 的 Linux 后端）",
+        dist_name="SecretStorage", version="3.5.0",
+        spdx="BSD-3-Clause", license_text=BSD3_LICENSE,
+        copyright="© 2012-2026 Dmitry Shachnev",
+        homepage="https://github.com/mitya57/secretstorage",
+    ),
+    _Component(
+        name="jeepney（SecretStorage 的 D-Bus 实现）",
+        dist_name="jeepney", version="0.9.0",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2017-2026 Thomas Kluyver",
+        homepage="https://gitlab.com/takluyver/jeepney",
+    ),
+    _Component(
+        name="cryptography（SecretStorage 依赖，仅 Linux 桌面）",
+        dist_name="cryptography", version="50.0.1",
+        spdx="Apache-2.0 OR BSD-3-Clause", license_text=APACHE20_NOTICE,
+        copyright="© The Python Cryptographic Authority 及贡献者",
+        homepage="https://github.com/pyca/cryptography",
+    ),
+    _Component(
+        name="cffi（cryptography 依赖）",
+        dist_name="cffi", version="2.1.1",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2013-2026 Armin Rigo 及贡献者",
+        homepage="https://cffi.readthedocs.io/",
+    ),
+    _Component(
+        name="pycparser（cffi 依赖）",
+        dist_name="pycparser", version="3.0",
+        spdx="BSD-3-Clause", license_text=BSD3_LICENSE,
+        copyright="© 2008-2026 Eli Bendersky",
+        homepage="https://github.com/eliben/pycparser",
+    ),
+    _Component(
+        name="PyInstaller（打包工具）",
+        dist_name="pyinstaller", version="6.22.2",
+        spdx="GPL-2.0-or-later（bootloader 例外）", license_text=GPL2_EXCEPTION_NOTICE,
+        copyright="© PyInstaller Development Team",
+        homepage="https://pyinstaller.org/",
+    ),
+    _Component(
+        name="altgraph（PyInstaller 依赖）",
+        dist_name="altgraph", version="0.17.5",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© Istvan Albert 及贡献者",
+        homepage="https://altgraph.readthedocs.io/",
+    ),
+    _Component(
+        name="pyinstaller-hooks-contrib（PyInstaller hooks 集）",
+        dist_name="pyinstaller-hooks-contrib", version="2026.6",
+        spdx="GPL-2.0-or-later（运行期 hook 部分为 Apache-2.0）", license_text=GPL2_NOTICE,
+        copyright="© PyInstaller Development Team 及贡献者",
+        homepage="https://github.com/pyinstaller/pyinstaller-hooks-contrib",
+    ),
+    _Component(
+        name="setuptools（PyInstaller 依赖）",
+        dist_name="setuptools", version="84.0.0",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© Python Packaging Authority（PyPA）",
+        homepage="https://github.com/pypa/setuptools",
+    ),
+    _Component(
+        name="macholib（PyInstaller 依赖，仅 macOS 打包）",
+        dist_name="macholib", version="1.16.4",
+        spdx="MIT（Expat）", license_text=MIT_LICENSE,
+        copyright="© 2006-2009 Bob Ippolito；© 2008-2023 Ronald Oussoren",
+        homepage="https://github.com/ronaldoussoren/macholib",
+    ),
+    _Component(
+        name="pefile（PyInstaller 依赖，仅 Windows 打包）",
+        dist_name="pefile", version="2024.8.26",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2004-2024 Ero Carrera",
+        homepage="https://github.com/erocarrera/pefile",
+    ),
+    _Component(
+        name="pywin32-ctypes（PyInstaller 依赖，仅 Windows 打包）",
+        dist_name="pywin32-ctypes", version="0.2.3",
+        spdx="BSD-3-Clause", license_text=BSD3_LICENSE,
+        copyright="© 2014 Enthought, Inc.",
+        homepage="https://github.com/enthought/pywin32-ctypes",
+    ),
+    # ---- Android 打包工具链（仅构建期使用，不随应用分发；所有平台一致展示）----
+    _Component(
+        name="python-for-android（p4a，Android 打包工具链）",
+        version="由 pyside6-android-deploy 安装（仅 Android 打包用）",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2010-2025 Kivy Team and other contributors",
+        homepage="https://github.com/kivy/python-for-android",
+    ),
+    _Component(
+        name="buildozer（Android 打包驱动）",
+        version="1.5.0（仅 Android 打包用）",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2010-2017 Kivy Team and other contributors",
+        homepage="https://github.com/kivy/buildozer",
+    ),
+    _Component(
+        name="Cython（编译 p4a recipe）",
+        version="0.29.33（仅 Android 打包用）",
+        spdx="Apache-2.0", license_text=APACHE20_NOTICE,
+        copyright="© Cython contributors",
+        homepage="https://cython.org/",
+    ),
+    _Component(
+        name="Nuitka（Python → C 编译，供交叉编译）",
+        version="4.1.1（仅 Android 打包用）",
+        spdx="AGPL-3.0-or-later", license_text=AGPL3_NOTICE,
+        copyright="© Kay Hayen and Nuitka contributors",
+        homepage="https://nuitka.net/",
+    ),
+    _Component(
+        name="Jinja2（打包模板渲染）",
+        dist_name="jinja2", version="3.1",
+        spdx="BSD-3-Clause", license_text=BSD3_LICENSE,
+        copyright="© 2007 Pallets",
+        homepage="https://palletsprojects.com/p/jinja/",
+    ),
+    _Component(
+        name="packaging（版本解析）",
+        dist_name="packaging", version="24.1",
+        spdx="Apache-2.0 或 BSD-2-Clause（双许可，任选其一）", license_text=APACHE20_NOTICE,
+        copyright="© Donald Stufft and individual contributors",
+        homepage="https://github.com/pypa/packaging",
+    ),
+    _Component(
+        name="pkginfo（包元数据查询）",
+        dist_name="pkginfo", version="1.13",
+        spdx="MIT", license_text=MIT_LICENSE,
+        copyright="© 2009-2024 Agendaless Consulting and Contributors",
+        homepage="https://github.com/pypa/pkginfo",
+    ),
+    _Component(
+        name="tqdm（进度显示）",
+        dist_name="tqdm", version="4.70",
+        spdx="MPL-2.0 AND MIT", license_text=MPL2_NOTICE,
+        copyright="© 2013-2026 tqdm developers",
+        homepage="https://tqdm.github.io/",
+    ),
+    _Component(
+        name="Android SDK（cmdline-tools / build-tools / platform）",
+        version="API 35 / build-tools（仅 Android 打包用）",
+        spdx="Apache-2.0", license_text=ANDROID_SDK_NOTICE,
+        copyright="© Google LLC",
+        homepage="https://developer.android.com/studio",
+    ),
+    _Component(
+        name="Android NDK（r27c）",
+        version="27.2.12479018（仅 Android 打包用）",
+        spdx="Android NDK License Agreement（专有）", license_text=ANDROID_NDK_NOTICE,
+        copyright="© Google LLC",
+        homepage="https://developer.android.com/ndk",
+    ),
+    _Component(
+        name="MiSans 字体",
+        version="MiSans-Medium（随软件分发，未做任何修改）",
+        spdx="MiSans 字体知识产权许可协议", license_text=MISANS_LICENSE,
+        copyright="© 小米科技有限责任公司",
+        homepage="https://hyperos.mi.com/font/",
+    ),
+    _Component(
+        name="Noto Sans Symbols 2",
+        version="NotoSansSymbols2-Regular（随软件分发，未做任何修改）",
+        spdx="OFL-1.1", license_text=NOTO_SYMBOLS2_LICENSE,
+        copyright="© 2022 The Noto Project Authors",
+        homepage="https://github.com/notofonts/symbols",
+    ),
+)
+
+
+def _resolve_version(component: _Component) -> str:
+    """逐项查询包元数据，某个包缺失或读取失败时仍可展示其余许可。"""
+    value = component.version
+    if component.dist_name is not None:
+        try:
+            from importlib.metadata import version
+
+            value = version(component.dist_name)
+        except Exception:
+            value = component.version
+    if component.version_suffix:
+        return f"{value}{component.version_suffix}"
+    return value
 
 
 def build_third_party_items() -> list[ThirdPartyItem]:
+    """按清单顺序构造许可页和导出文档共用的条目，每次读取本机版本。"""
     return [
         ThirdPartyItem(
-            "Python（运行时）",
-            _resolve_version("Python", "3.12"),
-            "PSF-2.0",
-            "© 2001-2026 Python Software Foundation",
-            "https://www.python.org/",
-            PSF_LICENSE,
-        ),
-        ThirdPartyItem(
-            "psd-tools（PSD 解析）",
-            _resolve_version("psd-tools", "1.18.0"),
-            "MIT",
-            "© psd-tools contributors",
-            "https://github.com/psd-tools/psd-tools",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "NumPy（图像分析）",
-            _resolve_version("numpy", "2.5.2"),
-            "BSD-3-Clause",
-            "© 2005-2026 NumPy Developers",
-            "https://numpy.org/",
-            BSD3_LICENSE,
-        ),
-        ThirdPartyItem(
-            "PySide6 / Qt（GUI 框架）",
-            f'{_resolve_version("PySide6", "6.11.2")}（含部署工具 '
-            "pyside6-deploy / pyside6-android-deploy）",
-            "LGPL-3.0-only",
-            "© The Qt Company Ltd.",
-            "https://www.qt.io/",
-            LGPL3_NOTICE,
-        ),
-        ThirdPartyItem(
-            "shiboken6（PySide6 绑定运行时）",
-            _resolve_version("shiboken6", "6.11.2"),
-            "LGPL-3.0-only（亦可选 GPL-2.0 / GPL-3.0 或商业授权）",
-            "© The Qt Company Ltd.",
-            "https://pyside.org/",
-            LGPL3_NOTICE,
-        ),
-        ThirdPartyItem(
-            "reportlab（PDF 生成）",
-            _resolve_version("reportlab", "5.0.1"),
-            "BSD-3-Clause",
-            "© 2000-2026 ReportLab Inc.",
-            "https://www.reportlab.com/",
-            BSD3_LICENSE,
-        ),
-        ThirdPartyItem(
-            "Pillow（图像处理）",
-            _resolve_version("pillow", "12.3.0"),
-            "HPND（MIT-CMU）",
-            "© 1995-2011 Secret Labs AB / Fredrik Lundh；Pillow 贡献者",
-            "https://python-pillow.org/",
-            HPND_LICENSE,
-        ),
-        ThirdPartyItem(
-            "attrs（psd-tools 依赖）",
-            _resolve_version("attrs", "26.1.0"),
-            "MIT",
-            "© 2015-2026 Hynek Schlawack",
-            "https://www.attrs.org/",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "typing-extensions（psd-tools 依赖）",
-            _resolve_version("typing-extensions", "4.16.0"),
-            "PSF-2.0",
-            "© Python Software Foundation 及 typing_extensions 贡献者",
-            "https://github.com/python/typing_extensions",
-            PSF_LICENSE,
-        ),
-        ThirdPartyItem(
-            "charset-normalizer（reportlab 依赖）",
-            _resolve_version("charset-normalizer", "3.5.1"),
-            "MIT",
-            "© 2019-2026 Ahmed TAHRI（jawah）",
-            "https://github.com/jawah/charset_normalizer",
-            MIT_LICENSE,
-        ),
-        # -- 自更新系统（需求 §8 httpx / §14 keyring；仅桌面端，Android 不打包 keyring）--
-        # 运行期依赖：全部随桌面产物分发，因此必须出现在本清单与
-        # THIRD_PARTY_LICENSES.md 中（tests/test_third_party_doc.py 逐字节守卫）。
-        ThirdPartyItem(
-            "httpx（自更新 HTTP 客户端）",
-            _resolve_version("httpx", "0.28.1"),
-            "BSD-3-Clause",
-            "© 2019 Encode OSS Ltd.",
-            "https://www.python-httpx.org/",
-            BSD3_LICENSE,
-        ),
-        ThirdPartyItem(
-            "httpcore（httpx 底层传输）",
-            _resolve_version("httpcore", "1.0.9"),
-            "BSD-3-Clause",
-            "© 2020 Encode OSS Ltd.",
-            "https://github.com/encode/httpcore",
-            BSD3_LICENSE,
-        ),
-        ThirdPartyItem(
-            "h11（HTTP/1.1 协议实现）",
-            _resolve_version("h11", "0.16.0"),
-            "MIT",
-            "© 2016 Nathaniel J. Smith 及贡献者",
-            "https://github.com/python-hyper/h11",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "anyio（异步 I/O 抽象）",
-            _resolve_version("anyio", "4.15.1"),
-            "MIT",
-            "© 2018 Alex Grönholm",
-            "https://github.com/agronholm/anyio",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "sniffio（异步库探测）",
-            _resolve_version("sniffio", "1.3.1"),
-            "MIT OR Apache-2.0",
-            "© 2018 Alex Grönholm 及贡献者",
-            "https://github.com/python-trio/sniffio",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "certifi（CA 证书包）",
-            _resolve_version("certifi", "2026.7.22"),
-            "MPL-2.0",
-            "© Kenneth Reitz 及 certifi 贡献者",
-            "https://github.com/certifi/python-certifi",
-            MPL2_NOTICE,
-        ),
-        ThirdPartyItem(
-            "idna（国际化域名）",
-            _resolve_version("idna", "3.20"),
-            "BSD-3-Clause",
-            "© 2013-2026 Kim Davies 及贡献者",
-            "https://github.com/kjd/idna",
-            BSD3_LICENSE,
-        ),
-        ThirdPartyItem(
-            "socksio（SOCKS 代理支持，httpx[socks]）",
-            _resolve_version("socksio", "1.0.0"),
-            "MIT",
-            "© 2020 Seth Michael Larson",
-            "https://github.com/sethmlarson/socksio",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "keyring（系统凭据库访问）",
-            _resolve_version("keyring", "25.7.0"),
-            "MIT",
-            "© 2011-2026 Jason R. Coombs 及贡献者",
-            "https://github.com/jaraco/keyring",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "jaraco.classes（keyring 依赖）",
-            _resolve_version("jaraco.classes", "3.4.0"),
-            "MIT",
-            "© Jason R. Coombs",
-            "https://github.com/jaraco/jaraco.classes",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "jaraco.context（keyring 依赖）",
-            _resolve_version("jaraco.context", "6.1.2"),
-            "MIT",
-            "© Jason R. Coombs",
-            "https://github.com/jaraco/jaraco.context",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "jaraco.functools（keyring 依赖）",
-            _resolve_version("jaraco.functools", "4.6.0"),
-            "MIT",
-            "© Jason R. Coombs",
-            "https://github.com/jaraco/jaraco.functools",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "more-itertools（jaraco.functools 依赖）",
-            _resolve_version("more-itertools", "11.1.0"),
-            "MIT",
-            "© 2012 Erik Rose",
-            "https://github.com/more-itertools/more-itertools",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "SecretStorage（keyring 的 Linux 后端）",
-            _resolve_version("SecretStorage", "3.5.0"),
-            "BSD-3-Clause",
-            "© 2012-2026 Dmitry Shachnev",
-            "https://github.com/mitya57/secretstorage",
-            BSD3_LICENSE,
-        ),
-        ThirdPartyItem(
-            "jeepney（SecretStorage 的 D-Bus 实现）",
-            _resolve_version("jeepney", "0.9.0"),
-            "MIT",
-            "© 2017-2026 Thomas Kluyver",
-            "https://gitlab.com/takluyver/jeepney",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "cryptography（SecretStorage 依赖，仅 Linux 桌面）",
-            _resolve_version("cryptography", "50.0.1"),
-            "Apache-2.0 OR BSD-3-Clause",
-            "© The Python Cryptographic Authority 及贡献者",
-            "https://github.com/pyca/cryptography",
-            APACHE20_NOTICE,
-        ),
-        ThirdPartyItem(
-            "cffi（cryptography 依赖）",
-            _resolve_version("cffi", "2.1.1"),
-            "MIT",
-            "© 2013-2026 Armin Rigo 及贡献者",
-            "https://cffi.readthedocs.io/",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "pycparser（cffi 依赖）",
-            _resolve_version("pycparser", "3.0"),
-            "BSD-3-Clause",
-            "© 2008-2026 Eli Bendersky",
-            "https://github.com/eliben/pycparser",
-            BSD3_LICENSE,
-        ),
-        ThirdPartyItem(
-            "PyInstaller（打包工具）",
-            _resolve_version("pyinstaller", "6.22.2"),
-            "GPL-2.0-or-later（bootloader 例外）",
-            "© PyInstaller Development Team",
-            "https://pyinstaller.org/",
-            GPL2_EXCEPTION_NOTICE,
-        ),
-        ThirdPartyItem(
-            "altgraph（PyInstaller 依赖）",
-            _resolve_version("altgraph", "0.17.5"),
-            "MIT",
-            "© Istvan Albert 及贡献者",
-            "https://altgraph.readthedocs.io/",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "pyinstaller-hooks-contrib（PyInstaller hooks 集）",
-            _resolve_version("pyinstaller-hooks-contrib", "2026.6"),
-            "GPL-2.0-or-later（运行期 hook 部分为 Apache-2.0）",
-            "© PyInstaller Development Team 及贡献者",
-            "https://github.com/pyinstaller/pyinstaller-hooks-contrib",
-            GPL2_NOTICE,
-        ),
-        ThirdPartyItem(
-            "setuptools（PyInstaller 依赖）",
-            _resolve_version("setuptools", "84.0.0"),
-            "MIT",
-            "© Python Packaging Authority（PyPA）",
-            "https://github.com/pypa/setuptools",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "macholib（PyInstaller 依赖，仅 macOS 打包）",
-            _resolve_version("macholib", "1.16.4"),
-            "MIT（Expat）",
-            "© 2006-2009 Bob Ippolito；© 2008-2023 Ronald Oussoren",
-            "https://github.com/ronaldoussoren/macholib",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "pefile（PyInstaller 依赖，仅 Windows 打包）",
-            _resolve_version("pefile", "2024.8.26"),
-            "MIT",
-            "© 2004-2024 Ero Carrera",
-            "https://github.com/erocarrera/pefile",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "pywin32-ctypes（PyInstaller 依赖，仅 Windows 打包）",
-            _resolve_version("pywin32-ctypes", "0.2.3"),
-            "BSD-3-Clause",
-            "© 2014 Enthought, Inc.",
-            "https://github.com/enthought/pywin32-ctypes",
-            BSD3_LICENSE,
-        ),
-        # ---- Android 打包工具链（仅构建期使用，不随应用分发；所有平台一致展示）----
-        ThirdPartyItem(
-            "python-for-android（p4a，Android 打包工具链）",
-            "由 pyside6-android-deploy 安装（仅 Android 打包用）",
-            "MIT",
-            "© 2010-2025 Kivy Team and other contributors",
-            "https://github.com/kivy/python-for-android",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "buildozer（Android 打包驱动）",
-            "1.5.0（仅 Android 打包用）",
-            "MIT",
-            "© 2010-2017 Kivy Team and other contributors",
-            "https://github.com/kivy/buildozer",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "Cython（编译 p4a recipe）",
-            "0.29.33（仅 Android 打包用）",
-            "Apache-2.0",
-            "© Cython contributors",
-            "https://cython.org/",
-            APACHE20_NOTICE,
-        ),
-        ThirdPartyItem(
-            "Nuitka（Python → C 编译，供交叉编译）",
-            "4.1.1（仅 Android 打包用）",
-            "AGPL-3.0-or-later",
-            "© Kay Hayen and Nuitka contributors",
-            "https://nuitka.net/",
-            AGPL3_NOTICE,
-        ),
-        ThirdPartyItem(
-            "Jinja2（打包模板渲染）",
-            _resolve_version("jinja2", "3.1"),
-            "BSD-3-Clause",
-            "© 2007 Pallets",
-            "https://palletsprojects.com/p/jinja/",
-            BSD3_LICENSE,
-        ),
-        ThirdPartyItem(
-            "packaging（版本解析）",
-            _resolve_version("packaging", "24.1"),
-            "Apache-2.0 或 BSD-2-Clause（双许可，任选其一）",
-            "© Donald Stufft and individual contributors",
-            "https://github.com/pypa/packaging",
-            APACHE20_NOTICE,
-        ),
-        ThirdPartyItem(
-            "pkginfo（包元数据查询）",
-            _resolve_version("pkginfo", "1.13"),
-            "MIT",
-            "© 2009-2024 Agendaless Consulting and Contributors",
-            "https://github.com/pypa/pkginfo",
-            MIT_LICENSE,
-        ),
-        ThirdPartyItem(
-            "tqdm（进度显示）",
-            _resolve_version("tqdm", "4.70"),
-            "MPL-2.0 AND MIT",
-            "© 2013-2026 tqdm developers",
-            "https://tqdm.github.io/",
-            MPL2_NOTICE,
-        ),
-        ThirdPartyItem(
-            "Android SDK（cmdline-tools / build-tools / platform）",
-            "API 35 / build-tools（仅 Android 打包用）",
-            "Apache-2.0",
-            "© Google LLC",
-            "https://developer.android.com/studio",
-            ANDROID_SDK_NOTICE,
-        ),
-        ThirdPartyItem(
-            "Android NDK（r27c）",
-            "27.2.12479018（仅 Android 打包用）",
-            "Android NDK License Agreement（专有）",
-            "© Google LLC",
-            "https://developer.android.com/ndk",
-            ANDROID_NDK_NOTICE,
-        ),
-        ThirdPartyItem(
-            "MiSans 字体",
-            "MiSans-Medium（随软件分发，未做任何修改）",
-            "MiSans 字体知识产权许可协议",
-            "© 小米科技有限责任公司",
-            "https://hyperos.mi.com/font/",
-            MISANS_LICENSE,
-        ),
-        ThirdPartyItem(
-            "Noto Sans Symbols 2",
-            "NotoSansSymbols2-Regular（随软件分发，未做任何修改）",
-            "OFL-1.1",
-            "© 2022 The Noto Project Authors",
-            "https://github.com/notofonts/symbols",
-            NOTO_SYMBOLS2_LICENSE,
-        ),
+            name=component.name,
+            version=_resolve_version(component),
+            spdx=component.spdx,
+            copyright=component.copyright,
+            homepage=component.homepage,
+            license_text=component.license_text,
+        )
+        for component in _COMPONENTS
     ]

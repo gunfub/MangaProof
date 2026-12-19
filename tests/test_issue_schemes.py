@@ -259,6 +259,26 @@ def test_store_crud_and_file_format(tmp_path: Path):
     assert store.get("Foo") is not None
 
 
+@pytest.mark.parametrize("new_name", ["新方案", "draft"])
+def test_failed_rename_commit_restores_original_file(tmp_path: Path, new_name: str):
+    store = IssueSchemeStore(tmp_path)
+    store.create_scheme("Draft", [{"name": "校对", "key": "8"}])
+    original = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    def fail(name):
+        assert name == new_name
+        assert "复核" in store.path_for(name).read_text(encoding="utf-8")
+        raise OSError("read only")
+
+    with pytest.raises(SchemeWriteError, match="read only"):
+        store.rename_scheme(
+            "Draft", new_name, [{"name": "复核", "key": "9"}], commit_name=fail,
+        )
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == original
+    store.refresh()
+    assert store.resolve_active("Draft") == "Draft"
+
+
 def test_normalization_needs_writeback_only_when_saved(tmp_path: Path):
     folder = tmp_path / "issue_schemes"
     store = IssueSchemeStore(folder)

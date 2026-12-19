@@ -5,7 +5,8 @@
 
 覆盖：
 - `THIRD_PARTY_LICENSES.md` 覆盖 `third_party.py` 里的每一个组件（名称 / SPDX / 主页）；
-- 总览表行数与组件数一致（新增或删除组件后文档不能落后）；
+- 总览表中的组件数量、名称、顺序与程序一致；
+- 本机版本、缺失时的回退值、部署工具说明和固定版本保留原有展示格式；
 - 每个组件都有非空的版本、SPDX、版权、主页与许可正文；
 - 文档与当前数据**逐字节一致**（改了组件表却忘记重新生成时直接失败）。
 
@@ -19,6 +20,7 @@
 from __future__ import annotations
 
 import sys
+from importlib import metadata
 from pathlib import Path
 
 import pytest
@@ -47,14 +49,16 @@ def test_doc_covers_every_component(doc_text):
         assert f"<{item.homepage}>" in doc_text, f"缺少主页：{item.name}"
 
 
-def test_overview_row_count_matches_items(doc_text):
-    items = build_third_party_items()
-    rows = [
-        line
+def _overview_names(doc_text: str) -> list[str]:
+    return [
+        line.split("|")[2].strip()
         for line in doc_text.splitlines()
         if line.startswith("| ") and line.split("|")[1].strip().isdigit()
     ]
-    assert len(rows) == len(items), f"总览表 {len(rows)} 行，组件 {len(items)} 个"
+
+
+def test_overview_matches_items_in_order(doc_text):
+    assert _overview_names(doc_text) == [item.name for item in build_third_party_items()]
 
 
 def test_every_component_has_complete_metadata():
@@ -65,6 +69,35 @@ def test_every_component_has_complete_metadata():
         assert item.copyright.strip(), f"{item.name} 缺版权声明"
         assert item.homepage.startswith("http"), f"{item.name} 主页无效"
         assert len(item.license_text.strip()) > 100, f"{item.name} 许可正文过短"
+
+
+def test_versions_are_resolved_at_build_time(monkeypatch):
+    monkeypatch.setattr(metadata, "version", lambda dist: f"local-{dist}")
+    versions = {item.name: item.version for item in build_third_party_items()}
+    assert versions["NumPy（图像分析）"] == "local-numpy"
+    assert versions["PySide6 / Qt（GUI 框架）"] == (
+        "local-PySide6（含部署工具 pyside6-deploy / pyside6-android-deploy）"
+    )
+    assert versions["buildozer（Android 打包驱动）"] == "1.5.0（仅 Android 打包用）"
+    assert versions["MiSans 字体"] == "MiSans-Medium（随软件分发，未做任何修改）"
+
+
+def test_missing_metadata_keeps_platform_entries_and_order(monkeypatch, doc_text):
+    def missing(dist: str) -> str:
+        raise metadata.PackageNotFoundError(dist)
+
+    monkeypatch.setattr(metadata, "version", missing)
+    items = build_third_party_items()
+    assert [item.name for item in items] == _overview_names(doc_text)
+    versions = {item.name: item.version for item in items}
+    assert versions["packaging（版本解析）"] == "24.1"
+    assert versions["PySide6 / Qt（GUI 框架）"] == (
+        "6.11.2（含部署工具 pyside6-deploy / pyside6-android-deploy）"
+    )
+    assert versions["cryptography（SecretStorage 依赖，仅 Linux 桌面）"] == "50.0.1"
+    assert versions["macholib（PyInstaller 依赖，仅 macOS 打包）"] == "1.16.4"
+    assert versions["pefile（PyInstaller 依赖，仅 Windows 打包）"] == "2024.8.26"
+    assert versions["Android NDK（r27c）"] == "27.2.12479018（仅 Android 打包用）"
 
 
 @pytest.mark.skipif(_ON_ANDROID, reason="Android 上的包版本与桌面锁文件不同")

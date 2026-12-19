@@ -28,7 +28,8 @@ ROOT = Path(__file__).parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from updater.installer import ProcessOps  # noqa: E402
+from updater import state as state_mod  # noqa: E402
+from updater.installer import InstallerOptions, ProcessOps, Runtime  # noqa: E402
 from updater.ui import Reporter  # noqa: E402
 
 LINUX_ROOT = "MangaProof"
@@ -117,6 +118,26 @@ class RecordingReporter(Reporter):
     @property
     def item_paths(self) -> list[str]:
         return [rel for _action, rel in self.items]
+
+
+class PowerLoss(BaseException):
+    """模拟进程来不及回滚就被终止。"""
+
+
+class InterruptExtraction(RecordingReporter):
+    def item(self, rel_path, action=""):
+        super().item(rel_path, action)
+        if action == "解压" and rel_path == package_main_rel("linux"):
+            raise PowerLoss()
+
+
+def interrupt_after_publish(install: Path):
+    """模拟新目录已经移入安装位置，但尚未恢复用户数据时断电。"""
+    def move(src, dst, **kwargs):
+        src.rename(dst)
+        if dst == install:
+            raise PowerLoss()
+    return move
 
 
 @dataclass
@@ -427,3 +448,66 @@ class FlowEnv:
     platform: str = "linux"
     sha256: str = ""
     reporter: RecordingReporter = field(default_factory=RecordingReporter)
+
+
+#: 全部等待都压到亚秒级；relocate_timeout 是"pid 消失后按名字找主程序"的宽限期，
+#: 正常路径（test_updater_launcher.py 的 macOS 型场景）由用例自己调大。
+FAST = dict(
+    success_timeout=8.0, poll_interval=0.05, parent_timeout=1.0, retry_delay=0.05,
+    relocate_timeout=0.5, lookup_interval=0.05,
+)
+
+
+def build_env(tmp_path: Path, *, main_content: bytes | None = None,
+              extra: list[ArchiveEntry] | None = None) -> FlowEnv:
+    install = make_install_dir(tmp_path / "example")
+    witness = tmp_path / "marker-witness.json"
+    package = make_linux_package(
+        tmp_path / "MangaProof-1.1.0.alpha-linux-x64.tar.gz",
+        main_content=main_content if main_content is not None else main_script_ok(witness),
+        extra=extra,
+    )
+    return FlowEnv(
+        install=install,
+        package=package,
+        backup=tmp_path / "MangaProof-update-data",
+        marker=tmp_path / "tmp-update" / "success-marker.json",
+        status=tmp_path / "state" / state_mod.STATE_FILE_NAME,
+        witness=witness,
+        sha256=sha256_of(package),
+    )
+
+
+def make_options(env: FlowEnv, **overrides) -> InstallerOptions:
+    data = dict(
+        install_dir=env.install,
+        package=env.package,
+        data_backup=env.backup,
+        success_marker=env.marker,
+        version=env.version,
+        token=env.token,
+        platform=env.platform,
+        sha256=env.sha256,
+        parent_pid=0,
+        status_file=env.status,
+        cli=True,
+    )
+    data.update(overrides)
+    return InstallerOptions(**data)
+
+
+def make_runtime(env: FlowEnv, **overrides) -> Runtime:
+    # ops 默认注入替身：**绝不扫描测试机上的真实进程表**（否则"有没有同名进程"
+    # 会取决于开发机上是否正跑着 MangaProof，用例就会随机失败）
+    kwargs = dict(
+        reporter=env.reporter, allow_elevation=False,
+        ops=ScriptedLookupOps(), **FAST,
+    )
+    kwargs.update(overrides)
+    return Runtime(**kwargs)
+
+
+def read_state(path: Path) -> dict:
+    payload = state_mod.read_json(path)
+    assert payload is not None, f"状态文件必须存在：{path}"
+    return payload

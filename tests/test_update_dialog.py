@@ -3,7 +3,7 @@
 
 """更新页面的单测（需求 §11、§13、§31~§34）。
 
-跑在离屏 Qt 上，不联网、不真的启动 worker（只验界面结构与"保存时机"语义）。
+跑在离屏 Qt 上，不联网。用受控信号测试竞态，另用真实 QThread 验证排队和收尾。
 需要 `qapp` fixture（见 tests/test_android_ui_scale.py 的同名 fixture 定义）。
 
 2026-09-24 改版后的两条核心语义，各有一组用例守着：
@@ -25,9 +25,13 @@ from __future__ import annotations
 
 import hashlib
 import sys
+import threading
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QMessageBox
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
@@ -60,7 +64,7 @@ def qapp():
 
 
 @pytest.fixture(autouse=True)
-def _no_keyring_and_temp_cache(monkeypatch, tmp_path):
+def _no_keyring_and_temp_cache(monkeypatch, isolated_update_cache):
     """测试里不碰真实系统凭据库，也不往 ~/.cache 写东西。"""
     from mangaproof.update import cdk_store
 
@@ -68,69 +72,111 @@ def _no_keyring_and_temp_cache(monkeypatch, tmp_path):
     # save_cdk() 走的是 _keyring_module()（不是 keyring_available），必须一起挡掉：
     # 否则测试里填的假 CDK 会被真的写进开发机的系统凭据库
     monkeypatch.setattr(cdk_store, "_keyring_module", lambda: None)
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
 
 
-class _SignalStub:
-    """QThread 信号桩：能 .connect() 也算能 .emit()（用例可手动触发回调）。"""
+class _FakeWorker(QObject):
+    """使用真实信号连接，启动和完成由测试驱动，不持有窗口的强引用。"""
 
-    def __init__(self) -> None:
-        self.slots: list = []
+    succeeded = Signal(object)
+    failed = Signal(object)
+    finished = Signal()
 
-    def connect(self, slot) -> None:
-        self.slots.append(slot)
-
-    def emit(self, *args) -> None:
-        for slot in list(self.slots):
-            slot(*args)
-
-
-class _FakeWorker:
-    """假后台线程：只记录构造参数，不起线程、不联网、不碰 Qt 事件循环。"""
-
-    def __init__(self, **kwargs) -> None:
+    def __init__(self, *, parent=None, **kwargs):
+        super().__init__(parent)
         self.kwargs = kwargs
-        self.progress = _SignalStub()
-        self.succeeded = _SignalStub()
-        self.failed = _SignalStub()
-        self.notice = _SignalStub()             # UpdateDownloadWorker 的提示行信号
-        self.finished_with = _SignalStub()      # ProxyTestWorker / CacheClearWorker 用
+        self.started = False
+        self.running = False
+        self.cancelled = False
+        self.waited = []
 
-    def start(self) -> None:
-        pass
+    def start(self):
+        self.started = True
 
-    def isRunning(self) -> bool:      # noqa: N802 - 模仿 QThread 接口
-        return False
+    def isRunning(self):  # noqa: N802
+        return self.running
+
+    def request_cancel(self):
+        self.cancelled = True
+
+    def wait(self, ms):
+        self.waited.append(ms)
+        return not self.running
+
+    def finish(self):
+        self.running = False
+        self.finished.emit()
+
+
+class _CheckWorker(_FakeWorker):
+    progress = Signal(str)
+
+
+class _DownloadWorker(_FakeWorker):
+    progress = Signal(int, object, object, str)
+    notice = Signal(str)
+    package = None
+
+    def downloaded(self, package):
+        from mangaproof.update.models import DownloadedPackage
+
+        self.package = DownloadedPackage(
+            package, hashlib.sha256(package.read_bytes()).hexdigest(),
+            str(self.kwargs["release"].version),
+        )
+        self.succeeded.emit(package)
+
+
+class _ProxyWorker(_FakeWorker):
+    finished_with = Signal(bool, str)
+
+
+class _CacheWorker(_FakeWorker):
+    finished_with = Signal(object)
 
 
 @pytest.fixture(autouse=True)
 def fake_workers(monkeypatch):
-    """三个后台 worker 一律换成假的（本模块绝不起真线程），并按类别记录构造参数。"""
+    """替换后台线程的构造入口，按类别记录收到的参数。"""
     import mangaproof.ui.update_dialog as ui
 
-    made: dict[str, list[_FakeWorker]] = {
-        "check": [], "download": [], "proxy": [], "cache": [],
-    }
+    made = {}
 
-    def _factory(kind: str):
-        def _make(**kwargs):
-            worker = _FakeWorker(**kwargs)
+    def register(name, kind, worker_type):
+        made[kind] = []
+
+        def create(**kwargs):
+            worker = worker_type(**kwargs)
             made[kind].append(worker)
             return worker
 
-        return _make
+        monkeypatch.setattr(ui, name, create)
 
-    monkeypatch.setattr(ui, "UpdateCheckWorker", _factory("check"))
-    monkeypatch.setattr(ui, "UpdateDownloadWorker", _factory("download"))
-    monkeypatch.setattr(ui, "ProxyTestWorker", _factory("proxy"))
-    monkeypatch.setattr(ui, "CacheClearWorker", _factory("cache"))
-    # 平台判定与网络无关，固定住以免测试机架构影响结果
-    monkeypatch.setattr("mangaproof.update.detector.current_target", lambda: object())
+    register("UpdateCheckWorker", "check", _CheckWorker)
+    register("UpdateDownloadWorker", "download", _DownloadWorker)
+    register("ProxyTestWorker", "proxy", _ProxyWorker)
+    register("CacheClearWorker", "cache", _CacheWorker)
     return made
 
 
 @pytest.fixture(autouse=True)
-def packaged_mode(monkeypatch):
+def cache_prompt(monkeypatch):
+    """记录真实确认框内容，默认选取消，避免进入模态事件循环。"""
+    from types import SimpleNamespace
+
+    prompt = SimpleNamespace(confirm=False, questions=[])
+
+    def answer(box):
+        prompt.questions.append((box.text(), box.defaultButton().text()))
+        choice = "清理" if prompt.confirm else "取消"
+        next(button for button in box.buttons() if button.text() == choice).click()
+        return box.result()
+
+    monkeypatch.setattr(QMessageBox, "exec", answer)
+    return prompt
+
+
+@pytest.fixture(autouse=True)
+def packaged_mode():
     """把运行形态钉在**打包产物**上（本模块的默认前提）。
 
     为什么必须显式钉：pytest 自己就是"源码运行"（没有 ``sys.frozen``），
@@ -145,35 +191,44 @@ def packaged_mode(monkeypatch):
     钉成打包态后，本模块其余用例恢复原语义（= 打包产物的行为）；
     源码运行的行为由本文件末尾那组用例专门覆盖（构造时传 ``source_run=True``）。
     """
-    import mangaproof.ui.update_dialog as ui
+    from mangaproof.utils.platform import PlatformFacts, use_platform
 
-    monkeypatch.setattr(ui, "is_source_run", lambda: False)
+    with use_platform(PlatformFacts("linux", "x86_64", frozen=True)):
+        yield
 
 
 def _check(
-    dlg,
-    *,
-    branch: str = "stable",
-    channel: str = "r2",
-    has_update: bool = True,
-    note: str = "新增更新功能",
-    start: bool = True,
+    dlg, workers, *, branch="stable", channel="r2", has_update=True,
+    note="新增更新功能", notice="",
 ):
-    """走真实的「保存并检查更新」入口（worker 已换成假的），再喂回检查结果。
+    """点击检查并从对应的工作线程送回结果。"""
+    dlg.branch_combo.setCurrentIndex(dlg.branch_combo.findData(branch))
+    dlg.channel_combo.setCurrentIndex(dlg.channel_combo.findData(channel))
+    before = len(workers["check"])
+    dlg.check_btn.click()
+    assert len(workers["check"]) == before + 1
+    worker = workers["check"][-1]
+    assert worker.started
+    outcome = _available_update(branch, has_update, note, notice=notice)
+    worker.succeeded.emit(outcome)
 
-    ``start=False`` 表示只喂结果、不再点一次检查（用于"已经处于 checking"的用例）。
-    """
+
+def _start_download(dlg, workers):
+    before = len(workers["download"])
+    dlg.download_btn.click()
+    assert len(workers["download"]) == before + 1
+    worker = workers["download"][-1]
+    assert worker.started
+    return worker
+
+
+def _available_update(branch="stable", has_update=True, note="新增更新功能", *, notice=""):
     from mangaproof.ui.update_worker import CheckOutcome
     from mangaproof.update.models import CheckResult, ReleaseInfo
     from mangaproof.update.version import AppVersion
 
-    dlg._select(dlg.branch_combo, branch)
-    dlg._select(dlg.channel_combo, channel)
-    if start:
-        dlg._on_check_clicked()
-
     target = AppVersion.parse("v1.1.0") if has_update else AppVersion.parse("v1.0.0")
-    outcome = CheckOutcome(
+    return CheckOutcome(
         kind="ok",
         result=CheckResult(
             current=AppVersion.parse("1.0.0"),
@@ -182,11 +237,10 @@ def _check(
             ),
             branch=branch,
         ),
+        notice=notice,
         filename="pkg.tar.gz",
         filesize=1024,
     )
-    dlg._on_check_ok(outcome)
-    return outcome
 
 
 @pytest.fixture
@@ -194,9 +248,6 @@ def dialog(qapp, tmp_path):
     manager = SettingsManager(tmp_path / "settings.json")
     manager.save()
     dlg = UpdateDialog(manager.settings)
-    # 清理缓存会弹**模态**确认框：默认让它返回「取消」，免得用例里真的弹出窗口卡死。
-    # 需要走"确认通过"路径的用例自己覆盖成 lambda: True。
-    dlg._confirm_cache_clear = lambda: False
     yield dlg, manager
     dlg.close()
 
@@ -269,9 +320,10 @@ def test_action_buttons_have_gaps_between_them(dialog):
     assert _box(dlg, dlg.cancel_btn)[0] - boxes[-1][1] > 200
 
 
-def test_progress_is_hidden_initially(dialog):
+def test_progress_is_disabled_initially(dialog):
     dlg, _ = dialog
-    assert not dlg.progress.isVisible()
+    _laid_out(dlg)
+    assert dlg.progress.isVisible() and not dlg.progress.isEnabled()
     assert not dlg.detail_label.isVisible()
 
 
@@ -288,7 +340,7 @@ def test_cancel_does_not_commit_changes(dialog):
     dlg.proxy_edit.setText("http://127.0.0.1:7890")
     saved_before = UpdateSettings.from_dict(manager.settings.update.to_dict())
 
-    dlg._on_cancel()          # 等价于点「取消」
+    dlg.cancel_btn.click()
 
     assert manager.settings.update == saved_before, "取消不该写回设置"
     assert manager.settings.update.branch == "stable"
@@ -304,7 +356,7 @@ def test_commit_applies_draft_and_signals(dialog):
 
     emitted: list[int] = []
     dlg.settings_committed.connect(lambda: emitted.append(1))
-    dlg._commit()
+    dlg.check_btn.click()
 
     assert emitted == [1]
     assert manager.settings.update.branch == "beta"
@@ -323,13 +375,86 @@ def test_commit_does_not_touch_poprako_settings(dialog):
     manager.settings.poprako.proxy = "http://127.0.0.1:7897"
     dlg.proxy_edit.setText("http://127.0.0.1:7890")
 
-    dlg._commit(save_cdk=False)
+    dlg.check_btn.click()
 
     assert manager.settings.update.proxy == "http://127.0.0.1:7890"
     assert manager.settings.poprako.proxy == "http://127.0.0.1:7897"
 
 
-def test_no_update_text_matches_requirement(qapp, tmp_path, monkeypatch):
+def test_failed_settings_commit_blocks_actions_and_keeps_draft(
+    qapp, tmp_path, fake_workers, monkeypatch,
+):
+    from PySide6.QtWidgets import QMessageBox
+    from mangaproof.ui.main_window import MainWindow
+
+    manager = SettingsManager(tmp_path / "settings.json")
+    win = MainWindow(manager)
+    notices = []
+    commits = []
+    completed = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: notices.append(args))
+
+    def edit(dialog):
+        dialog.settings_committed.connect(lambda: commits.append(1))
+        dialog.proxy_edit.setText("http://example.test")
+        with monkeypatch.context() as m:
+            m.setattr(manager, "save", lambda *args: False)
+            dialog.check_btn.click()
+        assert not commits and not fake_workers["check"]
+        assert dialog.proxy_edit.text() == "http://example.test" and dialog.check_btn.isEnabled()
+        assert not manager.settings.update.proxy
+        dialog.check_btn.click()
+        fake_workers["check"][0].succeeded.emit(_available_update())
+        assert commits == [1]
+        dialog.proxy_edit.setText("http://edited.test")
+        with monkeypatch.context() as m:
+            m.setattr(manager, "save", lambda *args: False)
+            dialog.download_btn.click()
+        assert commits == [1] and not fake_workers["download"]
+        assert manager.settings.update.proxy == "http://example.test"
+        assert SettingsManager(manager.path).settings.update.proxy == "http://example.test"
+        assert dialog.proxy_edit.text() == "http://edited.test" and dialog.download_btn.isEnabled()
+        completed.append(True)
+        dialog.reject()
+        return dialog.result()
+
+    try:
+        monkeypatch.setattr(UpdateDialog, "exec", edit)
+        about = next(a.menu() for a in win.menuBar().actions() if a.text() == "关于")
+        next(a for a in about.actions() if a.text() == "检查更新…").trigger()
+        assert len(notices) == 2 and completed
+    finally:
+        assert win.close()
+
+
+def test_failed_update_save_restores_credential_values(qapp, monkeypatch, fake_workers):
+    from types import SimpleNamespace
+    from mangaproof.config.settings import Settings
+    from mangaproof.update import cdk_store
+
+    credentials = {cdk_store.KEYRING_USERNAME: "old-cdk"}
+    keyring = SimpleNamespace(
+        get_password=lambda service, key: credentials.get(key),
+        set_password=lambda service, key, value: credentials.update({key: value}),
+        delete_password=lambda service, key: credentials.pop(key),
+    )
+    monkeypatch.setattr(cdk_store, "_keyring_module", lambda: keyring)
+    settings = Settings()
+    dialog = UpdateDialog(settings, commit_settings=lambda candidate: False)
+    try:
+        dialog.cdk_edit.clear()
+        dialog.token_edit.setText("new-github-token")
+        dialog.check_btn.click()
+        assert not fake_workers["check"]
+        assert cdk_store.load_cdk(settings.update) == "old-cdk"
+        assert cdk_store.load_github_token(settings.update) == ""
+        assert not dialog.cdk_edit.text()
+        assert dialog.token_edit.text() == "new-github-token"
+    finally:
+        dialog.close()
+
+
+def test_no_update_text_matches_requirement(qapp, tmp_path, fake_workers):
     """需求 §32 的"无更新"文案。"""
     from mangaproof.ui.update_worker import CheckOutcome
     from mangaproof.update.models import CheckResult, ReleaseInfo
@@ -347,8 +472,8 @@ def test_no_update_text_matches_requirement(qapp, tmp_path, monkeypatch):
             ),
             branch="stable",
         )
-        dlg._commit()
-        dlg._on_check_ok(CheckOutcome(kind="ok", result=result))
+        dlg.check_btn.click()
+        fake_workers["check"][-1].succeeded.emit(CheckOutcome(kind="ok", result=result))
         text = dlg.status_label.text()
         assert "当前已经是最新版本" in text
         assert "当前版本：v1.1.0.alpha" in text
@@ -359,7 +484,7 @@ def test_no_update_text_matches_requirement(qapp, tmp_path, monkeypatch):
         dlg.close()
 
 
-def test_update_available_text_matches_requirement(qapp, tmp_path):
+def test_update_available_text_matches_requirement(qapp, tmp_path, fake_workers):
     """需求 §33 的"有更新"文案（含文件与大小）。"""
     from mangaproof.ui.update_worker import CheckOutcome
     from mangaproof.update.models import CheckResult, ReleaseInfo
@@ -379,8 +504,8 @@ def test_update_available_text_matches_requirement(qapp, tmp_path):
         )
         # 走真实入口：_start_check 会记下"本轮用的分支/渠道"，右侧按钮据此判断
         # 结果是否还有效（worker 已由 fake_workers 换成假的）
-        dlg._on_check_clicked()
-        dlg._on_check_ok(
+        dlg.check_btn.click()
+        fake_workers["check"][-1].succeeded.emit(
             CheckOutcome(
                 kind="ok", result=result,
                 filename="MangaProof-1.1.0-linux-x64.tar.gz",
@@ -402,17 +527,14 @@ def test_update_available_text_matches_requirement(qapp, tmp_path):
         dlg.close()
 
 
-def test_download_progress_uses_indeterminate_without_total(qapp, tmp_path):
+def test_download_progress_uses_indeterminate_without_total(dialog, fake_workers):
     """需求 §34：无 Content-Length 时用不确定进度条。"""
-    manager = SettingsManager(tmp_path / "settings.json")
-    manager.save()
-    dlg = UpdateDialog(manager.settings)
-    try:
-        dlg._on_download_progress(1024 * 1024, None, 2048.0, "正在下载")
-        assert dlg.progress.minimum() == 0 and dlg.progress.maximum() == 0
-        assert "1.0 MB" in dlg.detail_label.text()
-    finally:
-        dlg.close()
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    worker = _start_download(dlg, fake_workers)
+    worker.progress.emit(1024 * 1024, None, 2048.0, "正在下载")
+    assert dlg.progress.minimum() == 0 and dlg.progress.maximum() == 0
+    assert "1.0 MB" in dlg.detail_label.text()
 
 
 def test_channel_labels_cover_all_values():
@@ -435,11 +557,11 @@ def test_check_button_text_never_changes(dialog, fake_workers, tmp_path):
     package.write_bytes(b"fake package bytes")
 
     labels = [dlg.check_btn.text()]
-    dlg._on_check_clicked()                     # checking
+    dlg.check_btn.click()                     # checking
     labels.append(dlg.check_btn.text())
-    _check(dlg)                                 # update_available
+    fake_workers["check"][-1].succeeded.emit(_available_update())
     labels.append(dlg.check_btn.text())
-    dlg._on_download_ok(package)                # done
+    _start_download(dlg, fake_workers).downloaded(package)                # done
     labels.append(dlg.check_btn.text())
 
     assert labels == [CHECK_BTN_TEXT] * 4, labels
@@ -454,14 +576,14 @@ def test_busy_states_disable_both_action_buttons(dialog, fake_workers):
         return [dlg.check_btn.isEnabled(), dlg.download_btn.isEnabled(),
                 dlg.cache_btn.isEnabled()]
 
-    dlg._on_check_clicked()
-    assert dlg._state == "checking"
+    dlg.check_btn.click()
+    assert "正在检查更新" in dlg.output_text()
     assert _busy_buttons() == [False, False, False]
     assert dlg.cancel_btn.isEnabled()
 
-    _check(dlg)
-    dlg._on_download_clicked()
-    assert dlg._state == "downloading"
+    fake_workers["check"][-1].succeeded.emit(_available_update())
+    dlg.download_btn.click()
+    assert "正在准备下载" in dlg.output_text()
     assert _busy_buttons() == [False, False, False]
     assert dlg.cancel_btn.isEnabled()
 
@@ -474,13 +596,13 @@ def test_download_picks_up_and_persists_settings_edited_after_check(dialog, fake
     被静默忽略。
     """
     dlg, manager = dialog
-    _check(dlg)
+    _check(dlg, fake_workers)
 
     dlg.proxy_edit.setText("socks5://127.0.0.1:1080")
     dlg.speed_combo.setCurrentIndex(dlg.speed_combo.findData(30))
     dlg.cdk_edit.setText("NEW-CDK")
 
-    dlg._on_download_clicked()
+    dlg.download_btn.click()
 
     assert len(fake_workers["download"]) == 1, "必须真的发起下载"
     kwargs = fake_workers["download"][0].kwargs
@@ -495,11 +617,128 @@ def test_download_picks_up_and_persists_settings_edited_after_check(dialog, fake
     assert manager.settings.update.cdk == "NEW-CDK"      # 测试环境没有 keyring
 
 
+def test_check_failure_and_unsupported_allow_rechecking(dialog, fake_workers):
+    from mangaproof.ui.update_worker import CheckOutcome
+
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    dlg.check_btn.click()
+    fake_workers["check"][-1].failed.emit(OSError("无法连接"))
+    assert "无法连接" in dlg.output_text()
+    assert dlg.check_btn.isEnabled() and not dlg.download_btn.isEnabled()
+    assert dlg.branch_combo.isEnabled() and not dlg.progress.isEnabled()
+
+    dlg.check_btn.click()
+    fake_workers["check"][-1].succeeded.emit(
+        CheckOutcome(kind="unsupported", message="架构不支持")
+    )
+    assert "架构不支持" in dlg.output_text()
+    assert dlg.check_btn.isEnabled() and not dlg.download_btn.isEnabled()
+    _check(dlg, fake_workers)
+    assert dlg.download_btn.isEnabled()
+
+
+@pytest.mark.parametrize("cancelled", [False, True])
+def test_failed_or_cancelled_download_can_retry(dialog, fake_workers, cancelled):
+    from mangaproof.update.downloader import DownloadCancelled
+
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    first = _start_download(dlg, fake_workers)
+    first.failed.emit(DownloadCancelled() if cancelled else OSError("连接中断"))
+    assert ("已取消下载" if cancelled else "连接中断") in dlg.output_text()
+    assert dlg.download_btn.isEnabled() and dlg.branch_combo.isEnabled()
+    assert not dlg.progress.isEnabled() and dlg.take_package() is None
+    dlg.proxy_edit.setText("http://retry.test")
+    second = _start_download(dlg, fake_workers)
+    assert len(fake_workers["check"]) == 1
+    assert second.kwargs["release"] == first.kwargs["release"]
+    assert second.kwargs["proxy"] == "http://retry.test"
+
+
+def test_package_lost_before_hash_is_retryable(dialog, fake_workers, tmp_path):
+    """校验完成后若本地包已消失，不能留下可安装的路径或卡在下载中。"""
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    _start_download(dlg, fake_workers).failed.emit(FileNotFoundError("gone.zip"))
+    assert dlg.take_package() is None and not dlg.take_package_sha256()
+    assert "gone.zip" in dlg.output_text()
+    assert dlg.download_btn.text() == DOWNLOAD_BTN_TEXT
+    assert dlg.download_btn.isEnabled() and dlg.check_btn.isEnabled()
+    _start_download(dlg, fake_workers)
+
+
+def test_cannot_create_download_directory_is_retryable(dialog, fake_workers, monkeypatch):
+    from mangaproof.update import platform_dirs
+
+    def denied():
+        raise PermissionError("目录不可写")
+
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    with monkeypatch.context() as patch:
+        patch.setattr(platform_dirs, "update_package_dir", denied)
+        dlg.download_btn.click()
+    assert not fake_workers["download"]
+    assert "目录不可写" in dlg.output_text()
+    assert dlg.download_btn.isEnabled() and dlg.check_btn.isEnabled()
+    _start_download(dlg, fake_workers)
+
+
+def test_download_directory_error_survives_late_proxy_result(dialog, fake_workers, monkeypatch):
+    from mangaproof.update import platform_dirs
+
+    def denied():
+        raise PermissionError("目录不可写")
+
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    dlg.proxy_test_btn.click()
+    proxy, = fake_workers["proxy"]
+    proxy.running = True
+    with monkeypatch.context() as patch:
+        patch.setattr(platform_dirs, "update_package_dir", denied)
+        dlg.download_btn.click()
+    proxy.finished_with.emit(True, "代理可用")
+    proxy.finish()
+    assert "目录不可写" in dlg.output_text() and "代理可用" not in dlg.output_text()
+    assert proxy.cancelled and dlg.proxy_test_btn.isEnabled()
+    assert dlg.proxy_test_btn.text() == "测试代理"
+    _start_download(dlg, fake_workers)
+
+
+def test_install_waits_for_proxy_and_retries_without_downloading(dialog, fake_workers, tmp_path):
+    dlg, _ = dialog
+    _laid_out(dlg)
+    _check(dlg, fake_workers)
+    dlg.proxy_test_btn.click()
+    proxy, = fake_workers["proxy"]
+    proxy.running = True
+    path = tmp_path / "new.zip"
+    path.write_bytes(b"new")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    _start_download(dlg, fake_workers).downloaded(path)
+    requests = []
+    dlg.install_requested.connect(requests.append)
+    try:
+        dlg.download_btn.click()
+        assert not requests and dlg.isVisible()
+        assert proxy.cancelled and len(proxy.waited) == 1 and 0 < proxy.waited[0] <= 250
+        assert dlg.take_package() == path and dlg.take_package_sha256() == digest
+        assert dlg.download_btn.isEnabled() and dlg.download_btn.text() == INSTALL_BTN_TEXT
+        assert "重试" in dlg.output_text()
+    finally:
+        proxy.finish()
+    dlg.download_btn.click()
+    assert requests == [(path, digest)] and not dlg.isVisible()
+    assert len(fake_workers["download"]) == 1
+
+
 def test_changing_branch_or_channel_invalidates_result(dialog, fake_workers):
     """检查后改分支/渠道 → 右侧按钮置灰 + 提示重查；改回原值自动恢复。"""
     dlg, _ = dialog
     _laid_out(dlg)          # 断言 isVisible() 需要真正 show 过
-    _check(dlg, branch="stable", channel="r2")
+    _check(dlg, fake_workers, branch="stable", channel="r2")
     assert dlg.download_btn.isEnabled()
 
     dlg.branch_combo.setCurrentIndex(dlg.branch_combo.findData("beta"))
@@ -516,8 +755,8 @@ def test_changing_branch_or_channel_invalidates_result(dialog, fake_workers):
     assert not dlg.download_btn.isEnabled()
     assert dlg.detail_label.text() == STALE_SELECTION_HINT
 
-    # 失效状态下即使硬点也不许发请求（防信号/时序绕过）
-    dlg._on_download_clicked()
+    # 直接发信号，验证绕过灰按钮也不能发请求。
+    dlg.download_btn.clicked.emit()
     assert fake_workers["download"] == []
 
 
@@ -525,10 +764,10 @@ def test_mirrorchyan_without_cdk_shows_friendly_hint(dialog, fake_workers):
     """MirrorChyan 渠道缺 CDK：给可读提示，不发请求、不落盘（需求 §11.8/§18）。"""
     dlg, manager = dialog
     _laid_out(dlg)
-    _check(dlg, channel="mirrorchyan")
+    _check(dlg, fake_workers, channel="mirrorchyan")
     dlg.proxy_edit.setText("http://127.0.0.1:7890")      # 故意留一处未保存的修改
 
-    dlg._on_download_clicked()
+    dlg.download_btn.click()
 
     assert fake_workers["download"] == [], "CDK 为空时不得发起下载请求"
     assert dlg.detail_label.text() == MIRRORCHYAN_NEEDS_CDK
@@ -537,7 +776,7 @@ def test_mirrorchyan_without_cdk_shows_friendly_hint(dialog, fake_workers):
     assert manager.settings.update.proxy == "", "被拒绝的动作不该有副作用"
 
     dlg.cdk_edit.setText("REAL-CDK")
-    dlg._on_download_clicked()
+    dlg.download_btn.click()
     assert len(fake_workers["download"]) == 1
     assert fake_workers["download"][0].kwargs["cdk"] == "REAL-CDK"
 
@@ -547,31 +786,31 @@ def test_download_button_switches_to_install_and_requests_install(
 ):
     """下载完成 → 右侧按钮变「安装更新」，点它才发安装请求（需求 §46 链路不变）。"""
     dlg, _ = dialog
-    _check(dlg)
+    _check(dlg, fake_workers)
     package = tmp_path / "MangaProof-1.1.8.alpha-linux-x64.tar.gz"
     package.write_bytes(b"fake package bytes")
 
-    dlg._on_download_ok(package)
+    _start_download(dlg, fake_workers).downloaded(package)
     assert dlg.download_btn.text() == INSTALL_BTN_TEXT
     assert dlg.download_btn.isEnabled()
     assert dlg.cancel_btn.text() == "稍后"
 
     seen: list[object] = []
     dlg.install_requested.connect(seen.append)
-    dlg._on_download_clicked()
+    dlg.download_btn.click()
     assert seen and Path(str(seen[0][0])) == package
 
 
 def test_recheck_clears_previous_package_and_install_state(dialog, fake_workers, tmp_path):
     """再点「保存并检查更新」必须清掉上一轮的包：否则可能误装旧版本。"""
     dlg, _ = dialog
-    _check(dlg)
+    _check(dlg, fake_workers)
     package = tmp_path / "MangaProof-1.1.8.alpha-linux-x64.tar.gz"
     package.write_bytes(b"fake package bytes")
-    dlg._on_download_ok(package)
+    _start_download(dlg, fake_workers).downloaded(package)
     assert dlg.take_package() == package
 
-    dlg._on_check_clicked()                     # 重新检查
+    dlg.check_btn.click()                     # 重新检查
 
     assert dlg.take_package() is None, "上一轮的包必须作废"
     assert dlg.take_package_sha256() == ""
@@ -579,12 +818,12 @@ def test_recheck_clears_previous_package_and_install_state(dialog, fake_workers,
     assert not dlg.download_btn.isEnabled()
 
     # 这一轮没查到更新 → 依然是"没有可下载/可安装的东西"
-    _check(dlg, has_update=False, start=False)
+    fake_workers["check"][-1].succeeded.emit(_available_update(has_update=False))
     assert not dlg.download_btn.isEnabled()
     assert dlg.download_btn.text() == DOWNLOAD_BTN_TEXT
 
 
-def test_download_button_geometry_is_stable(dialog, fake_workers, tmp_path):
+def test_download_button_geometry_is_stable(dialog, cache_prompt, fake_workers, tmp_path):
     """动作按钮的常驻占位：文案/可用性变化都不许挪动按钮位置或撑大窗口。"""
     from PySide6.QtWidgets import QApplication
 
@@ -602,18 +841,18 @@ def test_download_button_geometry_is_stable(dialog, fake_workers, tmp_path):
 
     before = geometry()
 
-    _check(dlg)
+    _check(dlg, fake_workers)
     QApplication.processEvents()
     assert geometry() == before
 
     package = tmp_path / "pkg.tar.gz"
     package.write_bytes(b"fake package bytes")
-    dlg._on_download_ok(package)
+    _start_download(dlg, fake_workers).downloaded(package)
     QApplication.processEvents()
     assert geometry() == before
 
-    dlg._confirm_cache_clear = lambda: True      # type: ignore[method-assign]
-    dlg._on_cache_clicked()                      # 进入清理态
+    cache_prompt.confirm = True
+    dlg.cache_btn.click()                      # 进入清理态
     QApplication.processEvents()
     assert geometry() == before
 
@@ -663,11 +902,11 @@ def test_github_token_row_is_password_and_aligned(dialog):
 def test_github_token_is_saved_and_used_by_both_workers(dialog, fake_workers):
     """检查阶段的大小探测与下载阶段都要拿到 token，并且必须已落盘。"""
     dlg, manager = dialog
-    _check(dlg, channel="github")
+    _check(dlg, fake_workers, channel="github")
     assert fake_workers["check"][0].kwargs["github_token"] == ""
 
     dlg.token_edit.setText("  ghp_new  ")
-    dlg._on_download_clicked()
+    dlg.download_btn.click()
 
     assert len(fake_workers["download"]) == 1
     assert fake_workers["download"][0].kwargs["github_token"] == "ghp_new", \
@@ -675,9 +914,9 @@ def test_github_token_is_saved_and_used_by_both_workers(dialog, fake_workers):
     # 测试环境没有 keyring → 明文落进 settings
     assert manager.settings.update.github_token == "ghp_new"
 
-    # 下一轮检查同样带上它（假下载线程不会自己结束，手动把状态放回空闲）
-    dlg._state = "idle"
-    dlg._on_check_clicked()
+    # 下载失败后可以直接重新检查，已提交的令牌仍有效。
+    fake_workers["download"][-1].failed.emit(OSError("下载中断"))
+    dlg.check_btn.click()
     assert fake_workers["check"][-1].kwargs["github_token"] == "ghp_new"
 
 
@@ -685,11 +924,12 @@ def test_clearing_github_token_wipes_saved_value(dialog, fake_workers):
     """界面里清空后保存 = settings 里的明文也要清掉（keyring 由凭据层负责）。"""
     dlg, manager = dialog
     dlg.token_edit.setText("ghp_secret")
-    dlg._commit()
+    dlg.check_btn.click()
     assert manager.settings.update.github_token == "ghp_secret"
 
+    fake_workers["check"][-1].succeeded.emit(_available_update())
     dlg.token_edit.clear()
-    dlg._commit()
+    dlg.check_btn.click()
     assert manager.settings.update.github_token == ""
 
 
@@ -701,11 +941,10 @@ def test_editing_token_does_not_invalidate_result(dialog, fake_workers):
     """
     dlg, _ = dialog
     _laid_out(dlg)
-    _check(dlg)
+    _check(dlg, fake_workers)
     assert dlg.download_btn.isEnabled()
 
     dlg.token_edit.setText("ghp_typed")
-    dlg._sync_actions()          # 模拟"有人把 textChanged 接了上来"
 
     assert dlg.download_btn.isEnabled(), "改 Token 不该让下载按钮失效"
     assert not dlg.detail_label.isVisible(), "也不该弹「结果已失效」"
@@ -715,14 +954,13 @@ def test_editing_token_does_not_invalidate_result(dialog, fake_workers):
 def test_token_field_is_disabled_while_busy(dialog, fake_workers):
     """检查/下载期间表单整体置灰，新控件必须一起（否则能中途改 token）。"""
     dlg, _ = dialog
-    dlg._on_check_clicked()
+    dlg.check_btn.click()
     assert not dlg.token_edit.isEnabled()
-    dlg._check_worker = None
-    _check(dlg, start=False)
+    fake_workers["check"][-1].succeeded.emit(_available_update())
     assert dlg.token_edit.isEnabled()
 
 
-def test_notice_label_shows_appends_and_clears(dialog):
+def test_notice_label_shows_appends_and_clears(dialog, fake_workers):
     """提示行：多条累加、进 output_text、新动作清空。"""
     from PySide6.QtWidgets import QApplication
 
@@ -730,18 +968,21 @@ def test_notice_label_shows_appends_and_clears(dialog):
     _laid_out(dlg)
     assert not dlg.notice_label.isVisible()
 
-    dlg._show_notice("GitHub Token 无效（HTTP 401），已自动改用匿名请求")
+    _check(dlg, fake_workers)
+    worker = _start_download(dlg, fake_workers)
+    worker.notice.emit("GitHub Token 无效（HTTP 401），已自动改用匿名请求")
     QApplication.processEvents()
     assert dlg.notice_label.isVisible()
     assert "GitHub Token 无效" in dlg.output_text()
 
-    dlg._show_notice("GitHub 未提供 digest，将跳过校验")
+    worker.notice.emit("GitHub 未提供 digest，将跳过校验")
     assert dlg.notice_label.text().count("\n") == 1, "多条提示按行累加"
     assert "跳过校验" in dlg.output_text()
 
-    dlg._clear_output()
+    worker.failed.emit(OSError("下载中断"))
+    dlg.check_btn.click()
     assert not dlg.notice_label.isVisible()
-    assert dlg.output_text() == ""
+    assert "GitHub" not in dlg.output_text()
 
 
 def test_check_outcome_notice_goes_to_notice_label(dialog, fake_workers):
@@ -750,10 +991,7 @@ def test_check_outcome_notice_goes_to_notice_label(dialog, fake_workers):
 
     dlg, _ = dialog
     _laid_out(dlg)
-    outcome = _check(dlg)
-
-    outcome.notice = "GitHub Token 被拒绝（HTTP 403），已自动改用匿名请求"
-    dlg._on_check_ok(outcome)
+    _check(dlg, fake_workers, notice="GitHub Token 被拒绝（HTTP 403），已自动改用匿名请求")
     QApplication.processEvents()
 
     assert dlg.notice_label.isVisible()
@@ -767,8 +1005,8 @@ def test_download_worker_notice_reaches_the_notice_label(dialog, fake_workers):
 
     dlg, _ = dialog
     _laid_out(dlg)
-    _check(dlg, channel="github")
-    dlg._on_download_clicked()
+    _check(dlg, fake_workers, channel="github")
+    dlg.download_btn.click()
 
     worker = fake_workers["download"][0]
     worker.notice.emit("GitHub Token 无效或已过期（HTTP 401），已自动改用匿名请求")
@@ -781,11 +1019,10 @@ def test_download_worker_notice_reaches_the_notice_label(dialog, fake_workers):
 def test_new_action_clears_notice(dialog, fake_workers):
     dlg, _ = dialog
     _laid_out(dlg)
-    _check(dlg)
-    dlg._show_notice("上一轮留下的提示")
+    _check(dlg, fake_workers, notice="上一轮留下的提示")
     assert dlg.notice_label.isVisible()
 
-    dlg._on_check_clicked()
+    dlg.check_btn.click()
     assert not dlg.notice_label.isVisible()
     assert "上一轮留下的提示" not in dlg.output_text()
 
@@ -803,48 +1040,45 @@ def test_hint_mentions_token_and_storage(dialog):
 # -- 清理升级缓存（主程序侧；需求 §36/§37） ------------------------------------
 
 
-def test_cache_click_asks_for_confirmation_first(dialog, fake_workers):
-    """必须先弹窗确认；用户点「取消」时**什么都不做**。"""
+def test_cache_click_asks_for_confirmation_first(dialog, fake_workers, cache_prompt):
+    """默认取消清理，保留已有检查结果。"""
     dlg, _ = dialog
-    asked: list[int] = []
-
-    def deny() -> bool:
-        asked.append(1)
-        return False
-
-    dlg._confirm_cache_clear = deny              # type: ignore[method-assign]
-    dlg._on_cache_clicked()
+    _check(dlg, fake_workers)
+    dlg.cache_btn.click()
+    assert len(cache_prompt.questions) == 1
+    assert cache_prompt.questions[0][1] == "取消"
+    assert not fake_workers["cache"]
+    assert dlg.cache_btn.isEnabled() and dlg.download_btn.isEnabled()
 
 
-    assert asked == [1], "必须先征求确认"
-    assert fake_workers["cache"] == [], "用户取消后不许起清理线程"
-    assert dlg._state == "idle"
-    assert dlg.cache_btn.isEnabled()
-
-
-def test_cache_clear_runs_in_background_and_disables_actions(dialog, fake_workers):
+def test_cache_clear_runs_in_background_and_disables_actions(dialog, cache_prompt, fake_workers):
     """确认后交给后台线程；清理期间三个动作按钮都不可点（取消仍可用）。"""
     dlg, _ = dialog
-    dlg._confirm_cache_clear = lambda: True      # type: ignore[method-assign]
+    cache_prompt.confirm = True
 
-    dlg._on_cache_clicked()
+    dlg.cache_btn.click()
 
     assert len(fake_workers["cache"]) == 1
-    assert dlg._state == "clearing"
+    assert fake_workers["cache"][-1].started
     assert [dlg.check_btn.isEnabled(), dlg.download_btn.isEnabled(),
             dlg.cache_btn.isEnabled()] == [False, False, False]
     assert dlg.cancel_btn.isEnabled()
     assert "正在清理升级缓存" in dlg.status_label.text()
+    # 即使信号已在队列中，清理期间也不能重新保存、开始检查。
+    commits = []
+    dlg.settings_committed.connect(lambda: commits.append(1))
+    dlg.check_btn.clicked.emit()
+    assert not commits and not fake_workers["check"]
 
 
-def test_cache_cleared_report_is_shown_and_result_invalidated(dialog, fake_workers):
+def test_cache_cleared_report_is_shown_and_result_invalidated(dialog, cache_prompt, fake_workers):
     """清理结束：结果如实展示；有检查结果时必须提示重新检查。"""
     from mangaproof.update.cache import CacheClearReport, CacheDirResult, ACTION_REMOVED
 
     dlg, _ = dialog
-    dlg._confirm_cache_clear = lambda: True      # type: ignore[method-assign]
-    _check(dlg)
-    dlg._on_cache_clicked()
+    cache_prompt.confirm = True
+    _check(dlg, fake_workers)
+    dlg.cache_btn.click()
 
     report = CacheClearReport([
         CacheDirResult(
@@ -852,33 +1086,33 @@ def test_cache_cleared_report_is_shown_and_result_invalidated(dialog, fake_worke
             ACTION_REMOVED, freed_bytes=2048,
         )
     ])
-    dlg._on_cache_cleared(report)
+    fake_workers["cache"][-1].finished_with.emit(report)
 
     text = dlg.output_text()
     assert "升级缓存已清理" in text and "2.0 KB" in text
     assert CACHE_CLEARED_HINT in text
-    assert dlg._state == "checked"
-    assert dlg._result is None, "检查结果必须作废"
+    dlg.download_btn.clicked.emit()
+    assert not fake_workers["download"]
     assert not dlg.download_btn.isEnabled(), "清理后必须重新检查才能下载"
     assert dlg.download_btn.text() == DOWNLOAD_BTN_TEXT
     assert dlg.check_btn.isEnabled(), "左键随时能重新检查"
 
 
-def test_cache_clear_drops_downloaded_package(dialog, fake_workers, tmp_path):
+def test_cache_clear_drops_downloaded_package(dialog, cache_prompt, fake_workers, tmp_path):
     """已下载更新包时清理缓存：包路径与 SHA-256 必须一起丢掉，安装按钮回退。"""
     dlg, _ = dialog
-    dlg._confirm_cache_clear = lambda: True      # type: ignore[method-assign]
+    cache_prompt.confirm = True
     package = tmp_path / "MangaProof-1.1.10.alpha-linux-x64.tar.gz"
     package.write_bytes(b"fake package bytes")
-    _check(dlg)
-    dlg._on_download_ok(package)
+    _check(dlg, fake_workers)
+    _start_download(dlg, fake_workers).downloaded(package)
     assert dlg.download_btn.text() == INSTALL_BTN_TEXT
     assert dlg.take_package() == package
 
-    dlg._on_cache_clicked()
+    dlg.cache_btn.click()
     from mangaproof.update.cache import CacheClearReport
 
-    dlg._on_cache_cleared(CacheClearReport([]))
+    fake_workers["cache"][-1].finished_with.emit(CacheClearReport([]))
 
     assert dlg.take_package() is None, "包已被删，绝不能还留着可安装的路径"
     assert dlg.take_package_sha256() == ""
@@ -888,13 +1122,16 @@ def test_cache_clear_drops_downloaded_package(dialog, fake_workers, tmp_path):
     assert dlg.branch_combo.isEnabled(), "清理后表单要恢复可编辑（可以改配置再检查）"
 
 
-def test_cache_clear_failure_is_reported_verbatim(dialog, fake_workers):
+def test_cache_clear_failure_is_reported_verbatim(dialog, cache_prompt, fake_workers):
     """清理失败（权限/占用）要原样报出来，而不是假装成功。"""
     from mangaproof.update.cache import (
         ACTION_FAILED, ACTION_REMOVED, CacheClearReport, CacheDirResult,
     )
 
     dlg, _ = dialog
+    _check(dlg, fake_workers)
+    cache_prompt.confirm = True
+    dlg.cache_btn.click()
     report = CacheClearReport([
         CacheDirResult("MangaProof-update-package", Path("/tmp/x"), ACTION_FAILED,
                        detail="Permission denied"),
@@ -902,57 +1139,21 @@ def test_cache_clear_failure_is_reported_verbatim(dialog, fake_workers):
                        freed_bytes=0),
     ])
 
-    dlg._on_cache_cleared(report)
+    fake_workers["cache"][-1].finished_with.emit(report)
 
     text = dlg.output_text()
     assert "删除失败" in text and "Permission denied" in text
     assert not dlg.download_btn.isEnabled()
 
 
-def test_confirm_prompt_is_the_shared_copy(dialog, fake_workers, monkeypatch):
-    """弹窗正文必须来自 cache.confirm_text()（内容由 test_update_cache.py 守）。"""
-    seen: list[str] = []
-
-    class _Box:
-        class Icon:      # noqa: N801 - 模仿 Qt 枚举
-            Question = 0
-
-        class ButtonRole:      # noqa: N801
-            AcceptRole = 0
-            RejectRole = 1
-
-        def __init__(self, *_a, **_k):
-            pass
-
-        def setIcon(self, *_a): pass
-        def setWindowTitle(self, *_a): pass
-
-        def setText(self, text):
-            seen.append(text)
-
-        def addButton(self, *_a):
-            return object()
-
-        def setDefaultButton(self, *_a): pass
-        def buttons(self):
-            return [object(), object()]
-
-        def exec(self): pass
-
-        def clickedButton(self):
-            return None
-
-    import PySide6.QtWidgets as qt
-
-    monkeypatch.setattr(qt, "QMessageBox", _Box)
-    import mangaproof.update.cache as cache_mod
+def test_confirm_prompt_is_the_shared_copy(dialog, fake_workers, cache_prompt):
+    from mangaproof.update.cache import confirm_text
 
     dlg, _ = dialog
-    # fixture 给实例装的是"永远取消"的替身，这里直接调用真实方法
-    confirmed = UpdateDialog._confirm_cache_clear(dlg)
-    assert confirmed is False                         # clickedButton 为 None → 视为取消
-    assert seen == [cache_mod.confirm_text()]
-    assert "MangaProof-update-package" in seen[0]
+    dlg.cache_btn.click()
+    assert cache_prompt.questions == [(confirm_text(), "取消")]
+    assert "MangaProof-update-package" in cache_prompt.questions[0][0]
+    assert not fake_workers["cache"]
 
 
 # -- 布局回归 ---------------------------------------------------------------
@@ -1154,19 +1355,18 @@ def test_window_is_a_landscape_rectangle(dialog):
     assert 1.2 <= ratio <= 1.45, f"宽高比 {ratio:.2f} 跑偏了"
 
 
-def test_row_labels_grey_out_with_the_form(dialog):
+def test_row_labels_grey_out_with_the_form(dialog, fake_workers):
     """控件禁用时行文本一起置灰（规范 §6；颜色规则在 theme.py）。"""
     dlg, _ = dialog
-    dlg._on_check_clicked()
-    assert all(not label.isEnabled() for label in dlg._row_labels), \
+    dlg.check_btn.click()
+    assert all(not label.isEnabled() for label in _row_label_widgets(dlg)), \
         "检查中表单整体禁用，行文本也要跟着灰"
 
-    dlg._check_worker = None
-    _check(dlg, start=False)
-    assert all(label.isEnabled() for label in dlg._row_labels)
+    fake_workers["check"][-1].succeeded.emit(_available_update())
+    assert all(label.isEnabled() for label in _row_label_widgets(dlg))
 
 
-def test_progress_bar_does_not_squeeze_form(dialog):
+def test_progress_bar_does_not_squeeze_form(dialog, fake_workers):
     """进入「检查中」时不许压扁表单（曾经「代理」行被压到 12px）。
 
     Qt 在"窗口大小不变"的前提下重排布局，空间不够时 QFormLayout 会自己压缩
@@ -1178,9 +1378,8 @@ def test_progress_bar_does_not_squeeze_form(dialog):
     heights_before = [dlg.proxy_edit.height(), dlg.cdk_edit.height()]
     dialog_height_before = dlg.height()
 
-    dlg.status_label.setText("正在检查更新……")
-    dlg.progress.setRange(0, 0)          # 需求 §31：不确定进度条
-    dlg._show_progress()
+    dlg.check_btn.click()
+    assert dlg.progress.isEnabled() and dlg.progress.maximum() == 0
     from PySide6.QtWidgets import QApplication
     QApplication.processEvents()
 
@@ -1189,12 +1388,12 @@ def test_progress_bar_does_not_squeeze_form(dialog):
         "代理行被压扁了"
     assert dlg.height() == dialog_height_before, "窗口高度不该被内容变化改掉"
 
-    dlg._reset_progress()
+    fake_workers["check"][-1].succeeded.emit(_available_update())
     assert not dlg.progress.isEnabled(), "空闲时进度条置灰"
     assert [dlg.proxy_edit.height(), dlg.cdk_edit.height()] == heights_before
 
 
-def test_output_area_scrolls_instead_of_growing(qapp, tmp_path):
+def test_output_area_scrolls_instead_of_growing(qapp, tmp_path, fake_workers):
     """输出区（对话框下半）文案再长也只滚动，不撑大窗口、不裁掉内容。
 
     更新说明是外部文本（长度不可控），必须能滚：曾经这里没有滚动容器，
@@ -1214,10 +1413,8 @@ def test_output_area_scrolls_instead_of_growing(qapp, tmp_path):
         area_before = dlg.status_area.height()
         rows_before = [w.height() for w in rows]
 
-        dlg.status_label.setText(
-            "发现新版本\n\n"
-            + "\n".join(f"{i}. 第 {i} 条更新说明，故意写得很长很长。" for i in range(200))
-        )
+        note = "\n".join(f"{i}. 第 {i} 条更新说明，故意写得很长很长。" for i in range(200))
+        _check(dlg, fake_workers, note=note)
         for _ in range(3):
             QApplication.processEvents()
 
@@ -1232,83 +1429,56 @@ def test_output_area_scrolls_instead_of_growing(qapp, tmp_path):
 
         # 用户滚到底，再开始新动作 → 视口回到顶部，且旧内容被清空
         scrollbar.setValue(scrollbar.maximum())
-        dlg._clear_output()
+        dlg.check_btn.click()
         QApplication.processEvents()
         assert scrollbar.value() == 0, "清空输出后视口要回到顶部"
-        assert dlg.output_text() == ""
+        assert "正在检查更新" in dlg.output_text() and note not in dlg.output_text()
     finally:
         dlg.close()
 
 
-def test_new_action_clears_previous_output(qapp, tmp_path):
-    """开始新动作时清空上一轮输出（否则分不清哪条是本次结论）。"""
-    from PySide6.QtWidgets import QApplication
+def test_new_action_clears_previous_output(dialog, fake_workers, tmp_path):
+    """开始新动作时清空上一轮输出。"""
+    dlg, _ = dialog
+    _laid_out(dlg)
+    _check(dlg, fake_workers)
+    assert "发现新版本" in dlg.output_text()
+    assert dlg.cancel_btn.text() == "取消"
 
-    from mangaproof.ui.update_worker import CheckOutcome
-    from mangaproof.update.models import CheckResult, ReleaseInfo
-    from mangaproof.update.version import AppVersion
+    worker = _start_download(dlg, fake_workers)
+    assert "发现新版本" not in dlg.output_text()
+    assert "正在准备下载" in dlg.output_text()
 
-    manager = SettingsManager(tmp_path / "settings.json")
-    manager.save()
-    dlg = UpdateDialog(manager.settings)
-    try:
-        _laid_out(dlg)
-        result = CheckResult(
-            current=AppVersion.parse("1.0.0"),
-            release=ReleaseInfo(
-                version=AppVersion.parse("v1.1.0"), version_name="v1.1.0",
-                release_note="新增更新功能",
-            ),
-            branch="stable",
-        )
-        dlg._on_check_ok(
-            CheckOutcome(kind="ok", result=result, filename="pkg.tar.gz", filesize=1024)
-        )
-        assert "发现新版本" in dlg.output_text()
-        assert dlg.cancel_btn.text() == "取消"
-
-        # 点「下载更新」：旧结论先被清掉，再写本轮开头文案
-        dlg._result = result
-        dlg._clear_output()
-        dlg.status_label.setText("正在准备下载……")
-        QApplication.processEvents()
-        text = dlg.output_text()
-        assert "发现新版本" not in text
-        assert "正在准备下载……" in text
-
-        # 下载完成后「取消」变「稍后」；状态与文案也要能被下一轮整体清掉
-        dlg.cancel_btn.setText("稍后")
-        dlg._clear_output()
-        QApplication.processEvents()
-        assert dlg.output_text() == ""
-        assert dlg.status_area.verticalScrollBar().value() == 0
-    finally:
-        dlg.close()
+    package = tmp_path / "pkg.tar.gz"
+    package.write_bytes(b"package")
+    worker.downloaded(package)
+    assert dlg.cancel_btn.text() == "稍后"
+    dlg.check_btn.click()
+    assert dlg.cancel_btn.text() == "取消"
+    assert "正在检查更新" in dlg.output_text() and "pkg.tar.gz" not in dlg.output_text()
+    assert dlg.status_area.verticalScrollBar().value() == 0
 
 
-def test_proxy_result_goes_to_output_and_clears_it(qapp, tmp_path):
-    """测试代理的结果写进输出区，且新一次测试会清掉上一次的结果。"""
-    from PySide6.QtWidgets import QApplication
+def test_proxy_result_goes_to_output_and_clears_it(dialog, fake_workers):
+    """测试代理的结果写进输出区，新一次测试清掉上一次的结果。"""
+    dlg, manager = dialog
+    _laid_out(dlg)
+    dlg.proxy_edit.setText("http://example.test")
+    dlg.proxy_test_btn.click()
+    worker = fake_workers["proxy"][-1]
+    assert worker.started and worker.kwargs["proxy"] == "http://example.test"
+    assert not dlg.proxy_test_btn.isEnabled()
+    worker.finished_with.emit(True, "代理可用（耗时 123 ms）")
+    assert "代理可用" in dlg.output_text()
 
-    manager = SettingsManager(tmp_path / "settings.json")
-    manager.save()
-    dlg = UpdateDialog(manager.settings)
-    try:
-        _laid_out(dlg)
-        dlg._on_proxy_result(True, "代理可用（耗时 123 ms）")
-        QApplication.processEvents()
-        assert "代理可用" in dlg.output_text()
-
-        dlg._on_proxy_result(False, "连接被拒绝")
-        QApplication.processEvents()
-        text = dlg.output_text()
-        assert "连接被拒绝" in text
-        assert "代理可用" not in text, "上一次的结果要被替换掉"
-    finally:
-        dlg.close()
+    dlg.proxy_test_btn.click()
+    assert "代理可用" not in dlg.output_text()
+    fake_workers["proxy"][-1].finished_with.emit(False, "连接被拒绝")
+    assert "连接被拒绝" in dlg.output_text()
+    assert dlg.proxy_test_btn.isEnabled() and not manager.settings.update.proxy
 
 
-def test_download_progress_shows_size_and_speed(qapp, tmp_path):
+def test_download_progress_shows_size_and_speed(qapp, tmp_path, fake_workers):
     """下载中必须在进度条下面显示「已下载 / 总量 + 速度」（曾经整行消失）。
 
     回归点：_clear_output() 在下载开始时会把详情行藏起来，而进度回调只 setText
@@ -1319,10 +1489,11 @@ def test_download_progress_shows_size_and_speed(qapp, tmp_path):
     dlg = UpdateDialog(manager.settings)
     try:
         _laid_out(dlg)
-        dlg._clear_output()                      # 模拟"下载开始"先清输出
+        _check(dlg, fake_workers)
+        worker = _start_download(dlg, fake_workers)
         assert not dlg.detail_label.isVisible()
 
-        dlg._on_download_progress(5 * 1024 * 1024, 100 * 1024 * 1024, 2.5e6, "正在下载")
+        worker.progress.emit(5 * 1024 * 1024, 100 * 1024 * 1024, 2.5e6, "正在下载")
         from PySide6.QtWidgets import QApplication
         QApplication.processEvents()
 
@@ -1333,7 +1504,7 @@ def test_download_progress_shows_size_and_speed(qapp, tmp_path):
         assert dlg.progress.maximum() == 100 and dlg.progress.value() == 5
 
         # 无 Content-Length：不确定进度 + "未知"总量，但仍要有速度
-        dlg._on_download_progress(1024 * 1024, None, 2048.0, "正在下载")
+        worker.progress.emit(1024 * 1024, None, 2048.0, "正在下载")
         QApplication.processEvents()
         assert dlg.progress.minimum() == 0 and dlg.progress.maximum() == 0
         assert "未知" in dlg.detail_label.text()
@@ -1342,7 +1513,7 @@ def test_download_progress_shows_size_and_speed(qapp, tmp_path):
         dlg.close()
 
 
-def test_install_request_carries_sha256(qapp, tmp_path):
+def test_install_request_carries_sha256(qapp, tmp_path, fake_workers):
     """点「立即安装并重启」时，SHA-256 必须随信号递给主窗口（需求 §53）。
 
     否则安装器拿到空 --sha256，只能打一句"未提供 --sha256，本次不做哈希校验"
@@ -1357,7 +1528,8 @@ def test_install_request_carries_sha256(qapp, tmp_path):
         _laid_out(dlg)
         package = tmp_path / "MangaProof-1.1.5.alpha-linux-x64.tar.gz"
         package.write_bytes(b"fake package bytes")
-        dlg._on_download_ok(package)
+        _check(dlg, fake_workers)
+        _start_download(dlg, fake_workers).downloaded(package)
         QApplication.processEvents()
 
         digest = dlg.take_package_sha256()
@@ -1367,7 +1539,7 @@ def test_install_request_carries_sha256(qapp, tmp_path):
 
         seen: list[object] = []
         dlg.install_requested.connect(seen.append)
-        dlg._on_download_clicked()             # done 状态 → 发安装请求
+        dlg.download_btn.click()             # done 状态 → 发安装请求
         assert seen, "必须发出 install_requested"
         payload = seen[0]
         assert isinstance(payload, tuple) and len(payload) == 2
@@ -1377,111 +1549,474 @@ def test_install_request_carries_sha256(qapp, tmp_path):
         dlg.close()
 
 
+def _serve_update(monkeypatch, env, name, target):
+    """三种来源共用假归档。下载地址本身不含版本。"""
+    import httpx
+
+    url = "https://example.test/download"
+    requests = []
+
+    def respond(request):
+        requests.append(request.url.path)
+        if request.url.path.endswith(".json"):
+            return httpx.Response(200, json={name: env.sha256})
+        if request.url.host == "api.github.com":
+            asset = {"name": name, "digest": env.sha256, "browser_download_url": url}
+            return httpx.Response(200, json={"assets": [asset]})
+        if request.url.path.endswith("/latest"):
+            assert request.url.params["cdk"] == "test-cdk"
+            return httpx.Response(200, json={"code": 0, "data": {
+                "version_name": f"v{target}", "sha256": env.sha256, "url": url,
+            }})
+        return httpx.Response(200, content=env.package.read_bytes())
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", staticmethod(transport.handle_request))
+    return requests
+
+
+def _download_after_check(dlg, qapp, monkeypatch, fake_workers, channel):
+    """运行版本 1.0.0，初检版本 1.1.0，真实下载线程再按渠道获取下载地址。"""
+    from mangaproof.ui import update_dialog, update_worker
+
+    workers = []
+
+    def download(**kwargs):
+        worker = update_worker.UpdateDownloadWorker(**kwargs)
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(update_worker, "__version__", "1.0.0")
+    monkeypatch.setattr(update_dialog, "UpdateDownloadWorker", download)
+    _check(dlg, fake_workers, channel=channel, branch="beta")
+    if channel == "mirrorchyan":
+        dlg.cdk_edit.setText("test-cdk")
+    dlg.download_btn.click()
+    assert workers[0].wait(3000)
+    qapp.processEvents()
+
+
+@pytest.mark.parametrize("target", ["1.0.0", "1.0.0.beta", "0.9.9"])
+def test_withdrawn_mirrorchyan_update_stops_before_downloading(
+    dialog, qapp, tmp_path, monkeypatch, fake_workers, target,
+):
+    import test_updater_support as sup
+    from mangaproof.update import detector, platform_dirs
+
+    dlg, _ = dialog
+    name = detector.artifact_name(target, detector.current_target())
+    cached = platform_dirs.update_package_dir() / name
+    cached.write_bytes(b"previous download")
+    requests = _serve_update(monkeypatch, sup.build_env(tmp_path), name, target)
+    _download_after_check(dlg, qapp, monkeypatch, fake_workers, "mirrorchyan")
+
+    assert len(requests) == 1 and requests[0].endswith("/latest")
+    assert cached.read_bytes() == b"previous download"
+    assert dlg.take_package() is None and not dlg.take_package_sha256()
+    assert "重新检查" in dlg.output_text() and dlg.check_btn.isEnabled()
+    assert dlg.download_btn.text() != INSTALL_BTN_TEXT
+
+
+def _request_desktop_update(qapp, tmp_path, monkeypatch, fake_workers, channel):
+    """经菜单、真实下载线程和关窗流程，截获传给独立安装器的命令行。"""
+    from mangaproof.ui import main_window
+    from mangaproof.update import installer
+    from updater.main import parse_options
+
+    invocations = []
+
+    def install(dlg):
+        _download_after_check(dlg, qapp, monkeypatch, fake_workers, channel)
+        assert dlg.download_btn.text() == INSTALL_BTN_TEXT, dlg.output_text()
+        dlg.download_btn.click()
+        return dlg.result()
+
+    monkeypatch.setattr(main_window, "__version__", "1.0.0")
+    monkeypatch.setattr(UpdateDialog, "exec", install)
+    monkeypatch.setattr(installer, "launch", invocations.append)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: pytest.fail(str(args)))
+    win = main_window.MainWindow(SettingsManager(tmp_path / "settings.json"))
+    win.show()
+    try:
+        about = next(a.menu() for a in win.menuBar().actions() if a.text() == "关于")
+        next(a for a in about.actions() if a.text() == "检查更新…").trigger()
+        qapp.processEvents()
+        assert not win.isVisible()
+    finally:
+        win.close()
+
+    invocation, = invocations
+    return parse_options(invocation.args)
+
+
+@pytest.mark.parametrize("channel,target", [
+    ("r2", "1.1.0"), ("github", "1.1.0"), ("mirrorchyan", "1.2.0.beta"),
+    ("mirrorchyan", "1.0.1"),  # 低于初检版本，但仍可升级。
+])
+@pytest.mark.parametrize("stage", ["LAUNCH_NEW", "SUCCESS"])
+def test_restart_after_cross_version_install(
+    qapp, tmp_path, monkeypatch, fake_workers, channel, target, stage,
+):
+    """成功标记落盘后安装器断电，或清理旧目录失败。两种情况都应能重启收尾。"""
+    import test_updater_support as sup
+    from mangaproof.update import detector, platform, platform_dirs, startup
+    from updater import rollback, state
+    from updater.installer import ExitCode, Installer
+
+    env = sup.build_env(tmp_path, main_content=b"new binary")
+    (env.install / platform_dirs.installer_filename()).touch()
+    monkeypatch.setattr(platform.current(), "install_dir", lambda: env.install)
+    monkeypatch.setattr(platform.current(), "needs_elevation", lambda: False)
+    name = detector.artifact_name(target, detector.current_target())
+    _serve_update(monkeypatch, env, name, target)
+    options = _request_desktop_update(qapp, tmp_path, monkeypatch, fake_workers, channel)
+    assert options.install_dir == env.install
+    assert options.package == platform_dirs.update_package_dir() / name
+    assert options.sha256 == env.sha256
+    monkeypatch.setattr(startup, "__version__", target)
+
+    class LaunchNew(sup.ScriptedLookupOps):
+        def spawn(self, argv, **kwargs):
+            handshake, _ = startup.parse_handshake(argv)
+            assert startup.mark_update_launch_success(handshake)
+            if stage == "LAUNCH_NEW":
+                raise sup.PowerLoss()
+            return 123
+
+    runtime = sup.make_runtime(
+        env, ops=LaunchNew(launcher_style=True), remove_tree=lambda *a, **kw: False,
+    )
+    if stage == "LAUNCH_NEW":
+        with pytest.raises(sup.PowerLoss):
+            Installer(options, runtime).run()
+    else:
+        assert Installer(options, runtime).run() == ExitCode.OK
+    old = rollback.old_dir_for(env.install)
+    assert old.is_dir()
+    assert sup.read_state(options.state_path)["phase"] == stage
+    assert state.check_marker(options.success_marker, options.token, options.version).valid
+    report = startup.detect_interrupted_update()
+    assert report.finished_marker and not report.needs_attention, (options.version, target)
+    assert options.version == target
+    assert not old.exists() and (env.install / "MangaProof").read_bytes() == b"new binary"
+
+
 # -- 取消/关窗时的后台线程收尾（防"卡死一下然后闪退"）------------------------
 
 
-class _HangingWorker:
-    """最小假 worker：永远"还在跑"，用来逼出取消路径。"""
+@pytest.mark.parametrize("dismiss", ["escape", "cancel", "close", "reject"])
+def test_closing_invalidates_progress_and_results(dialog, fake_workers, dismiss):
+    dlg, _ = dialog
+    _laid_out(dlg)
+    dlg.check_btn.click()
+    worker = fake_workers["check"][-1]
+    before = dlg.output_text()
+    worker.running = True
+    try:
+        if dismiss == "escape":
+            QTest.keyClick(dlg, Qt.Key.Key_Escape)
+        elif dismiss == "cancel":
+            dlg.cancel_btn.click()
+        elif dismiss == "close":
+            dlg.close()
+        else:
+            dlg.reject()
+        assert not dlg.isVisible() and worker.cancelled
+        worker.progress.emit("迟到的进度")
+        worker.succeeded.emit(_available_update())
+        assert dlg.output_text() == before and not dlg.download_btn.isEnabled()
+        dlg.reject()
+        assert len(worker.waited) == 1 and 0 < worker.waited[0] <= 250
+    finally:
+        worker.finish()
 
-    def __init__(self) -> None:
-        self.cancelled = False
-        self.disowned = False
-        self.waited: list[int] = []
 
-    def isRunning(self) -> bool:      # noqa: N802 - 模仿 QThread 接口
+def test_finished_check_cannot_replace_new_check(dialog, fake_workers):
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    previous = fake_workers["check"][-1]
+    dlg.check_btn.click()
+    previous.progress.emit("迟到的进度")
+    previous.failed.emit(OSError("迟到的错误"))
+    assert "正在检查更新" in dlg.output_text() and not dlg.check_btn.isEnabled()
+    fake_workers["check"][-1].succeeded.emit(_available_update())
+    assert dlg.download_btn.isEnabled()
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_queued_download_is_delivered_only_while_open(
+    dialog, fake_workers, tmp_path, monkeypatch, qapp, late,
+):
+    from mangaproof.ui import update_dialog, update_worker
+    from mangaproof.update.models import DownloadedPackage, DownloadPlan
+
+    path = tmp_path / "new.zip"
+    path.write_bytes(b"download")
+    workers, destroyed = [], []
+
+    def create(**kwargs):
+        worker = update_worker.UpdateDownloadWorker(**kwargs)
+        worker.destroyed.connect(lambda: destroyed.append(1))
+        workers.append(worker)
+        return worker
+
+    def download(*args, **kwargs):
+        kwargs["on_progress"](1, 2, 100, "更新包进度")
+        return DownloadedPackage(path, hashlib.sha256(path.read_bytes()).hexdigest())
+
+    plan = DownloadPlan(filename=path.name, url="https://example.test", source="github")
+    monkeypatch.setattr(update_dialog, "UpdateDownloadWorker", create)
+    monkeypatch.setattr(update_worker.sources, "build_plan", lambda **kw: plan)
+    monkeypatch.setattr(update_worker, "download_package", download)
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    dlg.download_btn.click()
+    worker, = workers
+    # 阻塞主线程至 run 返回，所有回写和 finished 此时都在 Qt 队列中。
+    assert worker.wait(3000)
+    if late:
+        dlg.reject()
+    qapp.processEvents()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert destroyed == [1]
+    if late:
+        assert dlg.take_package() is None and not dlg.take_package_sha256()
+        assert "正在准备下载" in dlg.status_label.text()
+    else:
+        assert dlg.take_package() == path
+        assert dlg.take_package_sha256() == hashlib.sha256(path.read_bytes()).hexdigest()
+        assert dlg.download_btn.text() == INSTALL_BTN_TEXT
+
+
+def test_stalled_check_outlives_dialog(qapp, tmp_path, monkeypatch):
+    from mangaproof.ui import update_dialog, update_worker
+
+    started, release = threading.Event(), threading.Event()
+    threads, destroyed = [], []
+
+    def check(**kwargs):
+        started.set()
+        release.wait(5)
+        return _available_update().result.release, "1.0.0"
+
+    def create(**kwargs):
+        worker = update_worker.UpdateCheckWorker(**kwargs)
+        worker.destroyed.connect(lambda: destroyed.append(1))
+        threads.append(worker)
+        return worker
+
+    monkeypatch.setattr(update_worker, "check_update", check)
+    monkeypatch.setattr(update_dialog, "UpdateCheckWorker", create)
+    dlg = UpdateDialog(SettingsManager(tmp_path / "settings.json").settings)
+    dlg.channel_combo.setCurrentIndex(dlg.channel_combo.findData("mirrorchyan"))
+    _laid_out(dlg)
+    dlg.check_btn.click()
+    worker, = threads
+    try:
+        assert started.wait(2)
+        QTest.keyClick(dlg, Qt.Key.Key_Escape)
+        dlg.deleteLater()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert worker.isRunning() and not destroyed
+    finally:
+        release.set()
+        assert worker.wait(3000)
+    qapp.processEvents()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert destroyed == [1]
+
+
+def test_proxy_cannot_overwrite_a_check(dialog, fake_workers):
+    dlg, _ = dialog
+    dlg.proxy_test_btn.click()
+    dlg.check_btn.click()
+    fake_workers["proxy"][-1].finished_with.emit(True, "代理可用")
+    assert "正在检查更新" in dlg.output_text() and not dlg.proxy_test_btn.isEnabled()
+    fake_workers["check"][-1].succeeded.emit(_available_update())
+    assert dlg.proxy_test_btn.isEnabled() and dlg.proxy_test_btn.text() == "测试代理"
+
+
+def test_close_waits_for_each_detached_worker(qapp, tmp_path, monkeypatch, fake_workers):
+    from mangaproof.ui.main_window import MainWindow
+
+    win = MainWindow(SettingsManager(tmp_path / "settings.json"))
+    win.show()
+    pending = []
+    destroyed = []
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+
+    def start_both(dlg):
+        dlg.proxy_test_btn.click()
+        dlg.check_btn.click()
+        for key in ("proxy", "check"):
+            worker = fake_workers[key][-1]
+            worker.running = True
+            worker.destroyed.connect(lambda *args, key=key: destroyed.append(key))
+            pending.append(worker)
+        dlg.cancel_btn.click()
+        return dlg.result()
+
+    monkeypatch.setattr(UpdateDialog, "exec", start_both)
+    try:
+        about = next(a.menu() for a in win.menuBar().actions() if a.text() == "关于")
+        next(a for a in about.actions() if a.text() == "检查更新…").trigger()
+        assert len(pending) == 2 and all(worker.cancelled for worker in pending)
+        pending[0].finish()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not win.close() and win.isVisible() and warnings
+        assert destroyed == ["proxy"]
+        pending[1].finish()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert destroyed == ["proxy", "check"]
+        assert win.close()
+    finally:
+        for worker in pending:
+            if worker.running:
+                worker.finish()
+        win.close()
+
+
+@pytest.mark.parametrize("kind", ["cache", "download"])
+def test_no_second_writer_before_cancelled_job_stops(
+    qapp, tmp_path, monkeypatch, fake_workers, cache_prompt, kind,
+):
+    from mangaproof.ui.main_window import MainWindow
+    from mangaproof.update.cache import CacheClearReport
+
+    win = MainWindow(SettingsManager(tmp_path / "settings.json"))
+    warnings, opened = [], []
+    cache_prompt.confirm = True
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+
+    def edit(dlg):
+        opened.append(True)
+        if len(opened) == 1:
+            if kind == "cache":
+                dlg.cache_btn.click()
+            else:
+                _check(dlg, fake_workers)
+                dlg.download_btn.click()
+            fake_workers[kind][-1].running = True
+        dlg.reject()
+        return dlg.result()
+
+    monkeypatch.setattr(UpdateDialog, "exec", edit)
+    try:
+        about = next(a.menu() for a in win.menuBar().actions() if a.text() == "关于")
+        action = next(a for a in about.actions() if a.text() == "检查更新…")
+        action.trigger()
+        worker, = fake_workers[kind]
+        assert worker.cancelled
+        action.trigger()
+        assert len(opened) == 1 and len(warnings) == 1
+        if kind == "cache":
+            worker.finished_with.emit(CacheClearReport([]))
+        else:
+            worker.failed.emit(OSError("迟到的失败"))
+        worker.finish()
+        action.trigger()
+        assert len(opened) == 2
+    finally:
+        for worker in fake_workers[kind]:
+            if worker.running:
+                worker.finish()
+        assert win.close()
+
+
+def test_abort_detaches_stuck_workers_instead_of_blocking(dialog, fake_workers):
+    """下载线程卡在网络读上时，发取消、短暂等待、立即脱离。"""
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    stuck = _start_download(dlg, fake_workers)
+    stuck.running = True
+    dlg.cancel_btn.click()
+    assert stuck.cancelled
+    assert len(stuck.waited) == 1 and 0 < stuck.waited[0] <= 500
+    assert stuck not in dlg.findChildren(QObject)
+    stuck.finish()
+
+
+def test_abort_ignores_idle_workers(dialog, fake_workers):
+    """没在跑的线程不碰。"""
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    idle = fake_workers["check"][-1]
+    dlg.cancel_btn.click()
+    assert not idle.cancelled and not idle.waited
+
+
+def test_cancel_wait_success_then_queued_finished_releases_once(
+    dialog, fake_workers, monkeypatch, qapp,
+):
+    dlg, _ = dialog
+    _check(dlg, fake_workers)
+    worker = _start_download(dlg, fake_workers)
+    worker.running = True
+    destroyed, waits = [], []
+    worker.destroyed.connect(lambda: destroyed.append(1))
+
+    def finish_during_wait(timeout_ms):
+        waits.append(timeout_ms)
+        worker.running = False
         return True
 
-    def request_cancel(self) -> None:
-        self.cancelled = True
+    monkeypatch.setattr(worker, "wait", finish_during_wait)
+    dlg.cancel_btn.click()
+    assert len(waits) == 1 and 0 < waits[0] <= 250 and worker.cancelled
+    worker.notice.emit("迟到的提示")
+    worker.progress.emit(10, 100, 100, "迟到的下载")
+    worker.failed.emit(OSError("迟到的错误"))
+    worker.finished.emit()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert destroyed == [1]
+    assert "正在准备下载" in dlg.status_label.text() and not dlg.notice_label.text()
+    assert dlg.take_package() is None
 
-    def wait(self, ms: int) -> bool:  # noqa: N802
-        self.waited.append(ms)
-        return False                  # 模拟"阻塞在 socket 读上，等不到"
 
-    def disown(self) -> None:
-        self.disowned = True
-
-
-def test_abort_disowns_stuck_workers_instead_of_blocking(qapp, tmp_path):
-    """下载线程卡在网络读上时：发取消、短暂等待、立即脱离（不许长阻塞）。
-
-    这是"窗口消失 → 卡死一小会 → 闪退"的根因回归：
-    - 长等待（原来固定 2000ms）会让主界面卡住；
-    - 不脱离则线程随对话框一起析构 → Qt 报
-      ``QThread: Destroyed while thread is still running`` 并 abort 进程。
-    """
-    manager = SettingsManager(tmp_path / "settings.json")
-    manager.save()
-    dlg = UpdateDialog(manager.settings)
-    try:
-        stuck = _HangingWorker()
-        dlg._download_worker = stuck
-        orphans = dlg._abort_workers()
-
-        assert stuck.cancelled, "必须先发取消"
-        assert stuck.waited and stuck.waited[0] <= 500, \
-            f"等待必须是短等待，实际 {stuck.waited}"
-        assert stuck.disowned, "等不到就必须脱离，否则线程会随窗口一起被析构"
-        assert orphans == [stuck], "脱离出去的线程要交给主窗口托管"
-    finally:
+@pytest.mark.parametrize("close_window", [True, False])
+def test_cancel_and_close_keep_download_until_finished(tmp_path, fake_workers, close_window, qapp):
+    """关闭方式不同，窗口销毁也不应提前释放线程。"""
+    dlg = UpdateDialog(SettingsManager(tmp_path / "settings.json").settings)
+    _laid_out(dlg)
+    _check(dlg, fake_workers)
+    stuck = _start_download(dlg, fake_workers)
+    stuck.running = True
+    destroyed = []
+    stuck.destroyed.connect(lambda: destroyed.append(1))
+    if close_window:
         dlg.close()
+    else:
+        dlg.cancel_btn.click()
+    dlg.deleteLater()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert not destroyed and stuck.running
+    stuck.finish()
+    qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert destroyed == [1]
 
 
-def test_abort_ignores_idle_workers(qapp, tmp_path):
-    """没在跑的线程不碰（不 wait、不 disown）。"""
-    manager = SettingsManager(tmp_path / "settings.json")
-    manager.save()
-    dlg = UpdateDialog(manager.settings)
-    try:
-        class _Idle(_HangingWorker):
-            def isRunning(self):      # noqa: N802
-                return False
+def test_precancelled_workers_make_no_network_requests(qapp, tmp_path, monkeypatch):
+    from mangaproof.ui import update_worker
+    from mangaproof.update import detector
 
-        idle = _Idle()
-        dlg._check_worker = idle
-        assert dlg._abort_workers() == []
-        assert not idle.cancelled and not idle.disowned
-    finally:
-        dlg.close()
-
-
-def test_cancel_and_close_record_orphans(qapp, tmp_path):
-    """点「取消」与直接关窗都要把脱离的线程记在 _orphaned_workers 上。"""
-    manager = SettingsManager(tmp_path / "settings.json")
-    manager.save()
-
-    dlg = UpdateDialog(manager.settings)
-    stuck = _HangingWorker()
-    dlg._download_worker = stuck
-    dlg._on_cancel()
-    assert dlg._orphaned_workers == [stuck]
-
-    dlg2 = UpdateDialog(manager.settings)
-    stuck2 = _HangingWorker()
-    dlg2._download_worker = stuck2
-    dlg2.close()
-    assert dlg2._orphaned_workers == [stuck2]
-
-
-def test_worker_cancel_flag_is_shared_and_pending():
-    """三个 worker 都用同一套线程安全取消标志（request_cancel → _cancel_pending）。"""
-    from mangaproof.ui.update_worker import (
-        UpdateCheckWorker,
-        UpdateDownloadWorker,
-    )
-
-    check = UpdateCheckWorker(branch="stable", source="r2", proxy="")
-    assert check._cancel_pending() is False
-    check.request_cancel()
-    assert check._cancel_pending() is True
-
-    # 下载 worker 构造参数较多，只验证它继承了同一套接口（不真的启动线程）
-    assert hasattr(UpdateDownloadWorker, "request_cancel")
-    assert hasattr(UpdateDownloadWorker, "disown")
-    for cls in (UpdateCheckWorker, UpdateDownloadWorker):
-        assert issubclass(cls, __import__(
-            "mangaproof.ui.update_worker", fromlist=["x"]
-        )._AbortableWorker)
+    calls = []
+    monkeypatch.setattr(update_worker, "check_update", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(update_worker.sources, "build_plan", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(update_worker.sources, "probe_proxy", lambda proxy: calls.append(proxy))
+    workers = [
+        update_worker.UpdateCheckWorker(branch="stable"),
+        update_worker.UpdateDownloadWorker(
+            branch="stable", source="github", target=detector.current_target(),
+            release=_available_update().result.release, dest_dir=tmp_path,
+        ),
+        update_worker.ProxyTestWorker(proxy="http://example.test"),
+    ]
+    for worker in workers:
+        worker.request_cancel()
+        worker.request_cancel()
+        worker.run()
+    assert calls == []
 
 
 # --------------------------------------------------------------------------- #
@@ -1498,18 +2033,15 @@ def _source_dialog(tmp_path, *, source_run: bool = True):
     manager = SettingsManager(tmp_path / "settings.json")
     manager.save()
     dlg = UpdateDialog(manager.settings, source_run=source_run)
-    # 清理缓存会弹模态确认框：与 dialog fixture 同样先挡掉
-    dlg._confirm_cache_clear = lambda: False
     return dlg
 
 
-def test_source_run_still_checks_but_disables_download(qapp, tmp_path):
+def test_source_run_still_checks_but_disables_download(qapp, tmp_path, fake_workers):
     """源码运行：检查照常（能查到新版本），右侧按钮恒置灰并给出 git 指引。"""
     dlg = _source_dialog(tmp_path)
     try:
-        _check(dlg)
-        assert dlg._state == "update_available", "源码运行必须照常完成检查"
-        assert dlg._result is not None
+        _check(dlg, fake_workers)
+        assert "发现新版本" in dlg.output_text()
 
         # 只置灰、**不改文案**（第 2 条硬约定：不做 show/hide、不散落 setText）
         assert dlg.download_btn.text() == DOWNLOAD_BTN_TEXT
@@ -1526,7 +2058,7 @@ def test_source_run_still_checks_but_disables_download(qapp, tmp_path):
         dlg.close()
 
 
-def test_source_run_hint_sits_above_the_file_details(qapp, tmp_path):
+def test_source_run_hint_sits_above_the_file_details(qapp, tmp_path, fake_workers):
     """提示必须排在「文件：」**之前**。
 
     输出区固定 180px（STATUS_AREA_HEIGHT），且每个新动作都会把滚动位置归零
@@ -1535,7 +2067,7 @@ def test_source_run_hint_sits_above_the_file_details(qapp, tmp_path):
     """
     dlg = _source_dialog(tmp_path)
     try:
-        _check(dlg)
+        _check(dlg, fake_workers)
         text = dlg.status_label.text()
         assert text.index(SOURCE_RUN_HINT) < text.index("文件：")
     finally:
@@ -1543,28 +2075,28 @@ def test_source_run_hint_sits_above_the_file_details(qapp, tmp_path):
 
 
 def test_source_run_never_starts_a_download(qapp, tmp_path, fake_workers):
-    """守卫 0：绕过按钮直调 _start_download 也不得发请求、不得提交配置。"""
+    """绕过灰按钮直接发信号也不得发请求、提交配置。"""
     dlg = _source_dialog(tmp_path)
     try:
-        _check(dlg)
+        _check(dlg, fake_workers)
         committed: list[int] = []
         dlg.settings_committed.connect(lambda: committed.append(1))
 
-        dlg._start_download()
+        dlg.download_btn.clicked.emit()
 
         assert fake_workers["download"] == [], "源码运行绝不发起下载"
-        assert dlg._state == "update_available", "状态不得变成 downloading"
+        assert "发现新版本" in dlg.output_text() and dlg.check_btn.isEnabled()
         assert committed == [], "被拒绝的操作不得提交/落盘（与守卫 2 同理）"
         assert SOURCE_RUN_HINT in dlg.output_text()
     finally:
         dlg.close()
 
 
-def test_source_run_keeps_the_no_update_message_unchanged(qapp, tmp_path):
+def test_source_run_keeps_the_no_update_message_unchanged(qapp, tmp_path, fake_workers):
     """决策 D1：没有更新时不提源码模式，文案与打包态一致。"""
     dlg = _source_dialog(tmp_path)
     try:
-        _check(dlg, has_update=False)
+        _check(dlg, fake_workers, has_update=False)
         text = dlg.output_text()
         assert "当前已经是最新版本" in text
         assert "源码" not in text
@@ -1578,12 +2110,12 @@ def test_packaged_run_keeps_downloading(qapp, tmp_path, fake_workers):
     """反向守护：打包产物必须仍能下载 —— 闸门别写成恒真。"""
     dlg = _source_dialog(tmp_path, source_run=False)
     try:
-        _check(dlg)
+        _check(dlg, fake_workers)
         assert dlg.download_btn.isEnabled()
         assert dlg.download_btn.toolTip() == "下载并校验更新包"
         assert "git pull" not in dlg.output_text()
 
-        dlg._on_download_clicked()
+        dlg.download_btn.click()
         assert len(fake_workers["download"]) == 1, "打包产物必须真的发起下载"
     finally:
         dlg.close()
@@ -1602,7 +2134,6 @@ def _android_dialog(tmp_path, *, source_run: bool = False):
     manager = SettingsManager(tmp_path / "settings.json")
     manager.save()
     dlg = UpdateDialog(manager.settings, source_run=source_run, android=True)
-    dlg._confirm_cache_clear = lambda: False
     return dlg
 
 
@@ -1612,39 +2143,45 @@ def test_android_still_allows_check_and_download(qapp, tmp_path, fake_workers):
     这是回归守卫：`is_source_run()` 一旦漏判 Android，p4a APK 会被当成源码运行，
     下载按钮恒灰、还提示"请 git pull"——而下载 APK 是安卓端唯一的更新方式。
     """
-    dlg = _android_dialog(tmp_path)
-    try:
-        _check(dlg)
-        assert dlg._state == "update_available"
-        assert dlg.download_btn.text() == DOWNLOAD_BTN_TEXT
-        assert dlg.download_btn.isEnabled(), "安卓不许被当成源码运行"
-        assert dlg.download_btn.toolTip() == "下载并校验更新包"
-        assert "git pull" not in dlg.output_text()
+    from mangaproof.utils.platform import PlatformFacts, use_platform
 
-        dlg._on_download_clicked()
-        assert len(fake_workers["download"]) == 1, "安卓必须真的发起下载"
-    finally:
-        dlg.close()
+    with use_platform(PlatformFacts("linux", "aarch64", qt_os_type="Android")):
+        dlg = UpdateDialog(SettingsManager(tmp_path / "settings.json").settings)
+        try:
+            _check(dlg, fake_workers)
+            assert dlg.download_btn.text() == DOWNLOAD_BTN_TEXT
+            assert dlg.download_btn.isEnabled(), "安卓不许被当成源码运行"
+            assert dlg.download_btn.toolTip() == "下载并校验更新包"
+            assert "git pull" not in dlg.output_text()
+
+            dlg.download_btn.click()
+            download, = fake_workers["download"]
+            assert download.kwargs["target"].key == "android-aarch64"
+            assert download.kwargs["dest_dir"] == Path("/storage/emulated/0/Download")
+        finally:
+            dlg.close()
 
 
-def test_android_downloads_to_the_system_download_dir(qapp, tmp_path):
+def test_android_downloads_to_the_system_download_dir(qapp, tmp_path, fake_workers):
     """决策 A1：APK 落到系统 Download，而不是应用私有缓存目录。"""
     dlg = _android_dialog(tmp_path)
     try:
-        assert dlg._download_dir() == Path("/storage/emulated/0/Download")
+        _check(dlg, fake_workers)
+        worker = _start_download(dlg, fake_workers)
+        assert worker.kwargs["dest_dir"] == Path("/storage/emulated/0/Download")
     finally:
         dlg.close()
 
 
-def test_android_done_text_points_at_the_system_installer(qapp, tmp_path):
+def test_android_done_text_points_at_the_system_installer(qapp, tmp_path, fake_workers):
     """完成态文案不许再提"启动安装器 / 程序会退出重启"（安卓没有独立安装器）。"""
     dlg = _android_dialog(tmp_path)
     try:
-        _check(dlg)
+        _check(dlg, fake_workers)
         package = tmp_path / "MangaProof-1.1.14.alpha-android-aarch64.apk"
         package.write_bytes(b"fake apk bytes")
 
-        dlg._on_download_ok(package)
+        _start_download(dlg, fake_workers).downloaded(package)
         text = dlg.status_label.text()
         assert "系统安装器" in text
         assert "程序会退出" not in text
@@ -1655,7 +2192,57 @@ def test_android_done_text_points_at_the_system_installer(qapp, tmp_path):
         dlg.close()
 
 
-def test_android_greys_out_the_cache_button(qapp, tmp_path, fake_workers):
+def test_android_hands_off_apk_while_proxy_is_still_stopping(
+    qapp, tmp_path, fake_workers, monkeypatch,
+):
+    from PySide6.QtGui import QDesktopServices
+    from mangaproof.ui.main_window import MainWindow
+    from mangaproof.utils.platform import PlatformFacts, use_platform
+
+    package = tmp_path / "new.apk"
+    package.write_bytes(b"apk")
+    urls, released = [], []
+
+    def open_apk(url):
+        proxy, = fake_workers["proxy"]
+        urls.append((Path(url.toLocalFile()), list(proxy.waited)))
+        return True
+
+    def install(dlg):
+        _check(dlg, fake_workers)
+        dlg.proxy_test_btn.click()
+        proxy, = fake_workers["proxy"]
+        proxy.running = True
+        proxy.destroyed.connect(lambda: released.append(True))
+        _start_download(dlg, fake_workers).downloaded(package)
+        dlg.download_btn.click()
+        return dlg.result()
+
+    monkeypatch.setattr(QDesktopServices, "openUrl", staticmethod(open_apk))
+    monkeypatch.setattr(UpdateDialog, "exec", install)
+    win = MainWindow(SettingsManager(tmp_path / "settings.json"))
+    win.show()
+    try:
+        about = next(a.menu() for a in win.menuBar().actions() if a.text() == "关于")
+        with use_platform(PlatformFacts("linux", "aarch64", qt_os_type="Android")):
+            next(a for a in about.actions() if a.text() == "检查更新…").trigger()
+            qapp.processEvents()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        proxy, = fake_workers["proxy"]
+        assert urls == [(package, [])] and win.isVisible()
+        assert proxy.cancelled and proxy.running and not released
+        assert len(proxy.waited) == 1 and 0 < proxy.waited[0] <= 250
+        proxy.finish()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert released == [True]
+    finally:
+        for worker in fake_workers["proxy"]:
+            if worker.running:
+                worker.finish()
+        assert win.close()
+
+
+def test_android_greys_out_the_cache_button(qapp, tmp_path, fake_workers, cache_prompt):
     """决策 E：「清理升级缓存」在安卓恒置灰，且点了也不产生任何副作用。"""
     dlg = _android_dialog(tmp_path)
     try:
@@ -1663,25 +2250,24 @@ def test_android_greys_out_the_cache_button(qapp, tmp_path, fake_workers):
         assert not dlg.cache_btn.isEnabled()
         assert "系统包管理器" in dlg.cache_btn.toolTip()
 
-        # 绕过按钮直调：不许弹确认框、不许起 worker、不许改状态
-        dlg._on_cache_clicked()
-        assert fake_workers["cache"] == [], "安卓不许真的去清缓存"
-        assert dlg._state == "idle"
-
-        # 忙碌态也仍然是灰的（两个条件都指向"不可用"）
-        dlg._state = "checking"
-        dlg._sync_actions()
+        dlg.cache_btn.clicked.emit()
+        assert not cache_prompt.questions and not fake_workers["cache"]
+        assert dlg.check_btn.isEnabled()
+        dlg.check_btn.click()
+        assert "正在检查更新" in dlg.output_text()
         assert not dlg.cache_btn.isEnabled()
     finally:
         dlg.close()
 
 
-def test_desktop_keeps_the_cache_button(qapp, tmp_path):
+def test_desktop_keeps_the_cache_button(qapp, tmp_path, fake_workers, isolated_update_cache):
     """反向守护：桌面端「清理升级缓存」必须仍然可用。"""
     dlg = _source_dialog(tmp_path, source_run=False)
     try:
         assert dlg.cache_btn.isEnabled()
         assert "系统包管理器" not in dlg.cache_btn.toolTip()
-        assert dlg._download_dir() != Path("/storage/emulated/0/Download")
+        _check(dlg, fake_workers)
+        worker = _start_download(dlg, fake_workers)
+        assert worker.kwargs["dest_dir"] == isolated_update_cache / "MangaProof-update-package"
     finally:
         dlg.close()

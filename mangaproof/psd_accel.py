@@ -11,90 +11,78 @@
 - 原生扩展（纯 C + ctypes，无需 Python.h）缺失时自动回退原实现，
   功能不受影响，仅速度下降。
 
-调用方式：mangaproof.psd.loader 导入时调用一次 patch_psd_tools()。
+由 PSD 服务在首次解码前显式调用 patch_psd_tools()，重复调用复用安装结果。
 """
 
 from __future__ import annotations
 
 import ctypes
 import logging
-import sys
+from functools import cache
 from pathlib import Path
+from threading import Lock
+
+from mangaproof.utils.platform import is_windows
 
 log = logging.getLogger("mangaproof.psd_accel")
 
-_PATCHED_ATTR = "_mangaproof_patched"
+# cache 本身允许并发首次调用重复执行，探测和安装共用同一把锁。
+_init_lock = Lock()
 
-_lib = None
-try:
-    _name = "_psd_fast.pyd" if sys.platform == "win32" else "_psd_fast.so"
-    _lib = ctypes.CDLL(str(Path(__file__).resolve().parent / _name))
-    _lib.mp_delta_decode_8.argtypes = [
-        ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_char_p,
-    ]
-    _lib.mp_delta_decode_16.argtypes = [
-        ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_char_p,
-    ]
-except Exception:
-    _lib = None
+
+@cache
+def _load_library() -> ctypes.CDLL | None:
+    name = "_psd_fast.pyd" if is_windows() else "_psd_fast.so"
+    try:
+        lib = ctypes.CDLL(str(Path(__file__).resolve().parent / name))
+        for decode in (lib.mp_delta_decode_8, lib.mp_delta_decode_16):
+            decode.argtypes = [
+                ctypes.c_char_p, ctypes.c_longlong, ctypes.c_longlong, ctypes.c_char_p,
+            ]
+            decode.restype = None
+        return lib
+    except (OSError, AttributeError, TypeError):
+        log.info("PSD 解码加速扩展不可用，使用 psd-tools 原实现")
+        return None
 
 
 def is_accel_available() -> bool:
-    return _lib is not None
-
-
-def _delta_decode_8(data: bytes, w: int, h: int) -> bytes:
-    total = w * h
-    if len(data) < total:
-        raise ValueError("insufficient data")
-    out = bytearray(total)
-    _lib.mp_delta_decode_8(data, w, h, (ctypes.c_char * total).from_buffer(out))
-    return bytes(out)
-
-
-def _delta_decode_16(data: bytes, w: int, h: int) -> bytes:
-    total = w * h
-    if len(data) < total * 2:
-        raise ValueError("insufficient data")
-    out = bytearray(total * 2)
-    _lib.mp_delta_decode_16(
-        data, w, h, (ctypes.c_char * (total * 2)).from_buffer(out)
-    )
-    return bytes(out)
-
-
-def _fast_decode_prediction(data: bytes, w: int, h: int, depth: int) -> bytes:
-    """decode_prediction 的 C 加速版（8/16 位）；32 位回退原实现。"""
-    if depth == 8:
-        return _delta_decode_8(data, w, h)
-    if depth == 16:
-        return _delta_decode_16(data, w, h)
-    return _original_decode_prediction(data, w, h, depth)
-
-
-_original_decode_prediction = None
+    """探测原生扩展，不安装补丁。"""
+    with _init_lock:
+        return _load_library() is not None
 
 
 def patch_psd_tools() -> bool:
-    """把预测解码加速补丁进 psd_tools.compression。返回是否生效。
+    """启用进程级预测解码加速。首次探测和安装后复用结果，包括缺少扩展时。"""
+    with _init_lock:
+        return _install_decoder()
 
-    幂等；仅在原生扩展可用时补丁；异常时不阻断启动。
-    """
-    global _original_decode_prediction
-    if _lib is None:
-        log.info("psd 解码加速扩展未构建，使用 psd-tools 原实现")
+
+@cache
+def _install_decoder() -> bool:
+    lib = _load_library()
+    if lib is None:
         return False
     try:
         import psd_tools.compression as comp
 
-        if getattr(comp, _PATCHED_ATTR, False):
-            return True
-
-        _original_decode_prediction = comp.decode_prediction
-        comp.decode_prediction = _fast_decode_prediction
-        setattr(comp, _PATCHED_ATTR, True)
-        log.info("已应用 psd 解码加速（ZIP 预测 C 解码）")
-        return True
-    except Exception:
-        log.warning("psd 解码加速补丁失败，回退原实现", exc_info=True)
+        original = comp.decode_prediction
+    except (ImportError, AttributeError):
+        log.warning("psd-tools 预测解码不可用，跳过加速", exc_info=True)
         return False
+
+    # 先绑定库与回退函数，再一次性替换入口。解码本身不持初始化锁。
+    def decode_prediction(data: bytes, w: int, h: int, depth: int) -> bytes:
+        if depth not in (8, 16):
+            return original(data, w, h, depth)
+        size = w * h * (depth // 8)
+        if len(data) < size:
+            raise ValueError("insufficient data")
+        out = bytearray(size)
+        decode = lib.mp_delta_decode_8 if depth == 8 else lib.mp_delta_decode_16
+        decode(data, w, h, (ctypes.c_char * size).from_buffer(out))
+        return bytes(out)
+
+    comp.decode_prediction = decode_prediction
+    log.info("已应用 PSD 解码加速（ZIP 预测 C 解码）")
+    return True

@@ -34,8 +34,8 @@ import logging
 import os
 import queue
 import sys
-import threading
 import traceback
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Callable
 
 from updater import fonts
@@ -80,6 +80,9 @@ POLL_INTERVAL_MS = 60
 AUTO_CLOSE_MS = 1500
 LOG_LINES = 500
 
+# 控制台可能已关闭、被重定向到二进制流，或在写入时被信号处理器重入。
+_STREAM_ERRORS = (OSError, ValueError, TypeError, AttributeError, RuntimeError)
+
 
 class Reporter:
     """安装器内核 → UI 的事件契约（调研报告 §11.4）。
@@ -121,8 +124,6 @@ class ConsoleReporter(Reporter):
     def __init__(self, stream=None) -> None:
         self.stream = stream
         self.lines: list[str] = []
-        self._phase = ""
-        self._last_bar = ""
         self._last_bucket = -1
 
     # -- 输出 ------------------------------------------------------------- #
@@ -136,7 +137,7 @@ class ConsoleReporter(Reporter):
                 target.write(text + "\n")
                 target.flush()
                 return
-            except Exception:  # 流被关闭/不可写：继续尝试下一个
+            except _STREAM_ERRORS:  # 流被关闭/不可写：继续尝试下一个
                 continue
         log.info("%s", text)
 
@@ -144,7 +145,7 @@ class ConsoleReporter(Reporter):
         target = self.stream or sys.stdout
         try:
             return target if target is not None and target.isatty() else None
-        except Exception:
+        except _STREAM_ERRORS:
             return None
 
     def _write_inline(self, text: str) -> None:
@@ -154,12 +155,11 @@ class ConsoleReporter(Reporter):
         try:
             target.write("\r" + text)
             target.flush()
-        except Exception:
-            return
+        except _STREAM_ERRORS as exc:
+            log.debug("刷新控制台进度失败（%s）", type(exc).__name__)
 
     # -- 契约 ------------------------------------------------------------- #
     def phase(self, phase: str) -> None:
-        self._phase = phase
         self._write(f"[阶段] {label_for(phase)}")
 
     def item(self, rel_path: str, action: str = "") -> None:
@@ -174,7 +174,6 @@ class ConsoleReporter(Reporter):
         filled = int(ratio * 20)
         bar = "█" * filled + "░" * (20 - filled)
         line = f"  [{bar}] {ratio * 100:5.1f}%  {done}/{total}"
-        self._last_bar = line
         if self._tty() is not None:
             # 交互终端：原地刷新进度条，完成时换行
             self._write_inline(line)
@@ -283,6 +282,24 @@ def _reset_tk_cache() -> None:  # 单测用
     _TK_REASON = None
 
 
+def _tk_errors() -> tuple[type[Exception], ...]:
+    """Tk 线程错误和 Tcl 调用失败。处理异常时不再次导入可选模块。"""
+    tcl_error = getattr(sys.modules.get("tkinter"), "TclError", None)
+    return (RuntimeError, tcl_error) if tcl_error else (RuntimeError,)
+
+
+def _close_window(root) -> None:
+    try:
+        root.destroy()
+    except _tk_errors() as exc:
+        # Tk 回调的异常不会自动退出 mainloop，工作线程的中断仍需交还上层。
+        log.warning("销毁安装器窗口失败：%s", exc)
+        try:
+            root.quit()
+        except (AttributeError, *_tk_errors()) as quit_error:
+            log.warning("退出安装器窗口主循环失败：%s", quit_error)
+
+
 # --------------------------------------------------------------------------- #
 # 直接启动提示（需求 §83）
 # --------------------------------------------------------------------------- #
@@ -327,12 +344,12 @@ def _set_topmost(root) -> bool:
     try:
         root.attributes("-topmost", True)
         return True
-    except Exception as exc:
+    except (AttributeError, *_tk_errors()) as exc:
         log.debug("窗口置顶失败（%s），按普通层级显示", exc)
         return False
 
 
-def _write_stderr(text: str) -> None:
+def write_stderr(text: str) -> None:
     """把提示写到 stderr（windowed onefile 下 stdout/stderr 可能是 ``None``）。"""
     stream = sys.stderr
     if stream is None:
@@ -340,8 +357,8 @@ def _write_stderr(text: str) -> None:
     try:
         print(text, file=stream)
         stream.flush()
-    except Exception:  # pragma: no cover - 流已关闭等
-        pass
+    except _STREAM_ERRORS as exc:
+        log.debug("写入标准错误流失败（%s）", type(exc).__name__)
 
 
 def _show_dark_notice(detail: str = "") -> None:
@@ -394,10 +411,7 @@ def _show_dark_notice(detail: str = "") -> None:
             diagnose.pack(anchor="w", pady=(0, 10), **pad)
 
         def close(*_args) -> None:
-            try:
-                root.destroy()
-            except Exception:  # pragma: no cover - 已销毁
-                pass
+            root.quit()  # 统一由 finally 销毁，避免重复关闭。
 
         bottom = tk.Frame(root, bg=COLOR_BG_MAIN)
         bottom.pack(fill="x", side="bottom", pady=(6, 16), **pad)
@@ -426,10 +440,7 @@ def _show_dark_notice(detail: str = "") -> None:
         root.geometry(f"{width}x{height}+{left}+{top}")
         root.mainloop()
     finally:
-        try:
-            root.destroy()
-        except Exception:  # pragma: no cover - 窗口已销毁
-            pass
+        _close_window(root)
 
 
 def _show_native_message(title: str, text: str) -> None:
@@ -446,10 +457,7 @@ def _show_native_message(title: str, text: str) -> None:
         _set_topmost(root)
         messagebox.showwarning(title, text, parent=root)
     finally:
-        try:
-            root.destroy()
-        except Exception:                    # pragma: no cover - 窗口已销毁
-            pass
+        _close_window(root)
 
 
 def show_launch_notice(detail: str = "", *, gui: bool = True) -> bool:
@@ -464,12 +472,12 @@ def show_launch_notice(detail: str = "", *, gui: bool = True) -> bool:
     text = launch_notice_text(detail)
     if not gui:
         log.info("--cli：直接启动提示降级为命令行输出")
-        _write_stderr(f"{LAUNCH_NOTICE_TITLE}：{text}")
+        write_stderr(f"{LAUNCH_NOTICE_TITLE}：{text}")
         return False
     reason = tkinter_unavailable_reason()
     if reason:
         log.info("不弹提示窗（%s），改为命令行提示", reason)
-        _write_stderr(f"{LAUNCH_NOTICE_TITLE}：{text}")
+        write_stderr(f"{LAUNCH_NOTICE_TITLE}：{text}")
         return False
     try:
         _show_dark_notice(detail)
@@ -482,7 +490,7 @@ def show_launch_notice(detail: str = "", *, gui: bool = True) -> bool:
         _show_native_message(LAUNCH_NOTICE_TITLE, text)
     except Exception as exc:
         log.warning("系统提示框也显示失败（%s），改为命令行提示", exc)
-        _write_stderr(f"{LAUNCH_NOTICE_TITLE}：{text}")
+        write_stderr(f"{LAUNCH_NOTICE_TITLE}：{text}")
         return False
     log.info("已提示用户：安装器不能直接启动（系统提示框，需求 §83）")
     return True
@@ -523,10 +531,10 @@ def _enable_dpi_awareness() -> None:
 
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
-        except Exception:
+        except (AttributeError, OSError):
             ctypes.windll.user32.SetProcessDPIAware()
-    except Exception:  # pragma: no cover
-        pass
+    except (ImportError, AttributeError, OSError) as exc:  # pragma: no cover
+        log.debug("无法设置 Windows DPI 感知：%s", exc)
 
 
 def pick_font_family(root) -> str | None:
@@ -538,7 +546,7 @@ def pick_font_family(root) -> str | None:
     """
     try:
         bundled = fonts.pick_family(root)
-    except Exception as exc:  # pragma: no cover - fonts 内部已逐条兜底
+    except (ImportError, OSError, *_tk_errors()) as exc:
         log.debug("内置字体不可用，改用系统字体：%s", exc)
         bundled = None
     if bundled:
@@ -549,7 +557,7 @@ def pick_font_family(root) -> str | None:
         from tkinter import font as tkfont
 
         families = {str(name) for name in tkfont.families(root)}
-    except Exception as exc:
+    except (ImportError, OSError, *_tk_errors()) as exc:
         log.debug("读取系统字体失败，使用 Tk 默认字体：%s", exc)
         return None
     for name in FONT_CANDIDATES:
@@ -573,8 +581,8 @@ class TkReporter(Reporter):
     def _push(self, kind: str, payload) -> None:
         try:
             self.events.put_nowait((kind, payload))
-        except Exception:  # pragma: no cover - 队列满这种极端情况
-            pass
+        except queue.Full:
+            log.warning("安装器事件队列已满，跳过 %s 事件", kind)
 
     def phase(self, phase: str) -> None:
         self._push("phase", phase)
@@ -614,10 +622,12 @@ class InstallerWindow:
         if self.family:
             try:
                 self.root.option_add("*Font", (self.family, 10))
-            except Exception:  # pragma: no cover
+            except _tk_errors() as exc:
+                log.debug("设置安装器字体失败，使用 Tk 默认字体：%s", exc)
                 self.family = None
         self.events: "queue.Queue[tuple]" = queue.Queue()
         self.exit_code = 1
+        self._task: Future[int] | None = None
         self._done = False
         self._bar_mode = "determinate"
         self._build(subtitle=subtitle, version=version)
@@ -665,8 +675,8 @@ class InstallerWindow:
         style = self.ttk.Style(self.root)
         try:
             style.theme_use("clam")
-        except Exception:  # pragma: no cover - 主题名依平台而定
-            pass
+        except _tk_errors() as exc:  # 主题名依平台而定
+            log.debug("无法切换安装器主题：%s", exc)
         try:
             style.configure(
                 "MP.Horizontal.TProgressbar",
@@ -677,8 +687,8 @@ class InstallerWindow:
                 darkcolor=COLOR_ACCENT,
                 thickness=14,
             )
-        except Exception:  # pragma: no cover
-            pass
+        except _tk_errors() as exc:
+            log.debug("无法设置进度条样式：%s", exc)
         self.bar = self.ttk.Progressbar(panel, style="MP.Horizontal.TProgressbar",
                                         orient="horizontal", mode="determinate",
                                         maximum=1, value=0, length=460)
@@ -744,13 +754,12 @@ class InstallerWindow:
                 self.detail.delete("1.0", "2.0")
             self.detail.see("end")
             self.detail.configure(state="disabled")
-        except Exception:  # pragma: no cover - 窗口已销毁等
-            pass
+        except _tk_errors() as exc:
+            log.debug("更新安装器明细失败：%s", exc)
 
     def _set_bar(self, mode: str) -> None:
         if mode == self._bar_mode:
             return
-        self._bar_mode = mode
         try:
             if mode == "indeterminate":
                 self.bar.configure(mode="indeterminate")
@@ -758,8 +767,10 @@ class InstallerWindow:
             else:
                 self.bar.stop()
                 self.bar.configure(mode="determinate")
-        except Exception:  # pragma: no cover
-            pass
+        except _tk_errors() as exc:
+            log.debug("切换进度条模式失败：%s", exc)
+        else:
+            self._bar_mode = mode
 
     def _handle(self, kind: str, payload) -> None:
         if kind == "phase":
@@ -777,10 +788,7 @@ class InstallerWindow:
             else:
                 self._set_bar("determinate")
                 self.count_label.configure(text=f"{done}/{total}")
-                try:
-                    self.bar.configure(maximum=max(1, int(total)), value=int(done))
-                except Exception:  # pragma: no cover
-                    pass
+                self.bar.configure(maximum=max(1, int(total)), value=int(done))
         elif kind == "log":
             self._append_detail(str(payload))
         elif kind == "finish":
@@ -798,7 +806,7 @@ class InstallerWindow:
                     text=f"更新失败：{message}" if message else "更新失败", fg=COLOR_FAIL
                 )
                 self.item_label.configure(
-                    text="已回滚到旧版本；详细信息见上方与安装器日志。"
+                    text="处理结果和详细信息见上方与安装器日志。"
                 )
                 self._append_detail("（失败：窗口保持打开，便于截图反馈）")
             self.close_button.configure(state="normal")
@@ -807,9 +815,9 @@ class InstallerWindow:
         if os.environ.get("MP_INSTALLER_HOLD"):
             return
         try:
-            self.root.after(AUTO_CLOSE_MS, self.root.destroy)
-        except Exception:  # pragma: no cover
-            pass
+            self.root.after(AUTO_CLOSE_MS, self._on_close)
+        except _tk_errors() as exc:
+            log.warning("安排自动关闭失败，请手动关闭安装器：%s", exc)
 
     def _pump(self) -> None:
         drained = 0
@@ -823,21 +831,24 @@ class InstallerWindow:
             except Exception as exc:  # UI 出问题也不能让流程"卡在窗口上"
                 log.warning("UI 事件处理失败（%s：%s）", kind, exc)
             drained += 1
-        if not self._done:
+        # finish 事件可先于工作线程退出。继续轮询到任务真正结束，以免遗漏退出请求。
+        finished = self._task is not None and self._task.done()
+        if finished and self._task.exception() is not None:
+            _close_window(self.root)
+            return
+        if not (self._done and finished):
             try:
                 self.root.after(POLL_INTERVAL_MS, self._pump)
-            except Exception:  # pragma: no cover
-                pass
+            except _tk_errors() as exc:
+                log.warning("安装器窗口无法继续轮询，等待后台任务结束：%s", exc)
+                _close_window(self.root)
 
     # -- 生命周期 --------------------------------------------------------- #
     def _on_close(self) -> None:
         if not self._done:
             self._append_detail("安装正在进行，暂不能关闭窗口…")
             return
-        try:
-            self.root.destroy()
-        except Exception:  # pragma: no cover
-            pass
+        _close_window(self.root)
 
     def _on_close_request(self) -> None:
         self._on_close()
@@ -845,31 +856,31 @@ class InstallerWindow:
     def run(self, work: Callable[[Reporter], int]) -> int:
         """在后台线程跑 ``work``，主线程泵 Tk 事件；返回退出码。"""
         reporter = MultiReporter(TkReporter(self.events, self), LoggingReporter())
-        worker = threading.Thread(
-            target=self._worker, args=(work, reporter), name="installer", daemon=True
-        )
-        worker.start()
-        try:
-            self.root.after(POLL_INTERVAL_MS, self._pump)
-            self.root.mainloop()
-        except Exception as exc:  # pragma: no cover - 图形环境异常
-            log.warning("GUI 主循环异常：%s", exc)
-        worker.join(timeout=2.0)
-        return self.exit_code
-
-    def _worker(self, work: Callable[[Reporter], int], reporter: Reporter) -> None:
-        try:
-            code = int(work(reporter))
-            self.exit_code = code
-            if not reporter.finished:
-                reporter.finish(code == 0, "" if code == 0 else f"退出码 {code}")
-        except BaseException as exc:  # 后台线程的异常不会走 sys.excepthook
-            log.error("安装器任务异常：%s\n%s", exc, traceback.format_exc())
-            self.exit_code = 90
+        # Tk 提前退出时仍须等待安装或回滚结束。Future 在主线程原样传递中断。
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="installer") as pool:
+            self._task = pool.submit(_run_task, work, reporter)
             try:
-                reporter.finish(False, str(exc))
-            except Exception:  # pragma: no cover
-                pass
+                self.root.after(POLL_INTERVAL_MS, self._pump)
+                self.root.mainloop()
+            except _tk_errors() as exc:
+                log.warning("GUI 主循环异常：%s", exc)
+                _close_window(self.root)
+            self.exit_code = self._task.result()
+            return self.exit_code
+
+
+def _run_task(work: Callable[[Reporter], int], reporter: Reporter) -> int:
+    """两种界面共享退出码和结果通知，保留 KeyboardInterrupt/SystemExit 的语义。"""
+    try:
+        code = int(work(reporter))
+    except Exception as exc:
+        log.exception("安装器任务异常")
+        if not reporter.finished:
+            reporter.finish(False, str(exc))
+        return 90
+    if not reporter.finished:
+        reporter.finish(code == 0, "" if code == 0 else f"退出码 {code}")
+    return code
 
 
 def run_with_ui(
@@ -880,7 +891,7 @@ def run_with_ui(
     version: str = "",
     cli: bool = False,
 ) -> int:
-    """有 GUI 就用 GUI，没有就控制台（**任何一步失败都降级，不抛异常**）。"""
+    """图形环境不可用或窗口初始化失败时降级为控制台。"""
     reason = "命令行模式（--cli）" if cli else tkinter_unavailable_reason()
     if not reason:
         try:
@@ -891,16 +902,7 @@ def run_with_ui(
         else:
             return window.run(work)
     log.info("使用控制台进度：%s", reason)
-    reporter = MultiReporter(ConsoleReporter(), LoggingReporter())
-    try:
-        code = int(work(reporter))
-    except BaseException as exc:  # 兜底：控制台模式也要给出可读原因
-        log.error("安装器任务异常：%s\n%s", exc, traceback.format_exc())
-        reporter.finish(False, str(exc))
-        return 90
-    if not reporter.finished:
-        reporter.finish(code == 0, "" if code == 0 else f"退出码 {code}")
-    return code
+    return _run_task(work, MultiReporter(ConsoleReporter(), LoggingReporter()))
 
 
 __all__ = [
@@ -939,4 +941,5 @@ __all__ = [
     "show_launch_notice",
     "tkinter_available",
     "tkinter_unavailable_reason",
+    "write_stderr",
 ]

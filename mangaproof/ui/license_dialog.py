@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from mangaproof import APP_NAME, __copyright__, __license__, __version__
-from mangaproof.app_license import LICENSE_FILE, license_text
+from mangaproof.app_license import license_text
 from mangaproof.third_party import ThirdPartyItem, build_third_party_items
 
 

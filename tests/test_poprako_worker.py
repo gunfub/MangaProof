@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 from pathlib import Path
 
+import httpx
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -20,7 +22,7 @@ sys.path.insert(0, str(ROOT))
 
 from mangaproof.poprako.errors import PoprakoNetworkError  # noqa: E402
 from mangaproof.poprako.models import Comic, ImportResult, RemoteIssue  # noqa: E402
-from mangaproof.ui.poprako_worker import ComicsLoadWorker, UploadWorker  # noqa: E402
+from mangaproof.ui.poprako_worker import CallWorker, ComicsLoadWorker, UploadWorker  # noqa: E402
 
 
 @pytest.fixture
@@ -104,11 +106,12 @@ def test_worker_network_error_via_proxy_keeps_generic_hint(qapp):
     ]
 
 
-def test_worker_wraps_unexpected_exception(qapp):
-    client = _Client([], error=RuntimeError("boom"))
+def test_worker_wraps_unexpected_exception(qapp, caplog):
+    client = _Client([], error=RuntimeError("private-secret"))
     _progress, rows, errors = _run(ComicsLoadWorker(client, "w_1", "某漫画"))
     assert rows == []
     assert errors and "内部错误" in errors[0]
+    assert "private-secret" not in errors[0] + caplog.text
 
 
 # ---------------------------------------------------------------- 上传（2026-10-21）
@@ -179,3 +182,194 @@ def test_upload_worker_says_imported_when_readback_fails(qapp):
     assert outcomes == [] and errors == [], "导入成功就不该走整条失败分支"
     assert len(partials) == 1
     assert partials[0].startswith("已导入，但回读校验失败：")
+
+
+def test_upload_worker_redacts_unexpected_readback_errors(qapp, caplog):
+    client = _UploadClient(readback_error=RuntimeError("private-secret"))
+    _, outcomes, errors, partials = _run_upload(UploadWorker(client, "ch_1", {"pages": []}))
+    assert not outcomes and not errors
+    assert partials[0].startswith("已导入，但回读校验失败：")
+    assert "private-secret" not in partials[0] + caplog.text
+
+
+@pytest.mark.parametrize("phase", ["retry", "pages", "stream", "readback"])
+def test_interruption_stops_remaining_requests(qapp, phase):
+    from mangaproof.poprako.client import PAGE_LIMIT, PoprakoClient
+
+    started, resume = threading.Event(), threading.Event()
+    calls, chunks = [], []
+
+    def block():
+        started.set()
+        assert resume.wait(2)
+
+    class Stream(httpx.SyncByteStream):
+        def __iter__(self):
+            for chunk in [b'{"data":', b'{"id":"test"}', b'}']:
+                chunks.append(chunk)
+                if len(chunks) == 1:
+                    block()
+                yield chunk
+
+    def request(req):
+        calls.append(req.url.path)
+        if phase == "stream":
+            return httpx.Response(200, stream=Stream())
+        if len(calls) == 1:
+            block()
+            if phase == "retry":
+                raise httpx.ReadTimeout("test")
+            if phase == "pages":
+                return httpx.Response(200, json={"data": [{}] * PAGE_LIMIT})
+            return httpx.Response(200, json={"data": {"imported_page_count": 0}})
+        return httpx.Response(200, json={"data": []})
+
+    with PoprakoClient(transport=httpx.MockTransport(request), retry_delay=0) as client:
+        if phase == "pages":
+            worker = CallWorker(client.my_teams)
+        elif phase == "stream":
+            worker = CallWorker(client.me)
+        else:
+            worker = UploadWorker(client, "ch_1", {"pages": []})
+        worker.start()
+        try:
+            assert started.wait(1)
+            worker.requestInterruption()
+        finally:
+            resume.set()
+            assert worker.wait(2000)
+        assert len(calls) == 1
+        assert len(chunks) <= 1
+
+
+def test_interruption_wakes_retry_delay(qapp):
+    from mangaproof.poprako.client import PoprakoClient
+
+    calls = []
+    requested = threading.Event()
+
+    def offline(req):
+        calls.append(req.url.path)
+        requested.set()
+        raise httpx.ReadTimeout("offline")
+
+    with PoprakoClient(transport=httpx.MockTransport(offline), retry_delay=1.5) as client:
+        worker = UploadWorker(client, "ch_1", {"pages": []})
+        worker.start()
+        try:
+            assert requested.wait(1)
+            # 首次网络异常返回后进入 1.5 秒的重试等待。
+            assert not worker.wait(50)
+            worker.requestInterruption()
+            assert worker.wait(500)
+        finally:
+            assert worker.wait(5000)
+    assert len(calls) == 1
+
+
+def test_import_timeout_reports_uncertain_result(qapp):
+    from mangaproof.poprako.client import PoprakoClient
+
+    def timeout(req):
+        raise httpx.ReadTimeout("offline")
+
+    with PoprakoClient(transport=httpx.MockTransport(timeout), max_retries=0) as client:
+        _, _, errors, _ = _run_upload(UploadWorker(client, "ch_1", {"pages": []}))
+    assert "无法确认" in errors[0] and "核对" in errors[0] and "安全重试" not in errors[0]
+
+
+@pytest.mark.parametrize("source", ["result", "finished"])
+def test_detaching_from_a_direct_slot_cleans_once_without_deadlock(qapp, source):
+    from PySide6.QtCore import Qt
+
+    worker = CallWorker(lambda: "result")
+    events = []
+
+    def clean():
+        events.append("clean")
+        worker.detach(lambda: events.append("recursive"))
+
+    def detach(*args):
+        events.append(source)
+        worker.detach(clean)
+        worker.detach(lambda: events.append("duplicate"))
+
+    signal = worker.succeeded if source == "result" else worker.finished
+    signal.connect(detach, Qt.ConnectionType.DirectConnection)
+    if source == "result":
+        worker.finished.connect(lambda: events.append("late"), Qt.ConnectionType.DirectConnection)
+    worker.start()
+    assert worker.wait(1000)
+    qapp.processEvents()
+    assert events == [source, "clean"]
+
+
+def test_detach_revokes_queued_results_and_finished(qapp):
+    worker = CallWorker(lambda: "late")
+    received = []
+    worker.succeeded.connect(received.append)
+    worker.finished.connect(lambda: received.append("finished"))
+    worker.start()
+    assert worker.wait(1000)
+    worker.detach(lambda: received.append("clean"))
+    qapp.processEvents()
+    assert received == ["clean"]
+
+
+def test_detach_before_result_survives_qt_destruction_and_cleans_once(qapp):
+    from PySide6.QtCore import QEvent
+
+    started, resume = threading.Event(), threading.Event()
+    events = []
+
+    def delayed():
+        started.set()
+        assert resume.wait(2)
+        return "late"
+
+    worker = CallWorker(delayed)
+    worker.succeeded.connect(events.append)
+    worker.finished.connect(lambda: events.append("finished"))
+    worker.start()
+    try:
+        assert started.wait(1)
+        worker.detach(lambda: events.append("clean"))
+        worker.detach(lambda: events.append("duplicate"))
+        worker.deleteLater()
+        qapp.sendPostedEvents(worker, QEvent.Type.DeferredDelete)
+        assert not events
+    finally:
+        resume.set()
+        assert worker.wait(1000)
+    qapp.processEvents()
+    assert events == ["clean"]
+
+
+def test_progress_slot_can_release_and_wait_for_blocked_request(qapp):
+    from PySide6.QtCore import Qt
+
+    started, resume = threading.Event(), threading.Event()
+    waited = []
+
+    class Client(_UploadClient):
+        def import_issues(self, chapter_id, payload):
+            started.set()
+            assert resume.wait(2)
+            return super().import_issues(chapter_id, payload)
+
+    worker = UploadWorker(Client(), "ch_1", {"pages": []})
+
+    def stop(*args):
+        worker.requestInterruption()
+        resume.set()
+        waited.append(worker.wait(500))
+
+    worker.progress.connect(stop, Qt.ConnectionType.DirectConnection)
+    worker.start()
+    try:
+        assert started.wait(1)
+        qapp.processEvents()
+    finally:
+        resume.set()
+        assert worker.wait(2000)
+    assert waited == [True]

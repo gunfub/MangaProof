@@ -41,7 +41,6 @@ class FilePanel(QWidget):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
-        self._files: List[str] = []  # 相对路径（与任务 files 顺序一致）
         self._statuses: Dict[str, str] = {}
 
         layout = QVBoxLayout(self)
@@ -62,13 +61,11 @@ class FilePanel(QWidget):
 
     def clear(self) -> None:
         """回到「未打开任务」的初始状态（关闭当前任务用）。"""
-        self._files = []
         self._statuses = {}
         self.list_widget.clear()
         self.title_label.setText("PSD 文件")
 
     def set_files(self, files: List[str]) -> None:
-        self._files = list(files)
         self.list_widget.clear()
         for rel in files:
             item = QListWidgetItem(rel)

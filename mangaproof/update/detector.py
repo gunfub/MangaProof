@@ -3,7 +3,7 @@
 
 """平台/架构识别与 MirrorChyan 映射（需求 §9，7 组 endpoint 见 §11.5 规格）。
 
-本模块是**纯标准库**的：只用 :mod:`sys` / :mod:`platform` / :func:`is_android_strict`，
+本模块从运行环境快照读取平台和架构，
 不导入任何平台专有第三方库，也不做网络请求，因此可以随便单测。
 
 判定的两条硬规则：
@@ -11,23 +11,18 @@
 1. **架构取值只认规格表里的字面量**（``x64`` / ``arm64`` / ``aarch64`` / ``x86_64``）。
    MirrorChyan 的响应会把它们归一化后回显（``x64→amd64``、``macos→darwin``、
    ``aarch64→arm64``），**回显值不得用于构造请求**。
-2. **Android 判定必须用** :func:`mangaproof.utils.platform.is_android_strict`
+2. **Android 判定使用** :attr:`mangaproof.utils.platform.PlatformFacts.android`
    （编译期事实，不看环境变量）。p4a 的 Python 上报 ``sys.platform == "linux"``，
    所以 Android 分支必须排在 Linux 之前，否则会把 APK 当成 Linux 桌面版。
 """
 
 from __future__ import annotations
 
-import platform as _platform
-import sys
 from dataclasses import dataclass
 
-from mangaproof.utils.platform import is_android_strict
-
-OS_WINDOWS = "windows"
-OS_LINUX = "linux"
-OS_MACOS = "macos"
-OS_ANDROID = "android"
+from mangaproof.utils.platform import (
+    OS_ANDROID, OS_LINUX, OS_MACOS, OS_WINDOWS, PlatformFacts, current_platform,
+)
 
 #: MirrorChyan 资源标识（rid）：桌面端与 Android 端是**两个**资源（需求 §18（18/65））
 RID_DESKTOP = "MangaProof"
@@ -77,26 +72,9 @@ _TARGETS: tuple[Target, ...] = (
 TARGETS: dict[tuple[str, str], Target] = {(t.os_key, t.arch_key): t for t in _TARGETS}
 
 
-def _machine() -> str:
-    """归一化的 CPU 架构名（小写）。取不到时返回空串。"""
-    try:
-        return (_platform.machine() or "").strip().lower()
-    except Exception:  # pragma: no cover - 极端环境
-        return ""
-
-
-def current_os() -> str:
-    """当前 OS 标识（windows / linux / macos / android）。
-
-    顺序很重要：**Android 必须在 Linux 之前判定**（p4a 的 Python 报 linux）。
-    """
-    if is_android_strict():
-        return OS_ANDROID
-    if sys.platform == "win32":
-        return OS_WINDOWS
-    if sys.platform == "darwin":
-        return OS_MACOS
-    return OS_LINUX
+def current_os(facts: PlatformFacts | None = None) -> str:
+    """当前 OS 标识（windows / linux / macos / android）。"""
+    return (facts or current_platform()).os_key
 
 
 def normalize_arch(machine: str, os_key: str) -> str:
@@ -128,10 +106,11 @@ def normalize_arch(machine: str, os_key: str) -> str:
     return ""
 
 
-def current_target() -> Target | None:
+def current_target(facts: PlatformFacts | None = None) -> Target | None:
     """当前运行环境对应的 :class:`Target`；不支持时返回 ``None``（需求 §9）。"""
-    os_key = current_os()
-    arch_key = normalize_arch(_machine(), os_key)
+    facts = facts or current_platform()
+    os_key = facts.os_key
+    arch_key = normalize_arch(facts.machine, os_key)
     return TARGETS.get((os_key, arch_key))
 
 

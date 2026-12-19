@@ -12,7 +12,7 @@
 - 确认文案必须说明清空哪两个目录，以及"正常更新时它们会被自动清理、
   升级失败时才值得手动清"。
 
-不碰真实临时目录：`platform_dirs.temp_root` 被换成 tmp_path 下的沙箱。
+通过系统临时目录环境变量将测试限制在 tmp_path 下。
 """
 
 from __future__ import annotations
@@ -31,12 +31,9 @@ from mangaproof.update import cache, platform_dirs  # noqa: E402
 
 
 @pytest.fixture
-def sandbox(monkeypatch, tmp_path) -> Path:
-    """把"更新临时目录的根"换到 tmp_path 下（三个平台一致，不写真实 TEMP/CACHE）。"""
-    root = tmp_path / "cache-root"
-    root.mkdir()
-    monkeypatch.setattr(platform_dirs, "temp_root", lambda: root)
-    return root
+def sandbox(isolated_update_cache: Path) -> Path:
+    assert platform_dirs.temp_root() == isolated_update_cache
+    return isolated_update_cache
 
 
 def make_dirs(root: Path, *, with_files: bool = True) -> tuple[Path, Path]:
@@ -51,6 +48,43 @@ def make_dirs(root: Path, *, with_files: bool = True) -> tuple[Path, Path]:
         (backup / "settings.json").write_text("{}", encoding="utf-8")
         (installer / platform_dirs.installer_filename()).write_bytes(b"y" * 512)
     return package, installer
+
+
+@pytest.mark.parametrize(
+    "system, qt_os, expected",
+    [
+        ("win32", "Windows", "windows"), ("darwin", "MacOS", "macos"),
+        ("linux", "Linux", "linux"), ("linux", "Android", "android"),
+    ],
+)
+def test_cache_paths_follow_snapshot_and_leave_other_platform_untouched(
+    separate_update_caches, system, qt_os, expected,
+):
+    from mangaproof.utils.platform import PlatformFacts, use_platform
+    from mangaproof_shared import platform_dirs as standalone
+
+    windows, xdg = separate_update_caches
+    root, other = (windows, xdg) if expected == "windows" else (xdg, windows)
+    host = windows if sys.platform == "win32" else xdg
+    other_dirs = make_dirs(other)
+    with use_platform(PlatformFacts(system, "amd64", qt_os_type=qt_os)):
+        assert standalone.temp_root() == host
+        assert standalone.installer_filename().endswith(".exe") is (sys.platform == "win32")
+        assert platform_dirs.PLATFORM_KEY == expected
+        assert platform_dirs.installer_filename().endswith(".exe") is (expected == "windows")
+        assert platform_dirs.temp_root() == root
+        package = root / "MangaProof-update-package"
+        installer = root / "MangaProof-update-installer"
+        assert [path for _, path in cache.cache_dirs()] == [package, installer]
+        assert not any(root.iterdir())
+        assert platform_dirs.installer_dir() == installer
+        assert platform_dirs.data_backup_dir() == package / "MangaProof-update-data"
+        assert platform_dirs.success_marker_path() == package / "success.marker"
+        assert platform_dirs.state_file_path() == package / "installer-state.json"
+        assert set(platform_dirs.cleanup_temp_dirs()) == {str(package), str(installer)}
+    assert not any(root.iterdir())
+    assert all(any(path.iterdir()) for path in other_dirs)
+    assert platform_dirs.temp_root() == host
 
 
 # --- 主路径 ------------------------------------------------------------------
@@ -105,25 +139,23 @@ def test_cancel_between_dirs_stops_early(sandbox: Path):
 # --- 防护 --------------------------------------------------------------------
 
 
-def test_guard_refuses_paths_outside_the_temp_root(sandbox: Path, tmp_path: Path):
+def test_guard_refuses_paths_outside_the_temp_root(sandbox: Path, tmp_path: Path, monkeypatch):
     """名字或位置不符 → 拒绝删除（只记录），任何文件都不动。"""
     outsider = tmp_path / "important"
-    outsider.mkdir()
-    keep = outsider / "keep.txt"
-    keep.write_text("别删我", encoding="utf-8")
-
-    wrong_name = cache._clear_one("MangaProof-update-package", outsider)
-    assert wrong_name.action == cache.ACTION_SKIPPED
-    assert "不在更新临时目录内" in wrong_name.detail
-    assert keep.is_file()
-
-    # 名字对但不在 root 之下：同样拒绝
+    wrong_name = sandbox / "important"
     nested = sandbox / "sub" / platform_dirs.PACKAGE_DIRNAME
-    nested.mkdir(parents=True)
-    (nested / "keep.txt").write_text("x", encoding="utf-8")
-    result = cache._clear_one(platform_dirs.PACKAGE_DIRNAME, nested)
-    assert result.action == cache.ACTION_SKIPPED
-    assert (nested / "keep.txt").is_file()
+    candidates = [outsider, wrong_name, nested]
+    for path in candidates:
+        path.mkdir(parents=True)
+        (path / "keep.txt").write_text("别删我", encoding="utf-8")
+    monkeypatch.setattr(
+        cache, "cache_dirs", lambda: [(platform_dirs.PACKAGE_DIRNAME, p) for p in candidates],
+    )
+    report = cache.clear_update_cache()
+    assert [item.path for item in report.results] == candidates
+    assert all(item.action == cache.ACTION_SKIPPED for item in report.results)
+    assert all("不在更新临时目录内" in item.detail for item in report.results)
+    assert all((path / "keep.txt").is_file() for path in candidates)
 
 
 def test_guard_never_touches_the_temp_root_itself(sandbox: Path):

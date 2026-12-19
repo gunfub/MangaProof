@@ -16,13 +16,18 @@
 
 from __future__ import annotations
 
+from mangaproof.service_urls import POPRAKO_API_BASE_URL as API_BASE_URL
+
 #: 界面文案里使用的平台名（「同步到 Poprako…」取它拼）
 PLATFORM_NAME = "Poprako"
 
 #: 站点主页（关于/帮助文案用）
 SITE_URL = "https://poprako.com"
 
-#: 生产 API 基址（poprako-web README 明确：生产构建经它访问 poprako-server）
-API_BASE_URL = "https://api.poprako.com/api/v1"
 
-__all__ = ["PLATFORM_NAME", "SITE_URL", "API_BASE_URL"]
+def normalize_base_url(base_url: str) -> str:
+    """请求、令牌绑定和同步目标共用的 API 基址，保留路径及大小写。"""
+    return ((base_url or "").strip() or API_BASE_URL).rstrip("/")
+
+
+__all__ = ["PLATFORM_NAME", "SITE_URL", "API_BASE_URL", "normalize_base_url"]

@@ -25,13 +25,7 @@ from PySide6.QtWidgets import (
 
 from mangaproof.review.issue import Issue
 from mangaproof.review.state import FAILED, PASSED, UNREVIEWED
-from mangaproof.ui.theme import (
-    COLOR_ACCENT,
-    COLOR_FAIL,
-    COLOR_PASS,
-    COLOR_UNREVIEWED,
-    COLOR_WARN,
-)
+from mangaproof.ui.theme import COLOR_ACCENT, COLOR_FAIL, COLOR_PASS
 
 
 class _ElidedLabel(QLabel):
@@ -71,7 +65,6 @@ class IssuePanel(QWidget):
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
         self._issues: List[Issue] = []
-        self._status = UNREVIEWED
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -152,7 +145,6 @@ class IssuePanel(QWidget):
     def clear(self) -> None:
         """回到「未打开任务」的初始状态（关闭当前任务用）。"""
         self._issues = []
-        self._status = UNREVIEWED
         self.layer_name_label.setText("图层：-")
         self.layer_name_label.setToolTip("图层：-")
         self.status_label.setText("状态：○ 未监制")
@@ -163,7 +155,6 @@ class IssuePanel(QWidget):
 
     def set_current(self, layer_name: str, status: str, issues: List[Issue]) -> None:
         self._issues = list(issues)
-        self._status = status
         self.layer_name_label.setText(f"图层：{layer_name}")
         self.layer_name_label.setToolTip(f"图层：{layer_name}")
         status_text = {"unreviewed": "○ 未监制", "passed": "✓ 已通过", "failed": "✗ 未通过"}

@@ -133,19 +133,22 @@ def test_cancel_removes_part_file(tmp_path: Path):
     否则 MockTransport 会一次给完，取消检查只落在开头/结尾，测不到"读到一半取消"。
     """
     body = b"y" * (1024 * 1024)
-    state = {"n": 0}
+    part = tmp_path / f"{FILENAME}.part"
+    written = []
 
-    def cancel() -> bool:
-        state["n"] += 1
-        return state["n"] > 1          # 读到第二块前取消
+    def progress(done, total, speed, phase):
+        if done:
+            written.append(done)
 
     with pytest.raises(DownloadCancelled):
         download_and_verify(
             make_plan(sha256=hashlib.sha256(body).hexdigest(), filesize=len(body)),
-            tmp_path, cancel=cancel, transport=body_transport(body=body),
+            tmp_path, on_progress=progress, cancel=lambda: bool(written),
+            transport=body_transport(body=body),
         )
+    assert written and 0 < written[0] < len(body)
     assert not (tmp_path / FILENAME).exists()
-    assert not (tmp_path / f"{FILENAME}.part").exists()
+    assert not part.exists()
 
 
 def test_cancel_before_start_does_not_write(tmp_path: Path):
@@ -154,6 +157,56 @@ def test_cancel_before_start_does_not_write(tmp_path: Path):
             make_plan(), tmp_path, cancel=lambda: True, transport=body_transport()
         )
     assert list(tmp_path.iterdir()) == []
+
+
+def test_cancel_at_verification_preserves_existing_package(tmp_path: Path):
+    final = tmp_path / FILENAME
+    final.write_bytes(b"old")
+    phases = []
+    with pytest.raises(DownloadCancelled):
+        download_and_verify(
+            make_plan(), tmp_path, transport=body_transport(),
+            on_progress=lambda done, total, speed, phase: phases.append(phase),
+            cancel=lambda: downloader.PHASE_VERIFYING in phases,
+        )
+    assert final.read_bytes() == b"old"
+    assert not (tmp_path / f"{FILENAME}.part").exists()
+
+
+def test_progress_error_removes_part_and_propagates(tmp_path: Path):
+    def fail(done, total, speed, phase):
+        if done:
+            raise RuntimeError("进度发送中断")
+
+    with pytest.raises(RuntimeError, match="进度发送中断"):
+        download_and_verify(make_plan(), tmp_path, transport=body_transport(), on_progress=fail)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("cleanup_denied", [True, False])
+def test_replace_error_survives_cleanup(tmp_path, monkeypatch, cleanup_denied):
+    final = tmp_path / FILENAME
+    part = tmp_path / f"{FILENAME}.part"
+    final.write_bytes(b"old")
+    failure = PermissionError("正式包被占用")
+
+    def replace(path, target):
+        assert path == part and target == final
+        raise failure
+
+    def denied(path, *, missing_ok):
+        assert path == part and missing_ok
+        raise PermissionError("临时文件被占用")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "replace", replace)
+        if cleanup_denied:
+            patch.setattr(Path, "unlink", denied)
+        with pytest.raises(PermissionError) as exc:
+            download_and_verify(make_plan(), tmp_path, transport=body_transport())
+    assert exc.value is failure
+    assert final.read_bytes() == b"old"
+    assert part.exists() == cleanup_denied
 
 
 def test_http_error_becomes_download_error_without_partial_file(tmp_path: Path):

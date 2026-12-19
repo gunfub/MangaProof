@@ -45,6 +45,12 @@ class PoprakoNetworkError(PoprakoError):
         super().__init__("网络请求失败")
         self.via_proxy = bool(via_proxy)
 
+    @property
+    def connection_hint(self) -> str:
+        if self.via_proxy:
+            return "无法连接 api.poprako.com（请检查网络或代理）"
+        return "无法连接 api.poprako.com（当前为直连，可在「代理」页设置代理后重试）"
+
 
 class PoprakoAuthError(PoprakoError):
     """HTTP 401：令牌无效或过期。"""
@@ -77,12 +83,7 @@ class PoprakoHTTPError(PoprakoError):
 def user_message(error: BaseException) -> str:
     """把异常翻译成一句能直接显示给用户的中文（需求 §9.5 的失败矩阵）。"""
     if isinstance(error, PoprakoNetworkError):
-        if error.via_proxy:
-            return ("无法连接 api.poprako.com（请检查网络或代理）；"
-                    "整体替换是幂等的，可安全重试")
-        # 直连失败时给出**可操作**的下一步：这次根本没走代理，去代理页设一个
-        return ("无法连接 api.poprako.com（当前为直连，可在「代理」页设置代理后重试）；"
-                "整体替换是幂等的，可安全重试")
+        return error.connection_hint + "；整体替换是幂等的，可安全重试"
     if isinstance(error, PoprakoAuthError):
         return "登录已失效，请重新登录"
     if isinstance(error, PoprakoForbiddenError):

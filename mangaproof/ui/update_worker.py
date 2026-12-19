@@ -1,113 +1,49 @@
 # SPDX-FileCopyrightText: 2026 gunfub
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""自更新的后台线程（需求 §5：继续采用现有项目的 QThread + Signal 异步方式）。
-
-与 :mod:`mangaproof.ui.report_worker` / :mod:`numbering_worker` 保持**同一套写法**：
-
-- ``QThread`` 子类（不是 moveToThread）；
-- 三个信号：``progress`` / ``succeeded`` / ``failed``；
-- ``request_cancel()`` 置标志，运行体在回调处检查并抛自定义 ``Cancelled``；
-- ``run()`` 内 try/except，异常记 ``log.exception`` 后经 ``failed`` 回传。
-
-与那两个 worker 的唯一差异：``failed`` 传的是**异常对象**而不是字符串。
-原因：更新失败的文案取决于错误类型（CDK 过期 / 限流 / 版本信息异常 / 校验失败…），
-UI 需要拿到 :class:`mangaproof.update.errors.UpdateError` 的子类才能给出正确提示。
-
-网络逻辑全部在 :mod:`mangaproof.update.*`（无 Qt），本模块只做"搬运 + 取消 + 信号"。
-"""
+"""更新线程负责网络、文件操作与取消，UpdateJobs 在主线程处理信号和释放。"""
 
 from __future__ import annotations
 
 import logging
 import threading
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from PySide6.QtCore import QThread, Signal
 
 from mangaproof import __version__
 from mangaproof.update import detector, sources
-from mangaproof.update.downloader import DownloadCancelled, download_and_verify
+from mangaproof.update.downloader import DownloadCancelled, download_package
 from mangaproof.update.errors import UpdateError
 from mangaproof.update.mirrorchyan import check_update, fetch_download_info
-from mangaproof.update.models import CheckResult, DownloadPlan, ReleaseInfo
+from mangaproof.update.models import (
+    CheckOutcome, CheckResult, DownloadedPackage, DownloadPlan, ReleaseInfo,
+)
 from mangaproof.update.version import is_newer
+from mangaproof.utils.platform import current_platform, use_platform
 
 log = logging.getLogger("mangaproof.ui.update_worker")
 
 
-class _Cancelled(Exception):
-    """内部取消信号（不对外暴露，UI 用 KIND_CANCELLED 区分）。"""
-
-
-@dataclass
-class CheckOutcome:
-    """检查更新的结果：要么拿到 :class:`CheckResult`，要么是"当前架构不支持"。"""
-
-    kind: str                      # ok / unsupported
-    result: Optional[CheckResult] = None
-    message: str = ""
-    #: 需求 §33 要显示的"文件 / 大小"。检查响应里没有这些字段（检查不带 CDK），
-    #: 所以 R2/GitHub 渠道额外探一次；探不到就留空，UI 显示"—"，不阻断流程。
-    filename: str = ""
-    filesize: Optional[int] = None
-    size_note: str = ""
-    #: 需要额外告知用户的一条提示（2026-10-20）：典型是 GitHub Token 被拒后
-    #: 回落匿名、或大小探测失败的具体原因。存成一句完整的话，更新页直接显示，
-    #: 不做二次拼接（错误文案本来就已脱敏）。
-    notice: str = ""
-
-
 class _AbortableWorker(QThread):
-    """可以**安全地中断并脱离**的 QThread（更新页三个 worker 的共同基类）。
-
-    为什么需要这层基类（实测故障：下载途中点取消 → 更新窗口消失后主界面卡死
-    一小会然后闪退）：
-
-    1. **取消标志必须线程安全**：``run()`` 在工作线程里读标志，``request_cancel()``
-       在主线程里写。原来写的是裸 ``bool``，GIL 下"没崩"不代表"看得见"
-       —— 工作线程可能长时间读到旧值，取消迟迟不生效（表现为卡一下）。
-    2. **脱离（disown）不能靠 wait() 兜底**：窗口是模态对话框，``exec()`` 返回后
-       主程序若让它析构，作为子对象的 QThread 会触发
-       ``QThread: Destroyed while thread is still running`` —— 这是 Qt 的
-       **致命错误，直接 abort 进程**（闪退）。而网络读一旦阻塞在 socket 上，
-       工作线程可能要等 read 超时（30 秒）才看得到取消标志，等不起。
-       所以：先 ``disconnect()`` 摘掉所有信号（此后不再回写任何 UI，也就不会再
-       触碰即将析构的窗口），再把 QThread 的父子关系解除交给"应用级托管"
-       （见 ``MainWindow._adopt_update_workers``），工作线程在后台自然收尾。
-    """
+    """网络调用可能阻塞到超时，在各操作之间检查线程安全的取消标志。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._cancel_lock = threading.Lock()
-        self._cancel_requested = False
-
-    # -- 取消 --------------------------------------------------------------- #
+        self._cancel = threading.Event()
 
     def request_cancel(self) -> None:
-        """请求取消（线程安全；可重复调用）。"""
-        with self._cancel_lock:
-            self._cancel_requested = True
+        self._cancel.set()
 
     def _cancel_pending(self) -> bool:
-        with self._cancel_lock:
-            return self._cancel_requested
-
-    # -- 脱离 --------------------------------------------------------------- #
+        return self._cancel.is_set()
 
     def disown(self) -> None:
-        """摘掉信号并解除父子关系：让本线程**在窗口析构后**还能安全收尾。
-
-        调用方负责持有引用直到 ``finished``（否则 Python 侧回收包装对象，
-        而 Qt 不允许销毁仍在运行的 QThread）。
-        """
-        try:
-            self.disconnect()
-        except (RuntimeError, TypeError):  # pragma: no cover - 无连接/已断开
-            pass
-        self.setParent(None)
+        """兼容自行托管线程的调用方。解除与旧父对象的连接，保留 finished 通知。"""
+        parent = self.parent()
+        if parent is not None:
+            self.disconnect(parent)
+            self.setParent(None)
 
 
 class UpdateCheckWorker(_AbortableWorker):
@@ -127,6 +63,8 @@ class UpdateCheckWorker(_AbortableWorker):
         parent=None,
     ):
         super().__init__(parent)
+        # QThread 不继承启动线程的上下文。检查和下载须使用同一平台与架构。
+        self._platform = current_platform()
         self._branch = branch
         self._source = source
         self._proxy = proxy
@@ -135,16 +73,18 @@ class UpdateCheckWorker(_AbortableWorker):
         self._github_token = github_token
 
     def run(self) -> None:
+        if self._cancel_pending():
+            return
         try:
-            target = detector.current_target()
+            target = detector.current_target(self._platform)
             if target is None:
                 self.succeeded.emit(
                     CheckOutcome(
                         kind="unsupported",
                         message=(
                             "当前系统架构暂不支持更新\n"
-                            f"（系统 {detector.current_os()}，"
-                            f"架构 {detector._machine() or '未知'}）"
+                            f"（系统 {self._platform.os_key}，"
+                            f"架构 {self._platform.machine or '未知'}）"
                         ),
                     )
                 )
@@ -154,25 +94,33 @@ class UpdateCheckWorker(_AbortableWorker):
             release, current = check_update(
                 target=target, channel=self._branch, current_version=__version__
             )
+            if self._cancel_pending():
+                return
             result = CheckResult(
                 current=_parse_current(current), release=release, branch=self._branch
             )
-            outcome = CheckOutcome(kind="ok", result=result)
             if result.has_update:
-                self._fill_file_and_size(outcome, target)
+                outcome = self._with_file_and_size(result, target)
+            else:
+                outcome = CheckOutcome(kind="ok", result=result)
             log.info(
                 "检查更新完成：当前 %s，目标 %s，有更新=%s",
                 result.current_display, result.latest_display, result.has_update,
             )
-            self.succeeded.emit(outcome)
+            if not self._cancel_pending():
+                self.succeeded.emit(outcome)
         except UpdateError as exc:
             log.warning("检查更新失败：%s", exc)
-            self.failed.emit(exc)
+            if not self._cancel_pending():
+                self.failed.emit(exc)
         except Exception as exc:  # pragma: no cover - 兜底
             log.exception("检查更新出现未预期异常")
-            self.failed.emit(UpdateError(f"检查更新失败：{exc}"))
+            if not self._cancel_pending():
+                self.failed.emit(UpdateError(f"检查更新失败：{exc}"))
 
-    def _fill_file_and_size(self, outcome: CheckOutcome, target) -> None:
+    def _with_file_and_size(
+        self, result: CheckResult, target: detector.Target,
+    ) -> CheckOutcome:
         """补齐需求 §33 的"文件 / 大小"（R2/GitHub 渠道）。
 
         MirrorChyan 渠道**故意不预取**：那需要 CDK，而 CDK 只能用在
@@ -183,38 +131,44 @@ class UpdateCheckWorker(_AbortableWorker):
         与下载阶段的 ``github_plan()`` 是同一个请求 —— token 在两边必须一致，
         否则会出现"检查时显示大小、下载时却 403"的割裂。
         """
-        from mangaproof.update.version import AppVersion
-
-        version = str(outcome.result.release.version)
-        outcome.filename = detector.artifact_name(version, target)
+        version = str(result.release.version)
+        filename = detector.artifact_name(version, target)
         if self._source == "mirrorchyan":
-            outcome.size_note = "大小将在点击「立即更新」后获取"
-            return
+            return CheckOutcome(
+                kind="ok", result=result, filename=filename,
+                size_note="大小将在点击「立即更新」后获取",
+            )
+        filesize = None
+        size_note = notice = ""
         try:
             if self._source == "r2":
                 plan = sources.r2_plan(
                     version=version, target=target, branch=self._branch,
                     proxy=self._proxy, with_sha256=False,
                 )
-                outcome.filesize = sources.probe_size(plan.url, proxy=self._proxy)
+                filesize = sources.probe_size(plan.url, proxy=self._proxy)
             else:
                 plan = sources.github_plan(
                     version=version, target=target, proxy=self._proxy,
                     with_sha256=True, token=self._github_token,
                 )
-                outcome.filesize = plan.filesize
+                filesize = plan.filesize
                 # Token 被拒后回落匿名等提示：这里不显示的话，用户只会看到
                 # "大小获取失败"，分不清是 Token 坏了还是 IP 被限流。
                 if plan.notes:
-                    outcome.notice = "；".join(plan.notes)
+                    notice = "；".join(plan.notes)
         except UpdateError as exc:
             log.info("补齐文件大小失败（可忽略）：%s", exc)
-            outcome.size_note = "大小获取失败，将在下载时显示"
+            size_note = "大小获取失败，将在下载时显示"
             # 探测失败不影响"有没有新版本"的结论，但原因要给用户看
             # （典型：匿名配额用尽 → 提示去填 GitHub Token）。
-            outcome.notice = str(exc)
-        if outcome.filesize is None and not outcome.size_note:
-            outcome.size_note = "大小未知，将在下载时显示"
+            notice = str(exc)
+        if filesize is None and not size_note:
+            size_note = "大小未知，将在下载时显示"
+        return CheckOutcome(
+            kind="ok", result=result, filename=filename, filesize=filesize,
+            size_note=size_note, notice=notice,
+        )
 
 
 class ProxyTestWorker(_AbortableWorker):
@@ -227,12 +181,15 @@ class ProxyTestWorker(_AbortableWorker):
         self._proxy = proxy
 
     def run(self) -> None:
+        if self._cancel_pending():
+            return
         try:
             ok, message = sources.probe_proxy(self._proxy)
         except Exception as exc:  # pragma: no cover - probe_proxy 已兜底
             ok, message = False, f"代理测试失败：{exc}"
         log.info("代理测试结果：%s（%s）", "成功" if ok else "失败", message)
-        self.finished_with.emit(ok, message)
+        if not self._cancel_pending():
+            self.finished_with.emit(ok, message)
 
 
 class CacheClearWorker(_AbortableWorker):
@@ -248,15 +205,22 @@ class CacheClearWorker(_AbortableWorker):
 
     finished_with = Signal(object)      # CacheClearReport
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        # QThread 不继承确认清理时的平台上下文。
+        self._platform = current_platform()
+
     def run(self) -> None:
         from mangaproof.update import cache
 
-        try:
-            report = cache.clear_update_cache(cancel=self._cancel_pending)
-        except Exception as exc:  # pragma: no cover - cache 模块已兜住 OSError
-            log.exception("清理升级缓存出现未预期异常")
-            report = cache.failed_report(str(exc))
-        self.finished_with.emit(report)
+        with use_platform(self._platform):
+            try:
+                report = cache.clear_update_cache(cancel=self._cancel_pending)
+            except Exception as exc:  # pragma: no cover - cache 模块已兜住 OSError
+                log.exception("清理升级缓存出现未预期异常")
+                report = cache.failed_report(str(exc))
+        if not self._cancel_pending():
+            self.finished_with.emit(report)
 
 
 class UpdateDownloadWorker(_AbortableWorker):
@@ -298,6 +262,7 @@ class UpdateDownloadWorker(_AbortableWorker):
         self._release = release
         self._target = target
         self._dest_dir = Path(dest_dir)
+        self.package: DownloadedPackage | None = None
         self._proxy = proxy
         self._speed_limit = speed_limit_mbps
         self._cdk = cdk
@@ -305,14 +270,22 @@ class UpdateDownloadWorker(_AbortableWorker):
         #: （服务端下发的下载地址是签名短链，无需凭证）。
         self._github_token = github_token
 
+    @property
+    def sha256(self) -> str:
+        """兼容订阅 succeeded(Path) 后单独读取摘要的调用方。"""
+        return self.package.sha256 if self.package else ""
+
     def run(self) -> None:
+        self.package = None
         try:
+            self._check_cancel()
             plan = self._build_plan()
+            self._check_cancel()
             # plan.notes 是"下载前就该知道"的提示：先逐条发给界面再开始下载，
             # 这样即使下载随后失败，用户仍能看到（例如）Token 已被拒这件事。
             for note in plan.notes:
                 self.notice.emit(note)
-            path = download_and_verify(
+            package = download_package(
                 plan,
                 self._dest_dir,
                 proxy=self._proxy,
@@ -320,10 +293,15 @@ class UpdateDownloadWorker(_AbortableWorker):
                 on_progress=self._on_progress,
                 cancel=self._cancel_pending,
             )
-            self.succeeded.emit(path)
+            # 改名完成即下载成功。沿用 succeeded(Path)，复用临时文件上的摘要。
+            self.package = package
+            self.succeeded.emit(package.path)
         except DownloadCancelled:
             log.info("下载被用户取消")
             self.failed.emit(DownloadCancelled())
+        except OSError as exc:
+            log.warning("更新包文件操作失败：%s", exc)
+            self.failed.emit(UpdateError(f"更新包文件操作失败：{exc}"))
         except UpdateError as exc:
             log.warning("下载失败：%s", exc)
             self.failed.emit(exc)
@@ -339,6 +317,14 @@ class UpdateDownloadWorker(_AbortableWorker):
             fresh = fetch_download_info(
                 target=self._target, channel=self._branch, cdk=self._cdk
             )
+            self._check_cancel()
+            # 初检后发布者可能撤回更新。按刷新后的版本复核 §3/§4，再接触本地包。
+            current = _parse_current(__version__)
+            if not is_newer(fresh.version, current):
+                raise UpdateError(
+                    f"MirrorChyan 返回的版本 {fresh.version.display()} "
+                    f"不高于当前版本 {current.display()}，已停止下载。请重新检查更新。"
+                )
             return sources.mirrorchyan_plan(release=fresh, target=self._target)
         return sources.build_plan(
             source=self._source,
@@ -352,7 +338,10 @@ class UpdateDownloadWorker(_AbortableWorker):
     def _on_progress(
         self, done: int, total: int | None, speed: float | None, phase: str
     ) -> None:
+        self._check_cancel()
         self.progress.emit(done, total, speed, phase)
+
+    def _check_cancel(self) -> None:
         if self._cancel_pending():
             raise DownloadCancelled()
 

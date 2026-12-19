@@ -28,8 +28,9 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from mangaproof.update import platform_dirs
+from mangaproof.update import platform, platform_dirs
 from mangaproof.update.errors import InstallerError
+from mangaproof.utils.platform import OS_LINUX, OS_MACOS, PlatformFacts, current_platform
 
 log = logging.getLogger("mangaproof.update.installer")
 
@@ -45,6 +46,7 @@ class InstallerInvocation:
     success_marker: Path
     data_backup: Path
     status_file: Path
+    facts: PlatformFacts | None = None  # 保留准备时的平台，兼容直接构造的调用方
 
     def command_line(self) -> str:
         return " ".join([str(self.exe), *self.args])
@@ -76,8 +78,10 @@ def _copy_installer(source: Path, target: Path, *, attempts: int = 5) -> None:
 
 def find_installer() -> Path:
     """在**安装目录**里找安装器（与主程序可执行文件同级）。"""
-    module = _platform()
-    base = module.install_dir()
+    return _find_installer(platform.current().install_dir())
+
+
+def _find_installer(base: Path) -> Path:
     name = platform_dirs.installer_filename()
     candidate = base / name
     if candidate.is_file():
@@ -108,8 +112,12 @@ def prepare_invocation(
 
     不做任何破坏性操作：只复制、只组装命令行。
     """
-    module = _platform()
-    source = find_installer()
+    facts = current_platform()
+    if facts.android:
+        raise InstallerError("Android 由系统安装 APK，不使用独立安装器。")
+    module = platform.current(facts)
+    install_dir = module.install_dir()
+    source = _find_installer(install_dir)
 
     target_dir = platform_dirs.installer_dir()
     target = target_dir / source.name
@@ -117,7 +125,7 @@ def prepare_invocation(
 
     if not target.is_file():
         raise InstallerError(f"安装器复制后不存在：{target}")
-    if module.__name__.endswith(("linux", "macos")):
+    if facts.os_key in (OS_LINUX, OS_MACOS):
         # 需求 §41：Linux/macOS 启动前确认可执行，必要时 chmod +x
         try:
             if not target.stat().st_mode & 0o111:
@@ -129,7 +137,6 @@ def prepare_invocation(
     marker = platform_dirs.success_marker_path()
     backup = platform_dirs.data_backup_dir()
     status_file = platform_dirs.state_file_path()
-    install_dir = module.install_dir()
 
     args = [
         "--install-dir", str(install_dir),
@@ -140,7 +147,7 @@ def prepare_invocation(
         "--sha256", str(sha256 or ""),
         "--token", token,
         "--status-file", str(status_file),
-        "--platform", platform_dirs.PLATFORM_KEY,
+        "--platform", facts.os_key,
     ]
     if parent_pid:
         args += ["--parent-pid", str(parent_pid)]
@@ -152,7 +159,7 @@ def prepare_invocation(
     )
     return InstallerInvocation(
         exe=target, args=args, token=token, elevate=elevate,
-        success_marker=marker, data_backup=backup, status_file=status_file,
+        success_marker=marker, data_backup=backup, status_file=status_file, facts=facts,
     )
 
 
@@ -162,7 +169,7 @@ def launch(invocation: InstallerInvocation) -> int:
     失败时抛 :class:`InstallerError` —— 调用方必须**保持主程序运行**并提示用户，
     绝不能"以为启动了"就把自己关掉。
     """
-    module = _platform()
+    module = platform.current(invocation.facts)
     try:
         pid = module.launch_installer(
             invocation.exe, invocation.args, elevate=invocation.elevate
@@ -219,12 +226,6 @@ def read_success_marker() -> dict | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def _platform():
-    from mangaproof.update import platform as platform_pkg
-
-    return platform_pkg.current()
 
 
 __all__ = [

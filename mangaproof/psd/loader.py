@@ -12,21 +12,12 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import List, Optional
+from typing import List
 
 from mangaproof.utils import hashing as _hashing
 from mangaproof.utils.natural_sort import natural_sorted
 
 log = logging.getLogger("mangaproof.psd.loader")
-
-# 应用解码加速补丁（Cython 扩展可用时替换 psd-tools 的纯 Python 热点，
-# 不可用时自动回退；幂等）。必须在任何 psd-tools 解码发生前执行。
-try:
-    from mangaproof import psd_accel
-
-    psd_accel.patch_psd_tools()
-except Exception:  # pragma: no cover
-    log.warning("psd 解码加速补丁异常，继续使用原实现", exc_info=True)
 
 SUPPORTED_SUFFIXES = (".psd", ".psb")
 
@@ -63,19 +54,27 @@ def file_size(path: Path) -> int:
 def file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
     """流式计算完整 SHA-256（避免一次性读入内存）。
 
-    实现位于 :mod:`mangaproof.utils.hashing`（零依赖）。自更新安装器是
-    PyInstaller onefile 的**独立程序**（需求 §43），也要做同一种校验，但不能经由
-    本模块导入 —— 那会把 psd_tools / numpy / Pillow 拖进安装器。这里保留同名转发，
-    既让既有调用方（``review/persistence.py`` 用的 ``loader.file_sha256``）不变，
-    也保证全项目只有一份实现。
+    保留此入口兼容已有调用方。任务持久化与独立安装器共用
+    :mod:`mangaproof_shared.hashing`，避免为校验文件而加载 PSD 解码依赖。
     """
     return _hashing.file_sha256(path, chunk_size)
+
+
+def ensure_decoder() -> None:
+    """仅在使用 psd-tools 解码时初始化可选加速，扫描和哈希无需此依赖。"""
+    try:
+        from mangaproof import psd_accel
+
+        psd_accel.patch_psd_tools()
+    except (ImportError, OSError, RuntimeError):
+        log.warning("无法启用 PSD 解码加速，继续使用原实现", exc_info=True)
 
 
 def open_psd_tools(path: Path):
     """用 psd-tools 打开 PSD（惰性解析），失败抛 PSDReadError。"""
     from psd_tools import PSDImage
 
+    ensure_decoder()
     try:
         return PSDImage.open(path)
     except Exception as exc:
@@ -89,6 +88,7 @@ def get_merged_pil(psd):
     若 PSD 不含 merged image，抛 NoCompositeError。
     绝不调用 psd.composite() 重新合成（需求 §2.3）。
     """
+    ensure_decoder()
     try:
         img = psd.topil()
     except Exception as exc:

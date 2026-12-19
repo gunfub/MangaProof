@@ -45,7 +45,7 @@ from mangaproof.config.settings import (
     preload_window_offsets,
     reconcile_android_memory_policy,
 )
-from mangaproof.ui.task_loader import _window_set
+from mangaproof.preload import page_window
 from mangaproof.utils.platform import is_android_strict
 
 _ON_ANDROID = is_android_strict()
@@ -180,8 +180,12 @@ def test_reconcile_uses_managers_own_path(monkeypatch, tmp_path):
     assert reconcile_android_memory_policy(manager) is None
     assert not path.exists(), "首次运行不该凭空创建 settings.json（会让提醒条立刻收起）"
 
-    # 文件存在且档位不对 → 纠正，且落在同一个路径
     manager.save()
+    assert json.loads(path.read_text(encoding="utf-8"))["memory_policy"] == "aggressive"
+    assert reconcile_android_memory_policy(manager) is None
+
+    # 模拟旧版留下的桌面档位，纠正时应落在同一个路径。
+    _write(path, {"settings_version": 1, "memory_policy": "balanced"})
     manager.settings.memory_policy = "relaxed"
     assert reconcile_android_memory_policy(manager) == "aggressive"
     assert json.loads(path.read_text(encoding="utf-8"))["memory_policy"] == "aggressive"
@@ -203,14 +207,14 @@ def test_dialog_disables_combo_on_android(qapp, monkeypatch):
     _as_android(monkeypatch)
     dialog = _dialog(Settings(memory_policy="aggressive"))
     try:
-        combo = dialog.memory_policy_combo
+        combo = dialog.pages["task"].memory_policy_combo
         assert combo.isEnabled() is False, "Android 上不允许改档位"
         assert combo.currentData() == ANDROID_MEMORY_POLICY
         assert combo.itemText(combo.currentIndex()).startswith("激进")
         assert "固定" in combo.toolTip(), "要说明为什么不能改"
 
         # 「恢复默认」复位到平台默认（激进），不能把灰控件显示成「平衡」
-        dialog._reset_defaults()
+        dialog.reset_btn.click()
         assert combo.currentData() == ANDROID_MEMORY_POLICY
 
         # 即使控件被绕过（例如直接改下拉），写回设置的值仍是激进
@@ -227,11 +231,11 @@ def test_dialog_keeps_three_choices_on_desktop(qapp, monkeypatch):
     _as_desktop(monkeypatch)
     dialog = _dialog(Settings(memory_policy="relaxed"))
     try:
-        combo = dialog.memory_policy_combo
+        combo = dialog.pages["task"].memory_policy_combo
         assert combo.isEnabled() is True
         assert combo.count() == 3, "桌面三档不变"
         assert combo.currentData() == "relaxed"
-        dialog._reset_defaults()
+        dialog.reset_btn.click()
         assert combo.currentData() == DEFAULT_MEMORY_POLICY
     finally:
         dialog.deleteLater()
@@ -266,8 +270,8 @@ def _task(rels, current):
 
 
 def _pages(n, current, offsets):
-    return {r for r in _window_set(_task([f"p{i:02d}.psd" for i in range(n)], current),
-                                   offsets=offsets)}
+    task = _task([f"p{i:02d}.psd" for i in range(n)], current)
+    return set(page_window(task, offsets))
 
 
 def test_window_offsets_by_platform(monkeypatch):
@@ -318,9 +322,8 @@ def test_window_short_book(offsets):
 def test_window_current_invalid_falls_back_first_page():
     """当前页无效 → 退化到第一页 + 邻域（Android 下即前两页，与桌面不同）。"""
     rels = ["a.psd", "b.psd", "c.psd", "d.psd"]
-    android = _window_set(_task(rels, "missing.psd"),
-                          offsets=PRELOAD_WINDOW_OFFSETS_ANDROID)
+    task = _task(rels, "missing.psd")
+    android = set(page_window(task, PRELOAD_WINDOW_OFFSETS_ANDROID))
     assert android == {"a.psd", "b.psd"}
-    desktop = _window_set(_task(rels, "missing.psd"),
-                          offsets=PRELOAD_WINDOW_OFFSETS_DESKTOP)
+    desktop = set(page_window(task, PRELOAD_WINDOW_OFFSETS_DESKTOP))
     assert desktop == set(rels), "桌面：第一页 + 后 3 覆盖全部"

@@ -27,19 +27,17 @@ from __future__ import annotations
 import logging
 from typing import Optional, Tuple
 
-import numpy as np
-
-from mangaproof.psd.layer_model import LayerInfo, compute_visual_bounds
+from mangaproof.position_modes import (
+    POSITION_FAST,
+    POSITION_MODES as POSITION_MODES,
+    POSITION_VISUAL,
+)
+from mangaproof.psd.layer_model import LayerInfo
 
 log = logging.getLogger("mangaproof.camera.centering")
 
 # 自动框选：在视觉边界（画布上的蓝色虚线框）基础上，上下左右各外扩的像素数。
 AUTO_BOX_MARGIN = 5.0
-
-# 定位依据（设置项「图层定位依据」的两个取值）
-POSITION_VISUAL = "visual"    # 视觉内容包围盒（解像素，精准）
-POSITION_FAST = "fast"        # PSD 图层原始框（零像素解析，快）
-POSITION_MODES: Tuple[str, ...] = (POSITION_VISUAL, POSITION_FAST)
 
 
 def layer_visual_bounds(info: LayerInfo, alpha_threshold: float = 0.0) -> Optional[Tuple[int, int, int, int]]:

@@ -8,16 +8,20 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from PIL import Image
+from psd_tools import PSDImage
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtCore import QEvent
+from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog, QPushButton
 
 import mangaproof.ui.main_window as mw
 from mangaproof.config.settings import SettingsManager
@@ -25,15 +29,17 @@ from mangaproof.review import persistence
 from mangaproof.review.state import FAILED, PASSED
 from mangaproof.ui.main_window import MainWindow
 from mangaproof.ui.recovery_dialog import MismatchRecoveryDialog
+from mangaproof.utils import hashing
 
 app = QApplication.instance() or QApplication([])
 
 
 def _copy_psds(dst: Path) -> Path:
-    """恢复流程测试不依赖真实 PSD 解析：使用小文件，避免加载大 PSD 的内存开销。"""
+    """用小尺寸零图层 PSD 走完整解析，不依赖损坏文件也能打开任务。"""
     dst.mkdir(parents=True, exist_ok=True)
-    (dst / "001.psd").write_bytes(b"fake-psd-001" * 8)
-    (dst / "002.psd").write_bytes(b"fake-psd-002" * 8)
+    for index in (1, 2):
+        image = Image.new("RGBA", (32, 32), (index * 50, 80, 120, 255))
+        PSDImage.frompil(image).save(dst / f"{index:03}.psd")
     return dst
 
 
@@ -85,14 +91,15 @@ def _wait_until(cond, timeout_s: float = 60.0) -> None:
 
 
 def _wait_for_task(window: MainWindow) -> None:
-    _wait_until(
-        lambda: window._loader is None
-        and window.task is not None
-    )
+    _wait_until(lambda: window.action_open_folder.isEnabled() and window.task is not None)
 
 
 def _wait_idle(window: MainWindow) -> None:
-    _wait_until(lambda: window._loader is None and window._load_dialog is None)
+    _wait_until(window.action_open_folder.isEnabled)
+    assert not any(
+        d.isVisible() and d.windowTitle() in ("打开任务", "恢复任务")
+        for d in window.findChildren(QProgressDialog)
+    )
 
 
 def _close_window(window: MainWindow) -> None:
@@ -127,13 +134,18 @@ def _fake_dialog_class(chosen_action: str, calls: list):
     return FakeDialog
 
 
+def _click_button(dialog, label):
+    next(b for b in dialog.findChildren(QPushButton) if b.text() == label).click()
+    return 1
+
+
 def test_switch_off_keeps_old_mismatch_flow(tmp_path):
     folder, _task = _folder_task(tmp_path)
     _make_mismatch(folder)
     window = _window(tmp_path, experimental=False)
     try:
         with patch.object(
-            window, "_ask_discard_or_reselect", return_value=False
+            QMessageBox, "exec", return_value=QMessageBox.StandardButton.Cancel
         ) as old_dialog, patch.object(
             mw, "MismatchRecoveryDialog", side_effect=AssertionError("不应使用新弹窗")
         ), patch.object(
@@ -143,6 +155,99 @@ def test_switch_off_keeps_old_mismatch_flow(tmp_path):
             _wait_idle(window)
         assert old_dialog.call_count == 1
         assert window.task is None
+    finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("experimental", [False, True])
+def test_hash_read_error_offers_verification_prompt_and_cancel_keeps_progress(tmp_path, experimental):
+    folder, _ = _folder_task(tmp_path)
+    progress = persistence.progress_path_for_folder(folder)
+    before = progress.read_bytes()
+    window = _window(tmp_path, experimental=experimental)
+    legacy, details = [], []
+
+    def cancel(dialog):
+        legacy.append((dialog.windowTitle(), dialog.text()))
+        return _click_button(dialog, "取消")
+
+    try:
+        with patch.object(hashing, "file_sha256", side_effect=OSError("权限不足")), patch.object(
+            QMessageBox, "exec", cancel
+        ), patch.object(QMessageBox, "critical") as fatal, patch.object(
+            mw, "MismatchRecoveryDialog", _fake_dialog_class("cancel", details)
+        ):
+            window.open_folder(folder)
+            _wait_idle(window)
+        fatal.assert_not_called()
+        reason = "无法读取 001.psd：权限不足"
+        if experimental:
+            assert not legacy and len(details) == 1 and details[0]["reason"] == reason
+            assert [(f.relative_path, f.kind) for f in details[0]["failures"]] == [
+                ("001.psd", persistence.FAILURE_UNREADABLE),
+                ("002.psd", persistence.FAILURE_UNREADABLE),
+            ]
+        else:
+            assert not details and len(legacy) == 1
+            assert legacy[0][0] == "进度文件验证失败" and reason in legacy[0][1]
+        assert window.task is None and not window.recent_manager.paths
+        assert progress.read_bytes() == before
+        assert not list(folder.glob(".mangaproof.json.bak-*"))
+    finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("prompt", ["legacy", "experimental", "corrupt"])
+@pytest.mark.parametrize("action", ["nested_open", "reselect", "close"])
+def test_load_question_keeps_its_target_and_allows_explicit_reselection(tmp_path, prompt, action):
+    folder, _ = _folder_task(tmp_path)
+    _make_mismatch(folder)
+    progress = persistence.progress_path_for_folder(folder)
+    if prompt == "corrupt":
+        progress.write_text("{broken", encoding="utf-8")
+    before = progress.read_bytes()
+    other, other_task = _folder_task(tmp_path, "other")
+    window = _window(tmp_path, experimental=prompt == "experimental")
+    attempts = []
+
+    def answer(dialog):
+        attempts.append(dialog.windowTitle())
+        if action == "nested_open":
+            # 弹窗内允许事件循环把另一次加载一直处理到结束。
+            window.open_folder(other)
+            _wait_until(window.action_open_folder.isEnabled)
+        elif action == "close":
+            window.close()
+        if action == "reselect":
+            label = "重新选择"
+        elif prompt == "corrupt":
+            label = "备份后新建任务"
+        else:
+            label = "放弃进度，新建任务"
+        return _click_button(dialog, label)
+
+    try:
+        with patch.object(QMessageBox, "exec", answer), patch.object(
+            MismatchRecoveryDialog, "exec", answer
+        ), patch.object(mw.picker, "pick_folder", return_value=str(other)) as picker:
+            window.open_folder(folder)
+            _wait_idle(window)
+        assert len(attempts) == 1 and picker.call_count == int(action == "reselect")
+        assert not list(other.glob(".mangaproof.json.bak-*"))
+        if action == "nested_open":
+            assert window.recent_manager.paths == [str(folder)]
+            assert window.progress_file_path() == progress
+            backup, = folder.glob(".mangaproof.json.bak-*")
+            assert backup.read_bytes() == before
+        else:
+            assert progress.read_bytes() == before
+            assert not list(folder.glob(".mangaproof.json.bak-*"))
+            if action == "reselect":
+                assert window.task.task_id == other_task.task_id
+                assert window.recent_manager.paths == [str(other)]
+            else:
+                assert not window.isVisible() and window.task is None
+                assert not window.recent_manager.paths
     finally:
         _close_window(window)
 
@@ -197,7 +302,7 @@ def test_ignore_differences_flow_rebind_update_source_and_summary(tmp_path):
         with patch.object(
             mw, "MismatchRecoveryDialog", _fake_dialog_class("ignore_differences", calls)
         ), patch.object(
-            window, "_strong_rebind_warning", return_value=True
+            QMessageBox, "exec", return_value=QMessageBox.StandardButton.Yes
         ) as rebind, patch.object(
             QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok
         ) as warn:
@@ -236,17 +341,23 @@ def test_corrupt_progress_file_offers_three_options_without_experimental(tmp_pat
     progress.write_text("{broken", encoding="utf-8")
     window = _window(tmp_path, experimental=True)
     calls = []
+    prompts = []
+
+    def ask(box):
+        prompts.append(box.windowTitle())
+        return _click_button(box, "备份后新建任务")
+
     try:
         with patch.object(
-            window, "_ask_task_file_error_action", return_value="backup_new"
-        ) as ask, patch.object(
+            QMessageBox, "exec", ask
+        ), patch.object(
             mw, "MismatchRecoveryDialog", _fake_dialog_class("cancel", calls)
         ), patch.object(
             QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok
         ):
             window.open_folder(folder)
             _wait_for_task(window)
-        assert ask.call_count == 1
+        assert prompts == ["进度文件读取失败"]
         assert calls == [], "损坏进度文件不应出现实验性恢复选项"
         assert [r.relative_path for r in window.task.files] == [
             "001.psd", "002.psd"
@@ -267,7 +378,7 @@ def test_corrupt_progress_file_backup_failure_aborts(tmp_path):
     window = _window(tmp_path, experimental=False)
     try:
         with patch.object(
-            window, "_ask_task_file_error_action", return_value="backup_new"
+            QMessageBox, "exec", lambda box: _click_button(box, "备份后新建任务")
         ), patch.object(
             mw, "backup_progress_file", side_effect=OSError("磁盘只读")
         ), patch.object(
@@ -294,7 +405,7 @@ def test_backup_failure_aborts_existing_abandon_action(tmp_path):
     window = _window(tmp_path, experimental=False)
     try:
         with patch.object(
-            window, "_ask_discard_or_reselect", return_value=True
+            QMessageBox, "exec", lambda box: _click_button(box, "放弃进度，新建任务")
         ), patch.object(
             mw, "backup_progress_file", side_effect=OSError("无权限")
         ), patch.object(
@@ -330,7 +441,7 @@ def test_recovery_read_error_aborts_without_changing_progress(tmp_path):
             QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok
         ) as warn:
             window.open_folder(folder)
-            _wait_until(lambda: window._loader is None)
+            _wait_idle(window)
             app.processEvents()
         assert window.task is None
         assert progress.read_bytes() == before
@@ -340,4 +451,58 @@ def test_recovery_read_error_aborts_without_changing_progress(tmp_path):
         )
         assert list(folder.glob(".mangaproof.json.bak-*"))
     finally:
+        _close_window(window)
+
+
+@pytest.mark.parametrize("action", ["close", "cancel"])
+def test_close_between_recovery_result_and_thread_exit(tmp_path, action):
+    """重建已产出结果但线程还没退出。关窗和取消都应阻止写回，且只回收一次。"""
+    folder, _ = _folder_task(tmp_path)
+    _make_mismatch(folder)
+    progress = persistence.progress_path_for_folder(folder)
+    before = progress.read_bytes()
+    ready = threading.Event()
+    release = threading.Event()
+    destroyed = []
+
+    class PausedRecovery(mw.TaskRecoveryWorker):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.destroyed.connect(lambda: destroyed.append(True))
+
+        def run(self):
+            super().run()
+            ready.set()
+            release.wait(30)
+
+        def request_cancel(self):
+            super().request_cancel()
+            release.set()
+
+    window = _window(tmp_path, experimental=True)
+    try:
+        with patch.object(
+            mw, "MismatchRecoveryDialog", _fake_dialog_class("clear_failed", [])
+        ), patch.object(mw, "TaskRecoveryWorker", PausedRecovery), patch.object(
+            QMessageBox, "warning"
+        ) as warning:
+            window.open_folder(folder)
+            _wait_until(ready.is_set)
+            app.processEvents()  # 让 succeeded 有机会先于 finished 到达
+            assert window.task is None and not window.action_open_folder.isEnabled()
+            if action == "close":
+                assert window.close()
+            else:
+                dialog = next(d for d in window.findChildren(QProgressDialog) if d.isVisible())
+                next(b for b in dialog.findChildren(QPushButton) if b.text() == "取消").click()
+                _wait_idle(window)
+                assert window.isVisible() and "已取消打开" in window.statusBar().currentMessage()
+            app.processEvents()
+            app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+            warning.assert_not_called()
+        assert release.is_set() and destroyed == [True]
+        assert progress.read_bytes() == before
+        assert window.task is None and not window.recent_manager.paths
+    finally:
+        release.set()
         _close_window(window)

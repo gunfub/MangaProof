@@ -11,8 +11,8 @@
 只要看到 ``.old`` 残留就**优先恢复到旧版本状态**：
 
 - 有 ``.old``、没有安装目录 → 直接改名回去；
-- 两者都在 → 用**成功标记的 token+version** 判断上次是否真的成功：
-  成功则清理残留 ``.old``；否则删掉可疑的新版本、把 ``.old`` 改回原名。
+- 两者都在 → 读取对应安装目录的上次状态，必要时用上次 token 和版本复核标记：
+  成功则清理残留，明确中断才恢复旧版。两份都在但证据不足时保留现场。
 
 Windows 上"删除正在运行的 exe"会失败（§5.1：运行中的 exe 可改名、不能删除），
 因此 :func:`remove_tree` 会重试，并支持 ``MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT)``
@@ -24,12 +24,17 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from updater import OLD_SUFFIX
+from mangaproof_shared.update_recovery import (
+    InstallOutcome, matches_replacement, previous_install_outcome,
+)
+
+from updater import OLD_SUFFIX, archive
 from updater import backup as backup_mod
 from updater import state as state_mod
 
@@ -188,8 +193,15 @@ def rollback(
     old = Path(state.old_dir) if state.old_dir else old_dir_for(install)
     actions: list[str] = []
 
-    if not state.renamed_old and not old.exists():
+    if not old.is_dir():
+        if state.renamed_old:
+            raise RollbackError(f"找不到旧版本目录 {old}，保留现有安装目录 {install}")
         return RollbackResult(False, "未发生替换，安装目录未被修改", actions)
+
+    if state.session and not matches_replacement(
+        install, state.to_dict(), allow_missing_install=True,
+    ):
+        raise RollbackError(f"无法核对本次替换的目录，已保留 {install} 和 {old}")
 
     # 1) 删除新版本（可能是半截的解压结果）
     if install.exists() or install.is_symlink():
@@ -200,12 +212,11 @@ def rollback(
         if not remove_tree(
             install, retries=retries, delay=retry_delay, sleep=sleep
         ):
-            # 删不掉就先挪走：绝不能让它挡住旧版本恢复（§63 的硬要求）
-            parked = install.with_name(install.name + ".new-failed")
+            # 删不掉就先挪走。不能为腾地方而覆盖早先的失败副本或其他用户文件。
             try:
-                remove_tree(parked, retries=1, delay=retry_delay, sleep=sleep)
+                parked = Path(tempfile.mkdtemp(prefix=".mp-", dir=install.parent)) / install.name
                 replace_path(install, parked, retries=retries, delay=retry_delay, sleep=sleep)
-                actions.append(f"{install.name} → {parked.name}（删除失败，已挪走）")
+                actions.append(f"{install.name} → {parked}（删除失败，已挪走）")
                 log.warning("新版本目录删除失败，已改名为 %s", parked)
             except OSError as exc:
                 raise RollbackError(
@@ -252,6 +263,8 @@ def recover_interrupted(
     sleep: Callable[[float], None] = time.sleep,
     retries: int = 5,
     retry_delay: float = 0.2,
+    outcome: InstallOutcome | None = None,
+    remove_old: Callable[..., bool] = remove_tree,
 ) -> RecoveryResult:
     """§64：下一次启动时检查 ``.old`` 等残留，优先恢复到旧版本状态。"""
     install = Path(state.install_dir)
@@ -265,7 +278,10 @@ def recover_interrupted(
             )
         return RecoveryResult("none", "没有发现未完成的更新残留", actions)
 
-    if not install.exists():
+    if not old.is_dir() or old.is_symlink():
+        raise RollbackError(f"旧版本备份不是有效的目录：{old}")
+
+    if not install.exists() and not install.is_symlink():
         replace_path(old, install, retries=retries, delay=retry_delay, sleep=sleep)
         actions.append(f"{old.name} → {install.name}")
         return RecoveryResult(
@@ -274,20 +290,37 @@ def recover_interrupted(
             actions,
         )
 
-    # 安装目录与 .old 同时存在：用成功标记判断上次到底成没成功
-    marker_ok = False
-    if state.success_marker and state.token:
-        check = state_mod.check_marker(
-            Path(state.success_marker), state.token, state.version
+    if outcome is None:
+        # 独立调用时 state 就是上次记录，跨会话调用由安装器提前判读。
+        outcome = previous_install_outcome(
+            state.to_dict(), install_dir=install, platform=state.platform,
+            status_file=Path(state.status_file), marker=Path(state.success_marker),
         )
-        marker_ok = check.valid
-    if marker_ok:
-        if remove_tree(old, retries=retries, delay=retry_delay, sleep=sleep):
-            actions.append(f"清理残留：{old.name}")
+    if outcome is InstallOutcome.COMMITTED:
+        if not install.is_dir() or install.is_symlink():
+            raise RollbackError(f"安装目录异常，保留旧版本备份：{old}")
+        if state.platform in archive.PLATFORMS and not archive.find_main_executable(
+            install, state.platform
+        ):
+            raise RollbackError(f"安装目录缺少主程序，保留旧版本备份：{old}")
+        removed = remove_old(old, retries=retries, delay=retry_delay, sleep=sleep)
+        if not removed or old.exists() or old.is_symlink():
+            # Windows 登记重启删除会返回 True，仍不可让本次安装覆盖残留目录。
+            raise RollbackError(f"上次更新已成功，旧版本目录仍无法清理：{old}")
+        actions.append(f"清理残留：{old.name}")
         return RecoveryResult(
-            "cleaned-old", f"上次更新已成功（成功标记校验通过），已清理 {old.name}", actions
+            "cleaned-old", f"上次更新已成功，已清理 {old.name}", actions
         )
 
+    if state.platform in archive.PLATFORMS and not archive.find_main_executable(
+        old, state.platform
+    ):
+        raise RollbackError(f"旧版本备份缺少主程序，保留当前安装目录：{install}")
+    if outcome is InstallOutcome.UNKNOWN:
+        raise RollbackError(
+            f"无法确认上次更新结果，已保留 {install} 和 {old}。"
+            "请备份用户数据并核对两份程序的完整性。"
+        )
     if on_item is not None:
         on_item(install.name)
     if on_progress is not None:
@@ -300,15 +333,8 @@ def recover_interrupted(
     replace_path(old, install, retries=retries, delay=retry_delay, sleep=sleep)
     actions.append(f"{old.name} → {install.name}")
 
-    backup_dir = Path(state.data_backup) if state.data_backup else None
-    if backup_dir is not None and backup_dir.is_dir():
-        try:
-            backup_mod.restore_user_data(
-                backup_dir, install, on_item=on_item, on_progress=on_progress
-            )
-            actions.append("恢复用户数据")
-        except backup_mod.BackupError as exc:
-            log.warning("恢复用户数据失败（旧目录内的数据未被改动过）：%s", exc)
+    # 旧目录一直保有原始用户数据。跨会话恢复时 state 来自下一次调用，
+    # 其中的备份路径可能残留更早的快照，不能把它覆盖到刚还原的旧目录中。
     return RecoveryResult(
         "restored",
         f"上次更新未完成：已删掉未完成的新版本并把 {old.name} 恢复为 {install.name}",

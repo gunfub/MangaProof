@@ -176,3 +176,28 @@ def test_atomic_write_json_is_readable_and_complete(tmp_path: Path):
     assert st.read_json(tmp_path / "missing.json") is None
     (tmp_path / "broken.json").write_text("{not json", encoding="utf-8")
     assert st.read_json(tmp_path / "broken.json") is None
+
+
+@pytest.mark.parametrize("fail_cleanup", [False, True])
+def test_atomic_write_preserves_interrupt_and_original_file(tmp_path, monkeypatch, fail_cleanup):
+    path = tmp_path / "state.json"
+    st.atomic_write_json(path, {"phase": "INIT"})
+    stop = SystemExit(51)
+
+    def interrupt(*args):
+        raise stop
+
+    def denied(*args, **kwargs):
+        raise PermissionError("临时文件只读")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt)
+        if fail_cleanup:
+            patch.setattr(Path, "unlink", denied)
+        with pytest.raises(SystemExit) as info:
+            st.atomic_write_json(path, {"phase": "VALIDATE"})
+
+    assert info.value is stop
+    assert st.read_json(path) == {"phase": "INIT"}
+    if not fail_cleanup:
+        assert list(tmp_path.iterdir()) == [path]

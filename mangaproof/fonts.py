@@ -9,7 +9,7 @@
 - 源码/开发态兜底：包目录的上一级（pytest、python -m 等 __main__ 不在
   项目根的场景），保证测试与开发环境也能拿到同一份字体文件；
 - 注册进 Qt 字体数据库并设为应用默认字体，主题样式表同步使用；
-- 返修单 PDF 生成（report/generator.py）复用 find_font_path() 取得同一
+- 返修单 PDF 字体注册（report/fonts.py）复用 find_font_path() 取得同一
   字体文件，使 PDF 与界面字体一致。
 
 MiSans 字体（https://hyperos.mi.com/font/download）版权归小米所有，
@@ -22,7 +22,6 @@ MiSans 字体（https://hyperos.mi.com/font/download）版权归小米所有，
 from __future__ import annotations
 
 import logging
-import sys
 from pathlib import Path
 
 log = logging.getLogger("mangaproof.fonts")
@@ -48,10 +47,7 @@ def _candidates(filename: str) -> list[Path]:
     """字体文件候选路径（程序目录 → 冻结资源目录 → 源码目录）。"""
     from mangaproof.config import paths
 
-    candidates = [paths.get_app_dir() / "font" / filename]
-    meipass = getattr(sys, "_MEIPASS", None)
-    if meipass:
-        candidates.append(Path(meipass) / "font" / filename)
+    candidates = paths.resource_candidates(Path("font") / filename)
     # 源码/开发态兜底：包目录（mangaproof/）的上一级即项目根
     candidates.append(Path(__file__).resolve().parent.parent / "font" / filename)
     return candidates

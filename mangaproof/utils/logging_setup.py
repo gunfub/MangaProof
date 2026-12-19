@@ -19,15 +19,25 @@ import logging
 import logging.handlers
 import re
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
-_logger_configured = False
+from mangaproof_shared.paths import logs_dir
 
 _LOG_MAX_BYTES = 2 * 1024 * 1024   # 单文件滚动阈值：2 MB
 _LOG_BACKUP_COUNT = 3              # 轮转备份保留份数（磁盘上界约 8 MB）
 _LOG_BASE_NAME = "mangaproof.log"
 
 _LOG_BACKUP_RE = re.compile(rf"{re.escape(_LOG_BASE_NAME)}\.(\d+)\Z")
+
+
+class _AppLogFile(logging.handlers.RotatingFileHandler):
+    """仅标识由本模块创建的文件输出，不接管宿主的同类 handler。"""
+
+
+class _AppConsole(logging.StreamHandler):
+    """同样区分应用和宿主的控制台输出。"""
 
 
 class _CurrentStderrProxy:
@@ -74,24 +84,37 @@ def _sweep_stale_rotations(log_dir: Path) -> None:
                 pass
 
 
-def logs_dir(app_dir: Path) -> Path:
-    """程序目录下的 ``logs/``（日志与其他诊断产物的统一落点）。
+def _detach_outputs(logger: logging.Logger) -> list[logging.Handler]:
+    outputs = [h for h in logger.handlers if isinstance(h, (_AppLogFile, _AppConsole))]
+    for handler in outputs:
+        logger.removeHandler(handler)
+    return outputs
 
-    **本模块只依赖标准库**：安装器（打包时排除 PySide6）也要用它决定
-    "把安装日志放哪儿"，不能因为一个路径拼接就把 Qt 拖进安装器包里。
-    """
-    return Path(app_dir) / "logs"
+
+@contextmanager
+def use_logging(app_dir: Path) -> Iterator[logging.Logger]:
+    """为一次应用启动安装日志输出，返回或启动失败时恢复宿主的输出和级别。"""
+    logger = logging.getLogger("mangaproof")
+    level = logger.level
+    previous = _detach_outputs(logger)
+    try:
+        yield setup_logging(app_dir)
+    finally:
+        for handler in _detach_outputs(logger):
+            handler.close()
+        for handler in previous:
+            logger.addHandler(handler)
+        logger.setLevel(level)
 
 
 def setup_logging(app_dir: Path) -> logging.Logger:
-    """配置根 logger：控制台 + 滚动文件（logs/mangaproof.log）。
+    """独立使用时配置持久的日志输出。启动入口通过 use_logging 限定生命周期。
 
-    可重复调用，只会配置一次。
+    再次调用只替换应用自己的输出，既有的子 logger 也自动改用新目录。
     """
-    global _logger_configured
     logger = logging.getLogger("mangaproof")
-    if _logger_configured:
-        return logger
+    for handler in _detach_outputs(logger):
+        handler.close()
 
     log_dir = logs_dir(app_dir)
     try:
@@ -109,7 +132,7 @@ def setup_logging(app_dir: Path) -> logging.Logger:
         # 先清理越界的历史轮转文件，再挂滚动文件 handler
         _sweep_stale_rotations(log_dir)
         try:
-            fh = logging.handlers.RotatingFileHandler(
+            fh = _AppLogFile(
                 log_dir / _LOG_BASE_NAME,
                 maxBytes=_LOG_MAX_BYTES,
                 backupCount=_LOG_BACKUP_COUNT,
@@ -121,10 +144,9 @@ def setup_logging(app_dir: Path) -> logging.Logger:
             pass
 
     # 控制台流走代理：始终写入“当前”的 sys.stderr
-    ch = logging.StreamHandler(_CurrentStderrProxy())
+    ch = _AppConsole(_CurrentStderrProxy())
     ch.setFormatter(fmt)
     logger.addHandler(ch)
-    _logger_configured = True
     return logger
 
 

@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import logging
 import os
+from dataclasses import replace
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Literal, Optional
 
-from PySide6.QtCore import QEvent, QTimer, Qt
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtCore import QDeadlineTimer, QEvent, QSignalBlocker, QTimer, Qt
+from PySide6.QtGui import QAction
 from PySide6.QtWidgets import (
     QApplication,
     QDockWidget,
@@ -39,9 +40,9 @@ from mangaproof.camera.centering import (
     position_bounds,
 )
 from mangaproof.camera.zoom import resolve_display_ratio
-from mangaproof.compare.controller import BG_ONLY, ORIGINAL, CompareController, hz_to_interval_ms
-from mangaproof.config.recent import RecentManager
+from mangaproof.compare.controller import BG_ONLY, CompareController, hz_to_interval_ms
 from mangaproof.config.issue_schemes import IssueSchemeStore
+from mangaproof.config.recent import RecentManager
 from mangaproof.config.settings import (
     DISPLAY_RATIOS,
     Settings,
@@ -50,74 +51,55 @@ from mangaproof.config.settings import (
     effective_memory_policy,
     effective_ui_scale,
     first_run_banner,
-    normalize_key,
     preload_window_offsets,
-    shortcut_conflicts,
 )
+from mangaproof.config.settings_runtime import SettingsChanges, activate_scheme
+from mangaproof.console import schedule_console_visibility
+from mangaproof.preload import OpenRequest, PreloadCoordinator, layer_ready
 from mangaproof.psd.document import PSDDocument
 from mangaproof.psd.image_cache import LayerImageCache
-from mangaproof.psd.loader import (
-    NoCompositeError,
-    PSDReadError,
-)
-from mangaproof.report.generator import (
-    default_report_name,
-    resolve_report_path,
-)
-from mangaproof.review import navigator, persistence
-from mangaproof.review.issue import Issue
-from mangaproof.review.numbering import NumberingPlan, apply_numbering
-from mangaproof.review.persistence import (
-    backup_progress_file,
-    progress_path_for_folder,
-    progress_path_for_single,
-)
+from mangaproof.psd.loader import NoCompositeError
+from mangaproof.report.controller import ReportController, ReportOptions, ReportRequest
+from mangaproof.review import persistence
+from mangaproof.review.numbering import NumberingPlan
+from mangaproof.review.panels import project_panels, project_selection
+from mangaproof.review.persistence import backup_progress_file
 from mangaproof.review.recovery import ACTION_IGNORE_DIFFERENCES
-from mangaproof.review.state import (
-    FAILED,
-    PASSED,
-    UNREVIEWED,
-    TaskState,
-)
+from mangaproof.review.session import LoadRequest, Position, TaskSession
+from mangaproof.review.state import FAILED, PASSED, TaskState
 from mangaproof.storage import picker
 from mangaproof.ui.about_dialog import AboutDialog
 from mangaproof.ui.dialogs import IssueDialog, ReportDialog
 from mangaproof.ui.file_panel import FilePanel
 from mangaproof.ui.issue_panel import IssuePanel
-from mangaproof.ui.layer_panel import ZERO_LAYER_PLACEHOLDER, LayerPanel
+from mangaproof.ui.layer_panel import LayerPanel
 from mangaproof.ui.nav_pad import NavPad
 from mangaproof.ui.license_dialog import AppLicenseDialog, LicenseDialog
-from mangaproof.ui.numbering_worker import (
-    KIND_CANCELLED as NUMBERING_CANCELLED,
-    NumberingWorker,
-)
 from mangaproof.ui.recovery_dialog import FAILURE_KIND_LABELS, MismatchRecoveryDialog
-from mangaproof.ui.preloader import (
-    KIND_EXTRA,
-    KIND_OPEN,
-    KIND_PRELOAD,
-    WARM_ALL,
-    PreloadWorker,
-)
-from mangaproof.ui.report_worker import (
-    KIND_CANCELLED as REPORT_CANCELLED,
-    ReportWorker,
-)
+from mangaproof.ui.preloader import PreloadDriver
+from mangaproof.ui.report_jobs import ReportJobs
+from mangaproof.ui.review_panels import ReviewPanels
 from mangaproof.ui.settings_dialog import SettingsDialog
+from mangaproof.ui.shortcuts import ShortcutManager
 from mangaproof.ui.statistics_panel import StatisticsPanel
 from mangaproof.ui.update_dialog import UpdateDialog
+from mangaproof.ui.poprako_jobs import PoprakoJobs
+from mangaproof.ui.update_jobs import UpdateJobs
 from mangaproof.ui.task_loader import (
     KIND_CANCELLED,
     KIND_MISMATCH,
     KIND_NO_FILES,
     KIND_TASK_FILE_ERROR,
     TaskRecoveryWorker,
+    TaskLoadResult,
     TaskLoadWorker,
 )
-from mangaproof.ui.theme import COLOR_ACCENT, COLOR_BG_WIDGET, COLOR_BORDER, COLOR_TEXT
+from mangaproof.ui.theme import COLOR_BG_WIDGET, COLOR_BORDER, COLOR_TEXT
 from mangaproof.ui.viewer_widget import SOURCE_BG, SOURCE_MERGED, ViewerWidget
-from mangaproof.utils.platform import is_android_strict
+from mangaproof.update.models import DownloadedPackage
+from mangaproof.utils.platform import current_platform, is_android_strict
 from mangaproof.ui.widgets import NoWheelComboBox
+from mangaproof.ui.worker_handle import WorkerHandle
 
 log = logging.getLogger("mangaproof.ui.main_window")
 
@@ -134,8 +116,6 @@ _REBIND_WARNING = (
     "程序会先进行文件身份验证，验证失败时不会自动恢复任务。"
 )
 
-_TEXT_INPUT_TYPES = ("QLineEdit", "QTextEdit", "QPlainTextEdit", "QComboBox")
-
 # 首次使用引导（启动时还没有 settings.json）：
 # 只把「设置页面」摆到用户面前让他自己过一遍，不预设、不推荐、不代替决策——
 # 默认值已经在 config/settings.py 里定好，用户不改也照常工作。
@@ -147,91 +127,42 @@ FIRST_RUN_INTRO = (
 # 内存策略锁定为激进、不可调，文案里不提它，免得指向一个改不了的设置项。
 
 
-# 内存回收策略三档预算（文档结构卸载三档一致，见 _schedule_preloads）：
-# - bg_qimage_bytes：预生成 bg QImage 池字节上限（merged 不受限，窗口有界）
-# - lru_bytes：共享图层像素 LRU 预算
-_MEMORY_POLICIES = {
-    "aggressive": {"bg_qimage_bytes": 68 * 1024 * 1024, "lru_bytes": 256 * 1024 * 1024},
-    "balanced": {"bg_qimage_bytes": 512 * 1024 * 1024, "lru_bytes": 512 * 1024 * 1024},
-    "relaxed": {"bg_qimage_bytes": 768 * 1024 * 1024, "lru_bytes": 768 * 1024 * 1024},
-}
-
-# 推迟驱逐的重试节奏：io 锁被预加载线程占用时，按此间隔重试，
-# 上限次数避免预加载长期占锁时无限重试（上限内没等到就交给下次调度）。
-_EVICT_RETRY_MS = 200
-_EVICT_RETRY_MAX = 25
-
-
 class MainWindow(QMainWindow):
     def __init__(self, settings_manager: SettingsManager):
         super().__init__()
         self.settings_manager = settings_manager
         self.settings: Settings = settings_manager.settings
+        self._platform = current_platform()
+        # Qt 缩放只能在启动时确定，后续打开设置页时不能以新的配置或环境代替。
+        self._startup_ui_scale = effective_ui_scale() if android_ui_scaling() else None
         # 问题类型方案仓库：与 settings.json 同目录的 issue_schemes/。
         # 构造即刷新：保证两套官方文件存在、加载/恢复/校验全部方案（Q38/Q39/Q40）。
         self.scheme_store = IssueSchemeStore(settings_manager.scheme_dir)
-        # 当前方案可用性解析（不可用/冲突回退默认官方方案；Q26b/Q45/Q49）
-        self.settings.issue_scheme = self._resolve_active_scheme()
         # 最近打开记录：独立 recent.json（与 settings.json 同目录，见 config/recent.py）
         self.recent_manager = RecentManager(
             settings_manager.recent_path,
             legacy_paths=settings_manager.legacy_recent_paths,
         )
 
-        self.task: Optional[TaskState] = None
-        self._base_dir: Optional[Path] = None
-
-        self._docs: Dict[str, PSDDocument] = {}
-        self._layer_cache = LayerImageCache()
-        self._layer_ids_by_file: Dict[str, List[str]] = {}
-        self._layer_names_by_file: Dict[str, List[str]] = {}
-
-        self._current_file = ""
-        self._current_index = -1
+        self._session = TaskSession()
+        self._pages = PreloadCoordinator(self._session)
+        self._reports = ReportController(self._session)
         self._warned_no_composite: set = set()
 
-        # 后台加载状态
-        self._loader = None
-        self._load_dialog = None
-        self._load_mode = ""
-        self._load_path: Optional[Path] = None
+        # 加载与恢复共用入口；各操作在实际退出前始终由窗口持有。
+        self._loading: WorkerHandle | None = None
+        self._asking_load_question = False
 
-        # 后台生成返修单状态（进度框 + 防 GUI 卡死）
-        self._report_worker = None
-        self._report_dialog = None
+        # 仅在桌面更新请求的这一次 close() 中有效。
+        self._update_on_close: DownloadedPackage | None = None
+        self._update_jobs = UpdateJobs()
+        self._poprako_jobs = PoprakoJobs.for_application()
+        self._poprako_jobs.upload_interrupted.connect(self._notify_interrupted_upload)
+        self._update_dialog: UpdateDialog | None = None
 
-        # 后台问题编号检查状态（进度框 + 防 GUI 卡死）
-        self._numbering_worker = None
-        self._numbering_dialog = None
-
-        # 「全部监制完成」是否已提示/已自动生成返修单（同一次完成只做一次；
-        # 之后再改动内容会复位，下次完成/Enter 时重新生成）
-        self._completion_announced = False
-
-        # 最近一次保存失败的原因（关闭任务时据此中止关闭，避免丢进度）
-        self._save_error = ""
-
-        # PSD 预加载线程（切换大文件不卡顿）
-        self._preload = PreloadWorker(lambda rel: self._docs.get(rel), self)
-        self._preload.task_done.connect(self._on_preload_done)
-        self._preload.start()
-        self._pending_open = None  # (rel, "file") 或 (rel, "layer", index)
-        self._open_restore = False
-        self._open_dialog = None      # 切换文件的忙碌进度框
-        self._preload_targets: set = set()   # 阶段 A 未完成（merged）
-        self._extra_targets: set = set()     # 阶段 B 未完成（背景图/图层）
-        self._pending_qimages: Dict[str, Dict[str, object]] = {}  # 后台预热显示图
-        self._preload_scheduled = False      # 是否已开始调度（未调度时状态栏留空）
-        # 内存策略状态（_apply_memory_policy 热应用）
-        self._bg_qimage_quota = _MEMORY_POLICIES["balanced"]["bg_qimage_bytes"]
-        self._pinned_bg_key = None           # 当前文档钉住的 LRU 键 (path, layer_id)
-        self._keep_set: set = set()          # 最近一次预加载调度的窗口集合
-        self._evict_pending: set = set()     # 因 io 锁被占而推迟驱逐的文档
-        self._evict_retries = 0              # 推迟驱逐的连续重试计数
-        self._evict_timer = QTimer(self)     # 推迟驱逐的重试定时器
-        self._evict_timer.setSingleShot(True)
-        self._evict_timer.setInterval(_EVICT_RETRY_MS)
-        self._evict_timer.timeout.connect(self._drain_pending_evictions)
+        self._preload: PreloadDriver | None = None
+        self._open_dialog = None
+        self._deferred_position: Position | None = None
 
         self._compare = CompareController(self)
         self._compare.display_changed.connect(self._on_compare_display_changed)
@@ -244,21 +175,40 @@ class MainWindow(QMainWindow):
         self._autosave_timer.setInterval(AUTOSAVE_DEBOUNCE_MS)
         self._autosave_timer.timeout.connect(self.save_task)
 
-        self._shortcuts: List[QShortcut] = []
-        self._updating_panels = False
         # 首次使用提醒条是否被本次会话手动关闭（不落盘：下次启动仍会提示）
         self._settings_banner_dismissed = False
         # Android 专有浮动方向键：仅 Android 上创建，桌面恒为 None
         self.nav_pad: Optional[NavPad] = None
 
         self._build_ui()
+        self._panels = ReviewPanels(
+            self.file_panel, self.layer_panel, self.issue_panel, self.stats_panel,
+        )
+        self._panels.clear()
+        self._report_jobs = ReportJobs(self._session, self._pages, self.centralWidget())
+        self._report_jobs.activity_changed.connect(self._refresh_enabled_state)
+        self._report_jobs.ready_for_report.connect(self._start_confirmed_report)
+        self._report_jobs.report_finished.connect(self._on_report_finished)
+        self._report_jobs.numbering_finished.connect(self._on_numbering_finished)
+        self._report_jobs.failed.connect(self._on_report_job_failed)
         self._build_menus()
-        self._rebuild_shortcuts()
+        self._shortcuts = ShortcutManager(self)
+        self._connect_shortcuts()
+        self._apply_shortcuts()
         self._update_save_label(initial=True)
         self._refresh_enabled_state()
-        self._apply_memory_policy()   # 按设置档位初始化 LRU 预算与 bg QImage 配额
         self._refresh_settings_banner()   # 首次使用（无配置文件）才显示提醒条
         self._setup_nav_pad()         # Android 专有：画布右下角的方向键
+        # 窗口构造失败时调用方拿不到实例，无法通过 closeEvent 停止线程。
+        self._preload = self._start_preloader()
+
+    @property
+    def task(self) -> TaskState | None:
+        return self._session.task
+
+    @property
+    def position(self) -> Position:
+        return self._session.position
 
     # ================================================================= UI
 
@@ -291,7 +241,7 @@ class MainWindow(QMainWindow):
         self.file_panel = FilePanel()
         self.file_panel.file_activated.connect(self._on_file_activated)
         self.stats_panel = StatisticsPanel()
-        self.stats_panel.layer_chip_clicked.connect(self._on_chip_clicked)
+        self.stats_panel.layer_chip_clicked.connect(self._request_layer_switch)
         left_container = QWidget()
         left_layout = QVBoxLayout(left_container)
         left_layout.setContentsMargins(0, 0, 0, 0)
@@ -303,7 +253,7 @@ class MainWindow(QMainWindow):
 
         # ---- 右侧：图层列表 + 问题 ----
         self.layer_panel = LayerPanel()
-        self.layer_panel.layer_activated.connect(self._on_layer_activated)
+        self.layer_panel.layer_activated.connect(self._request_layer_switch)
         self.issue_panel = IssuePanel()
         self.issue_panel.status_change_requested.connect(self._on_status_change_requested)
         self.issue_panel.add_issue_requested.connect(self._on_add_issue_requested)
@@ -330,22 +280,22 @@ class MainWindow(QMainWindow):
         self.addToolBar(toolbar)
 
         self.action_open_psd = self._add_tool_action(
-            toolbar, "打开 PSD", "Ctrl+O", self.open_psd_dialog
+            toolbar, "打开 PSD", self.open_psd_dialog
         )
         self.action_open_folder = self._add_tool_action(
-            toolbar, "打开文件夹", "Ctrl+Shift+O", self.open_folder_dialog
+            toolbar, "打开文件夹", self.open_folder_dialog
         )
         self.action_close = self._add_tool_action(
-            toolbar, "关闭任务", "Ctrl+W", self.close_task
+            toolbar, "关闭任务", self.close_task
         )
         self.action_close.setToolTip(
             "关闭当前任务（文件夹 / 单个 PSD），回到未打开状态\n"
             "进度已自动保存，随时可从「文件 → 最近打开」回来继续"
         )
         toolbar.addSeparator()
-        self.action_save = self._add_tool_action(toolbar, "保存", "Ctrl+S", self.save_task)
+        self.action_save = self._add_tool_action(toolbar, "保存", self.save_task)
         self.action_renumber = self._add_tool_action(
-            toolbar, "检查问题编号", "", self.check_issue_numbers
+            toolbar, "检查问题编号", self.check_issue_numbers
         )
         self.action_renumber.setToolTip(
             "按 PSD / 图层顺序检查并重排问题编号\n"
@@ -353,7 +303,7 @@ class MainWindow(QMainWindow):
             "同时把标记未通过但未注明问题的图层改回未监制"
         )
         self.action_report = self._add_tool_action(
-            toolbar, "生成返修单", "Ctrl+R", self.generate_report_dialog
+            toolbar, "生成返修单", self.generate_report_dialog
         )
         toolbar.addSeparator()
         self.action_redraw = QAction("红框模式", self)
@@ -365,7 +315,7 @@ class MainWindow(QMainWindow):
         self.action_compare.toggled.connect(self._on_compare_action_toggled)
         toolbar.addAction(self.action_compare)
         self.action_recenter = self._add_tool_action(
-            toolbar, "定位当前图层", "", self.recenter_current_layer
+            toolbar, "定位当前图层", self.recenter_current_layer
         )
         toolbar.addSeparator()
         toolbar.addWidget(QLabel(" 显示比例 "))
@@ -373,8 +323,7 @@ class MainWindow(QMainWindow):
         self.ratio_combo = NoWheelComboBox()
         for r in DISPLAY_RATIOS:
             self.ratio_combo.addItem(f"{int(r * 100)}%", r)
-        idx = self.ratio_combo.findData(self.settings.layer_display_ratio)
-        self.ratio_combo.setCurrentIndex(max(0, idx))
+        self._sync_ratio_combo()
         self.ratio_combo.currentIndexChanged.connect(self._on_ratio_changed)
         toolbar.addWidget(self.ratio_combo)
 
@@ -394,7 +343,6 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.zoom_label)
         self.statusBar().addWidget(self.hint_label)
 
-        self._update_shortcut_hints()
         self._refresh_position_mode_ui()
 
     def _refresh_position_mode_ui(self) -> None:
@@ -457,11 +405,8 @@ class MainWindow(QMainWindow):
         self.settings_banner = banner
         return banner
 
-    def _add_tool_action(self, toolbar, text: str, seq: str, slot) -> QAction:
+    def _add_tool_action(self, toolbar, text: str, slot) -> QAction:
         action = QAction(text, self)
-        # 快捷键统一由 _rebuild_shortcuts 绑定（可重绑），这里只显示提示文本
-        if seq:
-            action.setText(f"{text} ({seq})")
         action.triggered.connect(slot)
         toolbar.addAction(action)
         return action
@@ -547,7 +492,7 @@ class MainWindow(QMainWindow):
         """
         log.info(
             "监制数据同步：点击入口（task=%s, base_dir=%s）",
-            self.task is not None, self._base_dir,
+            self.task is not None, self._session.base_dir,
         )
         # 2026-10-20：入口永远可以进——没打开任务也要能登录、设代理；
         # 没有任务时由对话框自己把「目标章节 / 页面映射 / 预览与上传」三页置灰。
@@ -555,7 +500,8 @@ class MainWindow(QMainWindow):
             from mangaproof.ui.poprako_dialog import PoprakoSyncDialog
 
             dialog = PoprakoSyncDialog(
-                self.task, self._base_dir, self.settings, parent=self
+                self.task, self._session.base_dir, self.settings, parent=self,
+                commit_settings=self._commit_dialog_settings, jobs=self._poprako_jobs,
             )
             log.info("监制数据同步：对话框已构造，准备显示")
         except Exception as exc:      # noqa: BLE001 —— 兜住一切，别让点击静默失败
@@ -569,12 +515,14 @@ class MainWindow(QMainWindow):
             )
             return
 
-        dialog.settings_committed.connect(self._save_settings)
         dialog.binding_changed.connect(self.save_task)
         try:
             dialog.exec()
         except Exception:             # pragma: no cover —— 事件循环异常仅记录
             log.exception("监制数据同步：对话框运行期异常")
+        finally:
+            dialog.stop_requests()
+            dialog.deleteLater()
         log.info("监制数据同步：对话框已关闭")
 
     def _show_update_dialog(self) -> None:
@@ -584,94 +532,112 @@ class MainWindow(QMainWindow):
           这里负责在提交后落盘；
         - 用户确认安装时，由本窗口负责"启动安装器 → 确认拉起成功 → 退出"（需求 §46）。
         """
+        if self._update_dialog is not None or self._preload is None:
+            return
+        # 上次下载或清理尚未退出时，避免新一轮操作读写同一个临时文件。
+        if self._update_jobs.files_busy:
+            QMessageBox.warning(self, "检查更新", "更新文件仍在收尾，请稍后再试。")
+            return
+
         # CDK 明文迁移（需求 §15）：桌面端发现 settings.json 里有明文且 keyring 可用时，
         # 迁到系统凭据库并删除明文（失败则保留明文，绝不禁用更新功能）。
         from mangaproof.update import cdk_store
 
-        if cdk_store.migrate_plaintext_cdk(self.settings.update):
-            self._save_settings()
+        update = replace(self.settings.update)
+        if cdk_store.migrate_plaintext_cdk(update):
+            self._save_settings(
+                replace(self.settings, update=update),
+                warning="CDK 已存入系统凭据库，但设置文件中仍保留明文。",
+            )
 
-        dialog = UpdateDialog(self.settings, parent=self)
-        dialog.settings_committed.connect(self._save_settings)
-        dialog.install_requested.connect(self._start_update_installer)
-        dialog.exec()
-        # 关窗时若有后台线程没能及时退出（典型：下载阻塞在 socket 读上），
-        # 对话框会把它们"脱离"出来。**必须在这里接管**：QThread 绝不能在被
-        # 析构时仍在运行（Qt 会直接 abort 进程 → 闪退），而对话框是局部变量，
-        # 本函数一返回就会被回收。
-        self._adopt_update_workers(dialog)
+        dialog = UpdateDialog(
+            self.settings, parent=self, commit_settings=self._commit_dialog_settings,
+            jobs=self._update_jobs,
+        )
+        self._update_dialog = dialog
+        try:
+            request = getattr(dialog, "package_install_requested", dialog.install_requested)
+            request.connect(self._start_update_installer)
+            dialog.exec()
+        finally:
+            # exec 也可能被宿主中断，无论是否走过 done 都先摘除回调。
+            self._update_jobs.cancel()
+            self._update_dialog = None
+            dialog.deleteLater()
 
-    def _adopt_update_workers(self, dialog: object) -> None:
-        """接管更新页脱离出来的后台线程，等它们收尾后回收（防闪退）。
+    def _notify_interrupted_upload(self, message: str) -> None:
+        self.statusBar().showMessage(message, 30000)
 
-        只持引用、不做任何 UI 回调：线程的信号在脱离时已被 ``disown()`` 摘掉，
-        它们剩下的工作就是被取消后退出网络循环，通常在几百毫秒内结束。
-        """
-        workers = list(getattr(dialog, "_orphaned_workers", ()) or ())
-        if not workers:
-            return
-        log.info("接管 %s 个仍在收尾的更新后台线程", len(workers))
-        adopted: list[object] = getattr(self, "_adopted_update_workers", None) or []
-
-        def _drop(worker=workers):
-            for item in worker:
-                if item in adopted:
-                    adopted.remove(item)
-            if not adopted:
-                self._adopted_update_workers = None
-
-        for worker in workers:
-            adopted.append(worker)
-            try:
-                worker.finished.connect(_drop)
-            except (RuntimeError, TypeError):  # pragma: no cover - 已结束/已断开
-                _drop()
-        self._adopted_update_workers = adopted
+    def _stop_network_jobs(self, action: str) -> bool:
+        if not self._poprako_jobs.wait_for_close():
+            QMessageBox.warning(self, action, f"同步窗口或后台请求仍在运行，已取消{action}，请稍后重试。")
+            return False
+        if self._update_dialog is not None:
+            self._update_dialog.reject()  # 对话框已经短暂等待过。
+            stopped = self._update_jobs.cancel_and_wait(0)
+        else:
+            stopped = self._update_jobs.cancel_and_wait()
+        if stopped:
+            return True
+        QMessageBox.warning(self, action, f"更新后台线程仍在收尾，已取消{action}，请稍后重试。")
+        return False
 
     def _start_update_installer(self, payload: object) -> None:
         """安装更新：桌面启动独立安装器；**Android 交给系统安装器**（需求 §65）。
 
-        桌面顺序不能颠倒：**先确认安装器进程创建成功，再退出主程序**（需求 §46）。
-        启动失败时保持运行并报告错误 —— 否则用户会既没更新、程序也没了。
+        桌面由 closeEvent 同步保存任务，确认安装器进程创建成功后再退出（需求 §46）。
+        保存或启动失败时都保留当前任务与窗口。
 
-        ``payload`` 是对话框递过来的 ``(包路径, SHA-256)``：哈希必须一路带到安装器
-        （``--sha256``），否则安装器只能打一句"未提供 --sha256，本次不做哈希校验"
-        就跳过复核（需求 §53）。
+        新对话框一次交接下载结果。旧对话框只传 ``(包路径, SHA-256)`` 或单个路径。
 
         Android 走另一条路：**不使用独立安装器**，也**不退出主程序** —— 见
         :meth:`_install_apk_via_system`。
         """
-        package, sha256 = payload if isinstance(payload, tuple) else (payload, "")
+        if isinstance(payload, DownloadedPackage):
+            package = payload
+        else:
+            path, sha256 = payload if isinstance(payload, tuple) else (payload, "")
+            package = DownloadedPackage(Path(str(path)), str(sha256 or ""))
         if is_android_strict():
-            self._install_apk_via_system(Path(str(package)))
+            self._install_apk_via_system(package.path)
             return
 
+        # 等对话框关闭，再让关窗流程在同一次保存与资源释放之间启动安装器。
+        # 安装器会等待本进程退出，不能在保存失败时让它空等。
+        def close_for_update() -> None:
+            self._update_on_close = package
+            try:
+                self.close()
+            finally:
+                self._update_on_close = None
+
+        QTimer.singleShot(0, self, close_for_update)
+
+    def _launch_desktop_installer(self, package: DownloadedPackage) -> bool:
         from mangaproof.update import installer as installer_module
         from mangaproof.update.errors import InstallerError
         from mangaproof.update.version import AppVersion
 
-        version = str(AppVersion.parse(__version__))
         try:
+            # 旧接口缺版本时沿用旧握手。重启恢复仍要求记录匹配实际运行版本。
             invocation = installer_module.prepare_invocation(
-                package=Path(str(package)),
-                version=version,
-                sha256=str(sha256 or ""),
+                package=package.path,
+                version=str(AppVersion.parse(package.version or __version__)),
+                sha256=package.sha256,
                 parent_pid=os.getpid(),
             )
             installer_module.launch(invocation)
         except InstallerError as exc:
             log.error("启动更新安装器失败：%s", exc)
             QMessageBox.critical(self, "更新失败", str(exc))
-            return
+            return False
         except Exception as exc:  # pragma: no cover - 兜底
             log.exception("启动更新安装器时出现未预期异常")
             QMessageBox.critical(self, "更新失败", f"启动安装器失败：\n{exc}")
-            return
+            return False
 
-        self._saved_update_token = invocation.token
         log.info("安装器已启动，主程序即将退出以完成更新")
-        # 让对话框先关闭、再走正常的关闭流程（closeEvent 会保存设置并收敛后台线程）
-        QTimer.singleShot(0, self.close)
+        return True
 
     def _install_apk_via_system(self, package: Path) -> None:
         """把已下载的 APK 交给 Android 系统安装器（需求 §65）。
@@ -760,32 +726,56 @@ class MainWindow(QMainWindow):
         self._rebuild_recent_menu()
         self.statusBar().showMessage("已清除最近打开记录", 3000)
 
-    # 常用键的友好显示名（与设置对话框的 Qt 键名对应）
-    _DISPLAY_KEY_MAP = {
-        "Up": "↑", "Down": "↓", "Left": "←", "Right": "→",
-        "Return": "Enter", "Enter": "Enter",
-    }
+    # ================================================================= 快捷键
 
-    @staticmethod
-    def _display_key(key: str) -> str:
-        return MainWindow._DISPLAY_KEY_MAP.get(key, key)
+    def _connect_shortcuts(self) -> None:
+        shortcuts = self._shortcuts
+        shortcuts.warning.connect(self.statusBar().showMessage)
+        shortcuts.issue_requested.connect(self._on_issue_key)
+        shortcuts.activated("prev_psd").connect(self.prev_psd)
+        shortcuts.activated("next_psd").connect(self.next_psd)
+        shortcuts.activated("prev_layer").connect(self.prev_layer)
+        shortcuts.activated("next_layer").connect(self.next_layer)
+        shortcuts.activated("pass_layer").connect(self.mark_pass)
+        shortcuts.activated("fail_layer").connect(self.mark_fail)
+        shortcuts.activated("toggle_compare").connect(self.toggle_compare)
+        shortcuts.activated("cancel_operation").connect(self.cancel_operation)
+        shortcuts.activated("save_task").connect(self.save_task)
+        shortcuts.activated("custom_comment").connect(self._on_custom_comment)
+        shortcuts.activated("redraw_mode").connect(self.toggle_redraw_mode)
+        shortcuts.activated("auto_box").connect(self.auto_box_current_layer)
+        shortcuts.activated("open_psd").connect(self.open_psd_dialog)
+        shortcuts.activated("open_folder").connect(self.open_folder_dialog)
+        shortcuts.activated("close_task").connect(self.close_task)
+        shortcuts.activated("generate_report").connect(self.generate_report_dialog)
+
+    def _apply_shortcuts(self) -> None:
+        types = activate_scheme(self.settings, self.scheme_store)
+        self._shortcuts.apply(self.settings, types)
+        # 切换方案时，仍存在的待选类型继续拖框（Q47）。
+        pending = self.viewer.pending_type
+        if pending is not None and pending not in self._shortcuts.issue_keys:
+            self.viewer.cancel_pending()
+            self.issue_panel.set_hint("")
+        self._update_shortcut_hints()
+        self._update_issue_panel_shortcuts()
+        self._refresh_annotation_hint()
 
     def _update_shortcut_hints(self) -> None:
-        kb = self.settings.keybindings
-        d = self._display_key
+        key = self._shortcuts.display_key
         parts = [
-            f"{d(kb.get('prev_psd', 'Up'))}/{d(kb.get('next_psd', 'Down'))} PSD",
-            f"{d(kb.get('prev_layer', 'Left'))}/{d(kb.get('next_layer', 'Right'))} 图层",
-            f"{d(kb.get('pass_layer', 'Return'))} 通过",
-            f"{d(kb.get('fail_layer', '/'))} 未通过",
+            f"{key('prev_psd')}/{key('next_psd')} PSD",
+            f"{key('prev_layer')}/{key('next_layer')} 图层",
+            f"{key('pass_layer')} 通过",
+            f"{key('fail_layer')} 未通过",
         ]
         # 左右并排是独立显示模式：Space 静默无效（A3/F6），不再提示"对比"
         if self.settings.compare_form != "split":
-            parts.append(f"{d(kb.get('toggle_compare', 'Space'))} 对比")
+            parts.append(f"{key('toggle_compare')} 对比")
         parts += [
-            f"{d(kb.get('cancel_operation', 'Esc'))} 取消",
-            f"{d(kb.get('save_task', 'Ctrl+S'))} 保存",
-            f"{d(kb.get('close_task', 'Ctrl+W'))} 关闭",
+            f"{key('cancel_operation')} 取消",
+            f"{key('save_task')} 保存",
+            f"{key('close_task')} 关闭",
             "Ctrl+滚轮 缩放",
             "Alt+滚轮 左右移动",
         ]
@@ -793,8 +783,8 @@ class MainWindow(QMainWindow):
 
         # 空画布（未打开 / 已关闭任务）提示：随当前绑定更新，不写死默认键。
         # 分屏版把两个快捷键拆成两行——半栏较窄，整行会在"打开漫画文件夹"中间折行。
-        open_key = d(kb.get("open_psd", "Ctrl+O"))
-        folder_key = d(kb.get("open_folder", "Ctrl+Shift+O"))
+        open_key = key("open_psd")
+        folder_key = key("open_folder")
         self.viewer.set_empty_hint(
             "未打开任务\n\n"
             f"{open_key}　打开单个 PSD　　{folder_key}　打开漫画文件夹\n"
@@ -805,208 +795,32 @@ class MainWindow(QMainWindow):
             "「文件 → 最近打开」可回到打开过的任务",
         )
         # 工具栏/菜单按钮同步显示当前绑定（需求 §30）
-        self.action_open_psd.setText(f"打开 PSD ({d(kb.get('open_psd', 'Ctrl+O'))})")
-        self.action_open_folder.setText(f"打开文件夹 ({d(kb.get('open_folder', 'Ctrl+Shift+O'))})")
-        self.action_close.setText(f"关闭任务 ({d(kb.get('close_task', 'Ctrl+W'))})")
-        self.action_save.setText(f"保存 ({d(kb.get('save_task', 'Ctrl+S'))})")
-        self.action_report.setText(f"生成返修单 ({d(kb.get('generate_report', 'Ctrl+R'))})")
-        self.action_redraw.setText(f"红框模式 ({d(kb.get('redraw_mode', 'R'))})")
+        self.action_open_psd.setText(f"打开 PSD ({key('open_psd')})")
+        self.action_open_folder.setText(f"打开文件夹 ({key('open_folder')})")
+        self.action_close.setText(f"关闭任务 ({key('close_task')})")
+        self.action_save.setText(f"保存 ({key('save_task')})")
+        self.action_report.setText(f"生成返修单 ({key('generate_report')})")
+        self.action_redraw.setText(f"红框模式 ({key('redraw_mode')})")
         self._update_compare_action_text()
-
-    # -- 问题类型方案（当前方案读取 / 回退解析） ---------------------------
-
-    def _active_scheme_types(self) -> List[dict]:
-        """当前方案的类型列表（顺序即问题弹窗下拉顺序）。"""
-        record = self.scheme_store.get(self.settings.issue_scheme)
-        if record is None or not record.usable:
-            return []
-        return [dict(item) for item in record.types]
-
-    def _issue_type_names(self) -> List[str]:
-        return [str(item.get("name", "")) for item in self._active_scheme_types()]
-
-    def _issue_key_map(self) -> dict:
-        return {
-            str(item.get("name", "")): str(item.get("key", "") or "")
-            for item in self._active_scheme_types()
-        }
-
-    def _scheme_has_core_conflict(self, record) -> bool:
-        """方案与当前核心快捷键是否存在冲突（只看涉及问题类型的冲突条目）。"""
-        conflicts = shortcut_conflicts(self.settings.keybindings, record.types)
-        return any(
-            any(kind == "问题类型" for kind, _label in names)
-            for names in conflicts.values()
-        )
-
-    def _resolve_active_scheme(self) -> str:
-        """解析可用的当前方案（Q26b/Q45/Q49）：不可用/冲突回退默认官方方案。"""
-        requested = self.settings.issue_scheme
-        resolved = self.scheme_store.resolve_active(
-            requested, self._scheme_has_core_conflict
-        )
-        if resolved != requested:
-            log.warning(
-                "当前问题类型方案「%s」不可用或与核心快捷键冲突，回退为「%s」",
-                requested, resolved,
-            )
-        return resolved
-
-    # ================================================================= 快捷键
-
-    def _rebuild_shortcuts(self) -> None:
-        for sc in self._shortcuts:
-            sc.setParent(None)
-            sc.deleteLater()
-        self._shortcuts = []
-
-        kb = self.settings.keybindings
-
-        def bind(key: str, slot, guard=None):
-            seq = self._parse_seq(key)
-            if seq is None:
-                return
-            sc = QShortcut(seq, self)
-            sc.setContext(Qt.ShortcutContext.WindowShortcut)
-
-            def handler():
-                if guard is not None and not guard():
-                    return
-                slot()
-
-            sc.activated.connect(handler)
-            # 同一序列被绑定多次时 Qt 判定为歧义：activated 不触发，
-            # 只发 activatedAmbiguously（表现就是"按键完全没反应"）。
-            # 这里给出明确提示，否则用户无从知道是哪个键跟谁撞了。
-            sc.activatedAmbiguously.connect(
-                lambda s=seq.toString(): self._on_ambiguous_shortcut(s)
-            )
-            self._shortcuts.append(sc)
-
-        # 单键快捷键在文本输入框聚焦时不触发（问题类型、自动框选等）
-        issue_guard = self._focus_not_text_input
-
-        bind(kb.get("prev_psd", "Up"), self.prev_psd)
-        bind(kb.get("next_psd", "Down"), self.next_psd)
-        bind(kb.get("prev_layer", "Left"), self.prev_layer)
-        bind(kb.get("next_layer", "Right"), self.next_layer)
-        bind(kb.get("pass_layer", "Return"), self.mark_pass)
-        bind(kb.get("fail_layer", "/"), self.mark_fail)
-        bind(kb.get("toggle_compare", "Space"), self.toggle_compare)
-        bind(kb.get("cancel_operation", "Esc"), self.cancel_operation)
-        bind(kb.get("save_task", "Ctrl+S"), self.save_task)
-        bind(kb.get("custom_comment", "Ctrl+Return"), self._on_custom_comment)
-        bind(kb.get("redraw_mode", "R"), self.toggle_redraw_mode)
-        # 自动框选：仅在拖框模式下生效（否则给提示，见 auto_box_current_layer）
-        bind(kb.get("auto_box", "A"), self.auto_box_current_layer, guard=issue_guard)
-        # 工具栏/菜单上标注的这三个也必须真的绑定（历史缺陷：只印了提示文本，
-        # 没绑 QShortcut，按下去没有任何反应）
-        bind(kb.get("open_psd", "Ctrl+O"), self.open_psd_dialog)
-        bind(kb.get("open_folder", "Ctrl+Shift+O"), self.open_folder_dialog)
-        bind(kb.get("close_task", "Ctrl+W"), self.close_task)
-        bind(kb.get("generate_report", "Ctrl+R"), self.generate_report_dialog)
-
-        # 问题类型快捷键：来自当前方案；文本输入框聚焦时不触发
-        for item in self._active_scheme_types():
-            key = item.get("key", "")
-            name = item["name"]
-            if key:
-                bind(key, lambda n=name: self._on_issue_key(n), guard=issue_guard)
-
-        self._warn_shortcut_conflicts()
-        self._update_shortcut_hints()
-        self._update_issue_panel_shortcuts()
-
-    def _shortcut_conflict_text(self, seq: str) -> str:
-        """该序列撞车的动作名（用于提示），无冲突返回空串。"""
-        conflicts = shortcut_conflicts(
-            self.settings.keybindings,
-            self._active_scheme_types(),
-        )
-        names = conflicts.get(normalize_key(seq))
-        if not names:
-            return ""
-        return " ／ ".join(f"{kind}：{label}" for kind, label in names)
-
-    def _on_ambiguous_shortcut(self, seq: str) -> None:
-        """歧义快捷键被按下：明确告诉用户撞在哪，而不是静默无反应。"""
-        detail = self._shortcut_conflict_text(seq)
-        msg = (
-            f"快捷键 {seq} 被绑定到多个动作，已失效：{detail}"
-            if detail
-            else f"快捷键 {seq} 存在歧义，未能触发（请在设置中重新绑定）"
-        )
-        log.warning("%s", msg)
-        self.statusBar().showMessage(msg, 6000)
-
-    def _warn_shortcut_conflicts(self) -> None:
-        """启动/改绑后检查一遍冲突，冲突则提示（不静默失效）。"""
-        conflicts = shortcut_conflicts(
-            self.settings.keybindings,
-            self._active_scheme_types(),
-        )
-        if not conflicts:
-            return
-        detail = "；".join(
-            f"{seq}（" + " ／ ".join(f"{kind}：{label}" for kind, label in names) + "）"
-            for seq, names in sorted(conflicts.items())
-        )
-        log.warning("快捷键冲突：%s", detail)
-        self.statusBar().showMessage(
-            f"⚠ 快捷键冲突，按下不会有反应：{detail}（可在 设置 →「设置快捷键…」中改绑）",
-            10000,
-        )
 
     def _update_issue_panel_shortcuts(self) -> None:
         """问题面板按钮动态显示当前绑定（需求 §30）。"""
-        kb = self.settings.keybindings
-        d = self._display_key
+        key = self._shortcuts.display_key
         bindings = {
-            "pass": d(kb.get("pass_layer", "Return")),
-            "fail": d(kb.get("fail_layer", "/")),
-            "redraw": d(kb.get("redraw_mode", "R")),
-            "auto_box": d(kb.get("auto_box", "A")),
-            "custom": d(kb.get("custom_comment", "Ctrl+Return")),
-            "cancel": d(kb.get("cancel_operation", "Esc")),
+            "pass": key("pass_layer"),
+            "fail": key("fail_layer"),
+            "redraw": key("redraw_mode"),
+            "auto_box": key("auto_box"),
+            "custom": key("custom_comment"),
+            "cancel": key("cancel_operation"),
         }
         tips = [f"问题类型快捷键（方案：{self.settings.issue_scheme}）："]
-        for item in self._active_scheme_types():
-            key = item.get("key", "")
-            if key:
-                tips.append(f"{key}　{item['name']}")
+        for name, binding in self._shortcuts.issue_keys.items():
+            if binding:
+                tips.append(f"{binding}　{name}")
         tips.append(f"{bindings['custom']}　自定义批注")
         tips.append(f"{bindings['cancel']}　取消拖框")
         self.issue_panel.set_shortcut_labels(bindings, "\n".join(tips))
-
-    @staticmethod
-    def _parse_seq(key: str) -> Optional[QKeySequence]:
-        if not key:
-            return None
-        seq = QKeySequence(key)
-        if not seq.isEmpty():
-            return seq
-        if len(key) == 1:
-            ch = key[0]
-            mapping = {
-                "/": QKeySequence(Qt.Key.Key_Slash),
-                "\\": QKeySequence(Qt.Key.Key_Backslash),
-                "`": QKeySequence(Qt.Key.Key_QuoteLeft),
-            }
-            if ch in mapping:
-                return mapping[ch]
-            if ch.isalnum():
-                return QKeySequence(ch.upper())
-        log.warning("无法解析快捷键：%r", key)
-        return None
-
-    def _focus_widget(self):
-        return QApplication.focusWidget()
-
-    def _focus_not_text_input(self) -> bool:
-        w = self._focus_widget()
-        if w is None:
-            return True
-        return type(w).__name__ not in _TEXT_INPUT_TYPES
 
     # ================================================================= 打开任务（需求 §5～§7）
 
@@ -1024,18 +838,12 @@ class MainWindow(QMainWindow):
             self.open_folder(Path(folder))
 
     def open_single(self, path: Path) -> None:
-        self._start_load("single", path, force_fresh=False)
+        self._start_load("single", path)
 
     def open_folder(self, folder: Path) -> None:
-        self._start_load("folder", folder, force_fresh=False)
+        self._start_load("folder", folder)
 
     # -- 后台加载（扫描/验证/解析均在工作线程，UI 显示进度，防止假死） ----
-
-    @staticmethod
-    def _selection_progress_path(mode: str, path: Path) -> Path:
-        if mode == "single":
-            return progress_path_for_single(path)
-        return progress_path_for_folder(path)
 
     def _backup_progress_or_warn(self, progress: Path) -> bool:
         """复制备份旧进度文件；失败则提示并返回 False（调用方必须中止操作）。"""
@@ -1054,76 +862,65 @@ class MainWindow(QMainWindow):
             log.info("已备份进度文件：%s", backup)
         return True
 
-    def _open_picker_for_current_mode(self) -> None:
-        if self._load_mode == "single":
-            self.open_psd_dialog()
-        else:
-            self.open_folder_dialog()
+    def _ask_load_question(self, ask, *args):
+        """工作线程已退出，询问期间冻结加载目标。任务或窗口关闭后丢弃回答。"""
+        preload = self._preload
+        self._asking_load_question = True
+        try:
+            answer = ask(*args)
+        finally:
+            self._asking_load_question = False
+        return answer if self._preload is preload else None
 
-    def _start_load(self, mode: str, path: Path, force_fresh: bool = False) -> None:
-        if self._loader is not None and self._loader.isRunning():
+    def _start_load(self, mode: str, path: Path) -> None:
+        if self._loading is not None or self._asking_load_question or self._preload is None:
             return
-        self._compare.interrupt()
-        self._load_mode = mode
-        self._load_path = Path(path)
+        try:
+            request = self._session.prepare_open(
+                mode, path, save_current=lambda: self._save_before_close("重新打开任务"),
+            )
+        except (OSError, RuntimeError) as exc:
+            self._on_load_failed(str(exc))
+            return
+        if request is not None:
+            self._load_request(request)
 
+    def _load_request(self, request: LoadRequest, *, force_fresh: bool = False) -> None:
+        self._compare.interrupt()
+        # 解析时文档已记录缓存代次。候选文档使用独立缓存，避免释放旧任务
+        # 时作废新文档，也避免同路径重开命中旧图层像素。
+        cache = self._pages.new_cache()
         worker = TaskLoadWorker(
-            mode, path,
+            request.mode, request.path,
             recursive=self.settings.recursive_scan,
             force_fresh=force_fresh,
-            layer_cache=self._layer_cache,
+            layer_cache=cache,
             collect_failures=self.settings.experimental_mismatch_recovery,
+            progress_source=request.source,
         )
-        dialog = QProgressDialog("准备…", "取消", 0, 1, self)
-        dialog.setWindowTitle("打开任务")
-        dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        dialog.setMinimumDuration(0)
-        dialog.setMinimumWidth(460)
-        dialog.setAutoClose(True)
-        # autoReset 会在值到达 100% 时触发 reset 并连带 canceled 信号，
-        # 由 _close_load_ui 统一关闭，无需自动重置。
-        dialog.setAutoReset(False)
+        self._begin_loading(request, worker, cache, "打开任务", "准备…", self._on_load_failed)
 
-        worker.progress.connect(self._on_load_progress)
-        worker.succeeded.connect(self._on_load_finished)
-        worker.failed.connect(self._on_load_failed)
-        dialog.canceled.connect(worker.request_cancel)
-
-        self._loader = worker
-        self._load_dialog = dialog
+    def _begin_loading(self, request: LoadRequest, worker, cache, title, label, on_failure) -> None:
+        self._loading = WorkerHandle(
+            self, worker, title, label,
+            on_stopped=self._loading_stopped,
+            on_success=lambda result: self._on_load_finished(request, result, cache),
+            on_failure=on_failure,
+            on_cancelled=self._on_load_cancelled,
+        )
         self.action_open_psd.setEnabled(False)
         self.action_open_folder.setEnabled(False)
-        dialog.show()
-        worker.start()
+        self._loading.start()
 
-    def _on_load_progress(self, done: int, total: int, message: str) -> None:
-        dialog = self._load_dialog
-        if dialog is None:
-            return
-        dialog.setMaximum(max(total, 1))
-        dialog.setValue(min(done, total))
-        # 模态进度框的 setValue 内部会 pump 事件循环，可能重入导致对话框
-        # 已被关闭（self._load_dialog 置 None），需复查后再更新文案。
-        if self._load_dialog is dialog:
-            dialog.setLabelText(message)
-
-    def _close_load_ui(self) -> None:
+    def _loading_stopped(self) -> None:
+        self._loading = None
         self.action_open_psd.setEnabled(True)
         self.action_open_folder.setEnabled(True)
-        if self._load_dialog is not None:
-            self._load_dialog.close()
-            self._load_dialog.deleteLater()
-            self._load_dialog = None
-        if self._loader is not None:
-            self._loader.deleteLater()
-            self._loader = None
 
     def _on_load_failed(self, message: str) -> None:
-        self._close_load_ui()
         QMessageBox.critical(self, "打开失败", f"加载任务时发生错误：\n{message}")
 
     def _on_recovery_failed(self, message: str) -> None:
-        self._close_load_ui()
         QMessageBox.warning(
             self,
             "恢复失败",
@@ -1131,39 +928,51 @@ class MainWindow(QMainWindow):
             f"原因：{message}",
         )
 
-    def _on_load_finished(self, result) -> None:
-        self._close_load_ui()
+    def _on_load_cancelled(self) -> None:
+        self.statusBar().showMessage("已取消打开", 3000)
+
+    def _on_load_finished(
+        self, request: LoadRequest, result: TaskLoadResult, cache: LayerImageCache,
+    ) -> None:
         kind = result.kind
 
         if kind == KIND_CANCELLED:
-            self.statusBar().showMessage("已取消打开", 3000)
+            self._on_load_cancelled()
             return
         if kind == KIND_NO_FILES:
             QMessageBox.information(self, "打开文件夹", "该文件夹中没有找到 PSD 文件。")
             return
-        if kind == KIND_TASK_FILE_ERROR:
-            self._handle_task_file_error(result)
-            return
-        if kind == KIND_MISMATCH:
-            if self.settings.experimental_mismatch_recovery and result.task is not None:
-                self._handle_experimental_mismatch(result)
-            else:
-                self._handle_legacy_mismatch(result)
+        if kind in (KIND_TASK_FILE_ERROR, KIND_MISMATCH):
+            self._handle_load_problem(request, result)
             return
 
         # KIND_OK：恢复或新建成功
-        if result.rebind and not self._strong_rebind_warning():
-            return
+        if result.rebind or request.from_alias:
+            if not self._ask_load_question(self._strong_rebind_warning):
+                return
+
+        replacing = self.task is not None
+        if replacing:
+            # 等待期间，先前的异步切页、编号等仍可能更新原任务。此时即使
+            # 新进度已经自动保存，也不能用之前读出的快照覆盖它。
+            if not self._session.can_accept(request):
+                QMessageBox.warning(
+                    self, "重新打开任务",
+                    "加载期间当前任务的进度有更新，已取消本次重开。请重新打开任务。",
+                )
+                return
+            if not self._prepare_close("切换任务", already_saved=request.reopening):
+                return
 
         is_recovery = bool(result.recovery_action)
-        if is_recovery:
-            # 实验性恢复成功后：更新 source 并以原子写入落盘恢复后的任务
-            result.task.source = str(self._load_path.resolve())
-            progress = self._selection_progress_path(self._load_mode, self._load_path)
+        if is_recovery or request.from_alias:
+            # 恢复或从链接旁迁移的进度写入成功后才能接管当前窗口。
             try:
-                persistence.save_task(result.task, progress)
-            except OSError as exc:
-                log.exception("恢复后的任务文件写入失败：%s", progress)
+                request.save_recovery(result.task, persistence.save_task)
+            except (OSError, TypeError, ValueError, RecursionError) as exc:
+                if replacing:
+                    self._preload.resume()
+                log.exception("恢复后的任务文件写入失败：%s", request.progress)
                 QMessageBox.critical(
                     self,
                     "恢复失败",
@@ -1172,14 +981,10 @@ class MainWindow(QMainWindow):
                 )
                 return
 
-        self._attach_task(
-            result.task,
-            result.base_dir,
-            layer_ids_by_file=result.layer_ids_by_file,
-            layer_names_by_file=result.layer_names_by_file,
-            docs=result.docs,
-        )
-        self.recent_manager.add(self._load_path)
+        if replacing:
+            self._detach_task()
+        self._attach_task(result, cache)
+        self.recent_manager.add(request.path)
         self._rebuild_recent_menu()
         if result.file_errors:
             QMessageBox.warning(
@@ -1190,50 +995,40 @@ class MainWindow(QMainWindow):
         if is_recovery and result.recovery_action == ACTION_IGNORE_DIFFERENCES:
             self._show_ignored_differences_warning(result.ignored_failures)
 
-    def _handle_legacy_mismatch(self, result) -> None:
-        """开关关闭：保持原有 QMessageBox 三选项流程（备份失败已改为中止）。"""
-        reselect_file = self._load_mode == "single"
-        if self._ask_discard_or_reselect(
-            "进度文件验证失败", result.reason, reselect_file
-        ):
-            progress = self._selection_progress_path(self._load_mode, self._load_path)
-            if not self._backup_progress_or_warn(progress):
-                return
-            self._start_load(self._load_mode, self._load_path, force_fresh=True)
-
-    def _handle_experimental_mismatch(self, result) -> None:
-        """开关开启：自定义详情对话框，提供两个实验性恢复选项。"""
+    def _choose_load_action(self, result) -> str:
+        """读取失败、旧版验证失败和实验性恢复的提示不同，选择后统一处理。"""
+        if result.kind == KIND_TASK_FILE_ERROR:
+            return self._ask_task_file_error_action(result.reason)
+        if not self.settings.experimental_mismatch_recovery or result.task is None:
+            return self._ask_discard_or_reselect(result.reason)
         dialog = MismatchRecoveryDialog(result.reason, result.failures, self)
         dialog.exec()
-        action = dialog.chosen_action
+        return dialog.chosen_action
+
+    def _handle_load_problem(self, request: LoadRequest, result: TaskLoadResult) -> None:
+        action = self._ask_load_question(self._choose_load_action, result)
         if action == MismatchRecoveryDialog.ACTION_RESELECT:
-            self._open_picker_for_current_mode()
+            # 询问结束后才能发起合法的下一次打开。
+            if request.mode == "single":
+                self.open_psd_dialog()
+            else:
+                self.open_folder_dialog()
             return
-        if action == MismatchRecoveryDialog.ACTION_ABANDON:
-            progress = self._selection_progress_path(self._load_mode, self._load_path)
-            if not self._backup_progress_or_warn(progress):
-                return
-            self._start_load(self._load_mode, self._load_path, force_fresh=True)
-            return
-        if action in (
+        if action not in (
+            MismatchRecoveryDialog.ACTION_ABANDON,
             MismatchRecoveryDialog.ACTION_CLEAR_FAILED,
             MismatchRecoveryDialog.ACTION_IGNORE_DIFFERENCES,
         ):
-            self._start_recovery(result, action)
-
-    def _handle_task_file_error(self, result) -> None:
-        """进度文件本身无法读取：三选项，不提供实验性恢复。"""
-        action = self._ask_task_file_error_action(result.reason)
-        if action == "reselect":
-            self._open_picker_for_current_mode()
-        elif action == "backup_new":
-            progress = self._selection_progress_path(self._load_mode, self._load_path)
-            if not self._backup_progress_or_warn(progress):
-                return
-            self._start_load(self._load_mode, self._load_path, force_fresh=True)
+            return
+        if not self._backup_progress_or_warn(request.source):
+            return
+        if action == MismatchRecoveryDialog.ACTION_ABANDON:
+            self._load_request(request, force_fresh=True)
+        else:
+            self._start_recovery(request, result, action)
 
     def _ask_task_file_error_action(self, reason: str) -> str:
-        """进度文件读取失败弹窗；返回 reselect / backup_new / cancel。"""
+        """进度文件本身无法读取时不提供实验性恢复。"""
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("进度文件读取失败")
@@ -1249,47 +1044,27 @@ class MainWindow(QMainWindow):
         box.exec()
         clicked = box.clickedButton()
         if clicked is reselect_btn:
-            return "reselect"
+            return MismatchRecoveryDialog.ACTION_RESELECT
         if clicked is backup_btn:
-            return "backup_new"
-        return "cancel"
+            return MismatchRecoveryDialog.ACTION_ABANDON
+        return MismatchRecoveryDialog.ACTION_CANCEL
 
-    def _start_recovery(self, result, action: str) -> None:
-        """启动实验性恢复：先备份旧进度，再后台重建并解析。"""
-        if self._loader is not None and self._loader.isRunning():
-            return
-        progress = self._selection_progress_path(self._load_mode, self._load_path)
-        if not self._backup_progress_or_warn(progress):
+    def _start_recovery(self, request: LoadRequest, result: TaskLoadResult, action: str) -> None:
+        """旧进度已备份，启动实验性恢复的后台重建与解析。"""
+        if self._loading is not None:
             return
         self._compare.interrupt()
+        cache = self._pages.new_cache()
         worker = TaskRecoveryWorker(
-            self._load_mode,
-            self._load_path,
+            request.mode,
+            request.path,
             action,
             result.task,
             failures=result.failures,
             recursive=self.settings.recursive_scan,
-            layer_cache=self._layer_cache,
+            layer_cache=cache,
         )
-        dialog = QProgressDialog("准备恢复…", "取消", 0, 1, self)
-        dialog.setWindowTitle("恢复任务")
-        dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        dialog.setMinimumDuration(0)
-        dialog.setMinimumWidth(460)
-        dialog.setAutoClose(True)
-        dialog.setAutoReset(False)
-
-        worker.progress.connect(self._on_load_progress)
-        worker.succeeded.connect(self._on_load_finished)
-        worker.failed.connect(self._on_recovery_failed)
-        dialog.canceled.connect(worker.request_cancel)
-
-        self._loader = worker
-        self._load_dialog = dialog
-        self.action_open_psd.setEnabled(False)
-        self.action_open_folder.setEnabled(False)
-        dialog.show()
-        worker.start()
+        self._begin_loading(request, worker, cache, "恢复任务", "准备恢复…", self._on_recovery_failed)
 
     def _show_ignored_differences_warning(self, failures) -> None:
         """忽略差异恢复成功后显示一次汇总警告。"""
@@ -1307,24 +1082,22 @@ class MainWindow(QMainWindow):
             body = "本次恢复未经过身份验证，已按当前目录重建文件记录。"
         QMessageBox.warning(self, "已忽略差异恢复任务", body)
 
-    def _ask_discard_or_reselect(self, title: str, reason: str, reselect_file: bool) -> bool:
+    def _ask_discard_or_reselect(self, reason: str) -> str:
         """验证失败：禁止恢复（需求 §7.6），询问用户重新选择或放弃进度。"""
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle(title)
+        box.setWindowTitle("进度文件验证失败")
         box.setText(f"进度文件与当前选择不匹配，禁止恢复原监制状态（需求 §7.6）。\n\n{reason}")
         reselect_btn = box.addButton("重新选择", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("放弃进度，新建任务", QMessageBox.ButtonRole.DestructiveRole)
+        abandon_btn = box.addButton("放弃进度，新建任务", QMessageBox.ButtonRole.DestructiveRole)
         box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         clicked = box.clickedButton()
         if clicked is reselect_btn:
-            if reselect_file:
-                self.open_psd_dialog()
-            else:
-                self.open_folder_dialog()
-            return False
-        return clicked.text() == "放弃进度，新建任务"
+            return MismatchRecoveryDialog.ACTION_RESELECT
+        if clicked is abandon_btn:
+            return MismatchRecoveryDialog.ACTION_ABANDON
+        return MismatchRecoveryDialog.ACTION_CANCEL
 
     def _strong_rebind_warning(self) -> bool:
         """重新选择文件/文件夹时的醒目提醒（需求 §7.8）。"""
@@ -1339,66 +1112,25 @@ class MainWindow(QMainWindow):
         box.button(QMessageBox.StandardButton.Cancel).setText("取消")
         return box.exec() == QMessageBox.StandardButton.Yes
 
-    def _attach_task(
-        self,
-        task: TaskState,
-        base_dir: Path,
-        layer_ids_by_file=None,
-        layer_names_by_file=None,
-        docs=None,
-    ) -> None:
-        """绑定任务并打开。
-
-        后台加载时传入预扫描的图层数据与文档；未提供时同步兜底扫描。
-        """
-        self.task = task
-        self._base_dir = base_dir.resolve()
-        self._docs = dict(docs) if docs is not None else {}
-        self._layer_ids_by_file = (
-            dict(layer_ids_by_file) if layer_ids_by_file is not None else {}
+    def _attach_task(self, result: TaskLoadResult, cache: LayerImageCache) -> None:
+        """绑定成功载入的任务。缓存与图层索引的生命周期分开管理。"""
+        task = result.task
+        self._session.bind(
+            task, result.base_dir, result.layer_ids_by_file, result.layer_names_by_file,
         )
-        self._layer_names_by_file = (
-            dict(layer_names_by_file) if layer_names_by_file is not None else {}
-        )
-        self._current_file = ""
-        self._current_index = -1
+        self._pages.bind(result.docs, cache, preload_window_offsets())
+        self._reports.reset_for_task()
 
-        # 打开时任务若已完成，视为「已提示过」：不因重新打开而自动生成返修单
-        # （需要时按 Ctrl+R 手动生成）
-        self._completion_announced = False
-
-        # 兜底：补齐未扫描的 PSD 图层树（每个 PSD 只解析一次，需求 §59）
-        for record in task.files:
-            rel = record.relative_path
-            if rel in self._layer_ids_by_file:
-                continue
-            try:
-                doc = self._ensure_doc(rel)
-                if doc is None:
-                    log.warning("跳过无法解析的 PSD：%s", rel)
-                    continue
-                self._layer_ids_by_file[rel] = [info.id for info in doc.layers]
-                self._layer_names_by_file[rel] = [info.name for info in doc.layers]
-            except (PSDReadError, OSError) as exc:
-                log.warning("解析失败 %s：%s", rel, exc)
-
-        self._completion_announced = self._all_reviewed()
-
-        self.file_panel.set_task_info(task.task_name, task.task_type)
-        self.file_panel.set_files([r.relative_path for r in task.files])
-        self._preload_targets.clear()
-        self._extra_targets.clear()
-        self._pending_qimages.clear()
-        self._preload_scheduled = False
+        self._panels.bind(task.task_name, task.task_type, [r.relative_path for r in task.files])
         self._update_preload_label()
 
-        rel = task.current_file
-        if rel not in self._layer_ids_by_file:
-            rel = next(iter(self._layer_ids_by_file), "")
+        rel = self._session.initial_file
         if rel:
             self._request_open_file(rel, restore=True)
-        self._refresh_all_panels()
-        self._mark_dirty(save_immediately=False)
+        if not rel or self._pages.opening_file:
+            # 同步就绪或失败时，展示路径已经刷新过面板。
+            self._refresh_all_panels()
+        self._schedule_save()
         # 布局完成后重新定位一次（窗口尺寸此时才确定）；自动定位关闭时这一步
         # 改算「整页视角」，见 _reposition_after_layout。
         QTimer.singleShot(0, self._reposition_after_layout)
@@ -1406,6 +1138,52 @@ class MainWindow(QMainWindow):
         log.info("任务已加载：%s（%s）", task.task_name, task.task_type)
 
     # ================================================================= 关闭任务
+
+    def _save_before_close(self, action: str) -> bool:
+        """先写入防抖期内的进度。失败时保留工作现场，允许编辑和重试。"""
+        if self.task is None:
+            return True
+        self._autosave_timer.stop()
+        if self.save_task():
+            return True
+        QMessageBox.warning(
+            self,
+            action,
+            f"任务保存失败，已取消{action}以免丢失监制进度。\n"
+            "请检查进度文件路径、磁盘空间和文件权限后重试。\n\n"
+            f"原因：{self._session.save_error}",
+        )
+        return False
+
+    def _cancel_task_jobs(self) -> list[WorkerHandle]:
+        self._reports.discard_completion()
+        jobs = [job for job in (self._loading, *self._report_jobs.active()) if job]
+        for job in jobs:
+            job.cancel_for_close()
+        return jobs
+
+    def _prepare_close(self, action: str, *, already_saved: bool = False) -> bool:
+        """关闭和切换任务共用。任一后台操作未结束时，窗口继续持有任务。"""
+        # 保存失败的模态警告会继续处理 Qt 事件。先作废在途结果，防止它们
+        # 在警告期间覆盖尚未保存的任务；预加载则保留到保存成功以后再停。
+        jobs = self._cancel_task_jobs()
+        if not already_saved and not self._save_before_close(action):
+            return False
+
+        pending = [job.title for job in jobs if not job.wait_for_close(5000)]
+        if not pending:
+            # 先等一次性操作，超时时当前任务仍需预加载。停止预加载后才能
+            # 释放文档或启动桌面安装器（安装器会等待主进程退出）。
+            if self._preload.stop():
+                return True
+            pending.append("PSD 预加载")
+
+        QMessageBox.warning(
+            self, action,
+            f"等待后台操作结束超时：{'、'.join(pending)}。\n"
+            f"已取消{action}，请稍后重试。",
+        )
+        return False
 
     def close_task(self) -> None:
         """关闭当前任务（文件夹 / 单个 PSD），回到「未打开」状态。
@@ -1419,45 +1197,27 @@ class MainWindow(QMainWindow):
         - 停掉自动对比与拖框标注、作废预加载队列、释放文档与图层像素缓存，
           长时间开着多个任务不会积累内存。
         """
-        if self.task is None:
+        if self.task is None or not self._prepare_close("关闭当前任务"):
             return
         name = self.task.task_name
+        self._detach_task()
+        self._refresh_enabled_state()
+        self._refresh_title()
+        self.viewer.setFocus()
+        self.statusBar().showMessage("已关闭当前任务", 3000)
+        log.info("任务已关闭：%s", name)
 
-        # 后台仍在读任务数据的 worker（返修单 / 编号检查）：先取消并等待，
-        # 避免它们回调到已经清空的窗口状态（与 closeEvent 同一策略）
-        for worker in (self._report_worker, self._numbering_worker):
-            if worker is not None and worker.isRunning():
-                worker.request_cancel()
-                worker.wait(5000)
-
-        self._autosave_timer.stop()
-        if not self.save_task():
-            QMessageBox.warning(
-                self,
-                "关闭当前任务",
-                "任务保存失败，已取消关闭以免丢失监制进度。\n"
-                "请检查磁盘空间 / 文件权限后重试。\n\n"
-                f"原因：{self._save_error}",
-            )
-            return
-
+    def _detach_task(self) -> None:
+        """关闭任务或确认替换后，清空原任务的交互状态、资源和画布。"""
         # 交互状态复位：停对比（回 Original）→ 退出拖框/待标注
         self._compare.interrupt()
         self.viewer.cancel_pending()
         self.action_redraw.setChecked(False)
 
-        # 预加载：作废队列与在途请求（后台线程只读已创建文档，清空 _docs 后空转）
-        self._preload.set_preloads([], [])
-        self._preload.cancel_open()
-        self._pending_open = None
-        self._open_restore = False
-        self._close_open_progress()
-
-        # 任务数据与缓存（重载荷释放：见 _release_task_data）
         self._release_task_data()
+        self._preload = self._start_preloader()
 
         # 画布与面板回到初始空态
-        self.viewer.set_document(None)
         self.viewer.set_issues([])
         self.viewer.set_layer_outline(None)
         self.viewer.set_source(SOURCE_MERGED)
@@ -1466,213 +1226,76 @@ class MainWindow(QMainWindow):
         camera.zoom = 1.0
         self.zoom_label.setText("缩放：100%")
 
-        self.file_panel.clear()
-        self.layer_panel.set_layers([])
-        self.stats_panel.clear()
-        self.issue_panel.clear()
+        self._panels.clear()
 
         self._update_preload_label()          # 清空状态栏两阶段提示
         self._update_save_label(initial=True)
-        self._refresh_enabled_state()
-        self._refresh_title()
-        self.viewer.setFocus()
-        self.statusBar().showMessage("已关闭当前任务", 3000)
-        log.info("任务已关闭：%s", name)
 
     def _release_task_data(self) -> None:
-        """释放与当前任务绑定的全部重载荷，回到「无任务」数据态。
-
-        为什么单独抽一个方法
-        --------------------
-        窗口关闭（closeEvent）过去只停线程 + 存盘，**没有释放文档与图层像素
-        缓存**：实测每关一个窗口常驻内存只涨不落（真实尺寸 PSD 下约 110 MB/
-        窗口），开着多个任务或反复开关窗口会持续积累，最终把进程撑爆。
-        这里与 close_task() 共用同一段释放逻辑，保证「关任务」和「关窗口」
-        两条路径的释放行为不会再次分叉。
-
-        释放对象（都是随任务生命周期存在的重载荷）：
-        - _docs：每份 PSDDocument 持有 merged / 背景 numpy（全分辨率）；
-        - _layer_cache：图层像素 LRU（全分辨率 RGBA）；
-        - _pending_qimages：预加载预生成的 QImage；
-        - 以及各查询表 / 预加载调度状态。
-
-        幂等：无任务时调用无副作用；`task` 本身只置 None，任务文件不动
-        （落盘由调用方负责，见 close_task 的「先落盘再关闭」）。
-        """
-        # 先开启缓存新一代：预加载线程可能仍持有旧文档并在途写入像素，
-        # 递增代次后这些迟到写入会被丢弃，不会在 clear() 之后重新长回来。
-        self._layer_cache.begin_release()
-        self.task = None
-        self._base_dir = None
-        self._current_file = ""
-        self._current_index = -1
-        self._docs.clear()
-        self._layer_ids_by_file.clear()
-        self._layer_names_by_file.clear()
-        self._layer_cache.clear()
+        """窗口关闭和任务切换共用。保存成功、所有线程停止后才释放。"""
+        self._deferred_position = None
+        self._preload.release()
+        self._preload = None
+        self._close_open_progress()
+        self.viewer.set_document(None)
+        self._session.release()
+        self._reports.reset_for_task()
         self._warned_no_composite.clear()
-        self._pending_qimages.clear()
-        self._preload_targets.clear()
-        self._extra_targets.clear()
-        self._keep_set.clear()
-        self._evict_pending.clear()
-        self._evict_timer.stop()
-        self._evict_retries = 0
-        self._pinned_bg_key = None
-        self._preload_scheduled = False
-        self._completion_announced = False
-
-    # ================================================================= 文档管理
-
-    def _ensure_doc(self, rel: str) -> Optional[PSDDocument]:
-        if self._base_dir is None:
-            return None
-        doc = self._docs.get(rel)
-        if doc is None:
-            # 保留窗口之外的页不得因「迟到的预加载」重新住留：预加载线程
-            # 在切页后仍可能为旧页请求文档，若无条件重建就会把刚被驱逐的
-            # 文档对象重新塞回 _docs（真实尺寸下每份都很大）。
-            # 需要时后续正常打开路径会重新创建，不影响功能。
-            if self._preload_scheduled and rel not in self._keep_set:
-                if rel != self._current_file:
-                    return None
-            try:
-                doc = PSDDocument(self._base_dir / rel, layer_cache=self._layer_cache)
-            except PSDReadError:
-                log.exception("无法读取该 PSD 文件：%s", rel)
-                return None
-            self._docs[rel] = doc
-        return doc
 
     @property
     def current_doc(self) -> Optional[PSDDocument]:
-        return self._docs.get(self._current_file)
-
-    def _is_zero_layer_file(self, rel: str) -> bool:
-        """该 PSD 是否「0 图层文件」（解析成功，但 PSD 里没有任何图层）。
-
-        必须与「解析失败」区分开：读不出来的文件根本不在
-        `_layer_ids_by_file` 里，不能跟着一起算通过。0 图层文件没有可监制
-        的内容，按需求 §88 直接算通过（左侧文件列表 ✓），
-        图层区改显示说明文字（见 LayerPanel.ZERO_LAYER_PLACEHOLDER）；
-        只是显示口径，**不写任何图层状态**，任务文件不受影响。
-        """
-        return rel in self._layer_ids_by_file and not self._layer_ids_by_file[rel]
+        return self._pages.current
 
     # ================================================================= 导航（需求 §11～§13）
 
     def _on_file_activated(self, index: int) -> None:
-        if self.task is None or self._updating_panels:
-            return
-        if 0 <= index < len(self.task.files):
-            rel = self.task.files[index].relative_path
-            if rel != self._current_file:
-                self._switch_file(rel)
+        rel = self._session.file_at(index)
+        if rel == self.position.file:
+            # 点选当前页的别名不会触发切页刷新，仍需选中首条身份记录。
+            self._panels.restore_file(self._session.file_index)
+        self._switch_file(rel)
 
-    def _switch_file(self, rel: str) -> None:
-        self._compare.interrupt()
-        self._request_open_file(rel, restore=False)
+    def _switch_file(self, rel: str | None) -> None:
+        if rel and rel != self.position.file:
+            self._compare.interrupt()
+            self._request_open_file(rel, restore=False)
+        elif rel and self._pages.opening_file:
+            self._cancel_pending_open()
+            self._resume_deferred_position()
 
     def _request_open_file(self, rel: str, restore: bool) -> None:
-        """打开文件入口：merged 与目标图层均已预热走快路径；
-        否则交后台线程 + 进度框（UI 不冻结）。
+        self._cancel_pending_open(restore=False)
+        request = self._pages.request_file(rel, self.settings.position_mode, restore=restore)
+        if request is None:
+            self._open_failed(rel)
+        elif request.job is None:
+            self._show_file(request.target, request.document)
+        else:
+            self._preload.submit(request)
+            self._show_open_progress(rel)
 
-        快速连续切换时，新请求会替换未处理的旧请求（见 PreloadWorker）。
-        """
-        # 先把保留窗口切到目标页：_ensure_doc 会拒绝为窗口外页面重建文档
-        # （防迟到的预加载把已驱逐的大文档塞回来），所以顺序不能反。
-        if self.task is not None:
-            self._keep_set = self._window_keep_set(rel)
-        doc = self._ensure_doc(rel)
-        if doc is None:
-            QMessageBox.warning(self, "打开 PSD", f"无法读取该 PSD 文件：{rel}")
-            return
-        self._open_restore = restore
-        index = self._choose_layer_index(rel, restore)
-        layer_id = ""
-        if index is not None:
-            ids = self._layer_ids_by_file.get(rel, [])
-            if index < len(ids):
-                layer_id = ids[index]
-        # 快路径：merged 已缓存 且 目标图层像素已预热
-        #（否则 visual_bounds 会在 UI 线程提取像素造成半秒级卡顿）
-        if doc.has_merged() and self._target_layer_warm(doc, layer_id):
-            self._open_file_internal(rel, restore)
+    def _open_failed(self, rel: str) -> None:
+        self._preload.trim()
+        self._refresh_all_panels()
+        self._resume_deferred_position()
+        QMessageBox.warning(self, "打开 PSD", f"无法读取该 PSD 文件：{rel}")
+
+    def _show_file(self, target: Position, doc: PSDDocument) -> None:
+        """首帧和异步预热完成后走同一条提交、展示和保存路径。"""
+        if not self._session.select(target):
+            self._preload.trim()
             self._refresh_all_panels()
-            self._mark_dirty()
-            self.viewer.setFocus()
-            self._schedule_preloads(rel)
+            self._resume_deferred_position()
             return
-        # 未预热：后台提取 + 非模态忙碌进度框（不阻塞继续切换）
-        self._pending_open = (rel, "file")
-        self._preload.submit_open(rel, layer_id if self._layers_need_warm() else "")
-        self._show_open_progress(rel)
-
-    def _layers_need_warm(self) -> bool:
-        """图层视觉边界是否需要预热（阶段 B 的"图层"部分）。
-
-        快速定位模式（``POSITION_FAST``）只读 PSD 图层原始框，**永远不需要**
-        视觉边界 —— 这里返回 False，让预热队列只做背景图、切图层走同步路径。
-        与"图像预加载"无关：merged / bg 的预取照旧（那是显示与对比的必需品）。
-        """
-        return self.settings.position_mode != POSITION_FAST
-
-    def _layer_ready(self, info) -> bool:
-        """该图层现在能否直接定位（无需在 UI 线程解像素）。"""
-        return not self._layers_need_warm() or info.has_visual_bounds()
-
-    def _target_layer_warm(self, doc: PSDDocument, layer_id: str) -> bool:
-        """目标图层的视觉边界是否已计算（无需 UI 线程提取像素）。"""
-        if not self._layers_need_warm():
-            return True
-        if not layer_id:
-            return True
-        info = doc.layer_by_id(layer_id)
-        return info is None or info.has_visual_bounds()
-
-    def _choose_layer_index(self, rel: str, restore: bool) -> Optional[int]:
-        """目标图层选择（需求 §13）：restore 用上次位置；
-        否则优先第一个未监制，全部完成则回上次位置。"""
-        layer_ids = self._layer_ids_by_file.get(rel, [])
-        if not layer_ids:
-            return None
-        if restore:
-            index = None
-            if self.task and self.task.current_layer in layer_ids:
-                index = layer_ids.index(self.task.current_layer)
-            if index is None:
-                index = navigator.first_unreviewed_index(
-                    layer_ids, self.task.reviews, rel
-                )
-            return 0 if index is None else index
-        index = navigator.first_unreviewed_index(layer_ids, self.task.reviews, rel)
-        if index is None:
-            index = None
-            if self.task and self.task.current_layer in layer_ids:
-                index = layer_ids.index(self.task.current_layer)
-            return 0 if index is None else index
-        return index
-
-    def _open_file_internal(self, rel: str, restore: bool) -> None:
-        """打开 PSD 并选择图层（快路径：图像已缓存，需求 §12、§13）。
-
-        文档对象可能已被内存策略驱逐（窗口外），此处惰性重建。
-        """
-        doc = self._ensure_doc(rel)
-        if doc is None:
-            QMessageBox.warning(self, "打开 PSD", f"无法读取该 PSD 文件：{rel}")
-            return
-        self._current_file = rel
-        self._pin_current_bg()
+        self._deferred_position = None
+        # 进度框非模态，预热期间用户可能在原页重新开启对比。
+        self._compare.interrupt()
+        rel = target.file
         self.viewer.set_document(doc)
         self.viewer.set_source(SOURCE_MERGED)
         # 注入后台预热好的显示图像（首帧免 QImage 转换，消除切换卡顿）
-        warm_images = self._pending_qimages.pop(rel, None)
-        if warm_images:
-            if warm_images.get("merged") is not None:
-                self.viewer.inject_qimage(doc, SOURCE_MERGED, warm_images["merged"])
-            if warm_images.get("bg") is not None:
-                self.viewer.inject_qimage(doc, SOURCE_BG, warm_images["bg"])
+        for source, image in self._preload.take_images(rel).items():
+            self.viewer.inject_qimage(doc, source, image)
 
         # Original 必须来自 PSD 自带 merged image（需求 §2.3、§61）
         if rel not in self._warned_no_composite:
@@ -1690,96 +1313,46 @@ class MainWindow(QMainWindow):
                 self._warned_no_composite.add(rel)
                 QMessageBox.warning(self, "打开 PSD", f"无法读取该 PSD 文件：{rel}")
 
-        layer_ids = self._layer_ids_by_file.get(rel, [])
-        placeholder = ZERO_LAYER_PLACEHOLDER if self._is_zero_layer_file(rel) else ""
-        self.layer_panel.set_layers(
-            self._layer_names_by_file.get(rel, []), placeholder=placeholder
-        )
-
-        if not layer_ids:
-            # 0 图层文件（需求 §88）：没有图层 → 没有定位目标，用**画布**兜底，
-            # 一律摆成整页视角。**不看「自动定位与缩放」开关**：这类页唯一的视角
-            # 就是整页，开关在这里没有可切换的对象（见 docs/自动定位开关_技术设计.md）。
-            self._current_index = -1
-            self.viewer.set_issues(self._viewer_issues())
-            self._refresh_viewer_outline()
-            self._fit_page_view()
+        if self.current_doc is not doc:
+            # 警告框的嵌套事件循环可能已经切换或关闭任务。
             return
-
-        index = self._choose_layer_index(rel, restore)
-        # 打开 / 翻页的**第一帧**：开关开着 → 定位到当前图层；关着 → 不定位，
-        # 改由下面 _fit_page_view() 把画布摆到「整页视角」（只写一次相机，不抖）。
-        auto = self.settings.auto_locate
-        self._select_layer_internal(index, auto_position=auto)
-        if not auto:
+        if target.index < 0:
+            # 零图层页没有定位目标，始终摆成整页视角。
+            self._refresh_viewer_outline()
+        else:
+            self._show_current_layer()
+        if target.index < 0 or not self.settings.auto_locate:
             self._fit_page_view()
-        # 文件与图层都落定后再刷新方向键：_switch_file 是异步的，"刚设置
-        # _current_file"那一刻任务/图层状态还没确定，早刷新会算出错误的上/下边界。
-        self._refresh_nav_pad()
+        self._refresh_all_panels()
+        self._schedule_save()
+        self.viewer.setFocus()
+        self._preload.schedule(self.settings.position_mode)
 
     # -- 预加载与异步打开（大 PSD 切换不卡顿） -----------------------------
 
-    def _on_preload_done(self, rel: str, kind: str, ok: bool, images=None) -> None:
-        if images and (rel in self._keep_set or rel == self._current_file):
-            # 被驱逐文档的在途结果不再入池（避免窗口外残留）
-            # 重插字典键保持「最近预生成」序，供配额驱逐按最久未用挑选
-            slot = self._pending_qimages.pop(rel, {})
-            for source in ("merged", "bg"):
-                if images.get(source) is not None:
-                    slot[source] = images[source]
-            if slot:
-                self._pending_qimages[rel] = slot
-                self._trim_bg_qimages()
-        # 预加载目标告一段落：重试被 io 锁推迟的驱逐
-        self._drain_pending_evictions()
-        if kind == KIND_PRELOAD:
-            # 阶段 A（merged）完成：切换文件已可用
-            self._preload_targets.discard(rel)
-            self._update_preload_label()
-            return
-        if kind == KIND_EXTRA:
-            # 阶段 B（背景图/目标图层像素）完成
-            self._extra_targets.discard(rel)
-            self._update_preload_label()
-            if rel == self._current_file:
-                self._pin_current_bg()   # bg id 此刻已解析，补钉当前页
-                # 左右并排左栏在等 bg：到达后注入并重绘（从 merged 切到原图）。
-                # 不在 paint 里触发提取，避免打开大图时 UI 线程卡 0.3～1s。
-                doc = self.current_doc
-                bg_image = images.get("bg") if images else None
-                if (
-                    self.viewer.split_mode
-                    and doc is not None
-                    and bg_image is not None
-                ):
-                    self.viewer.inject_qimage(doc, SOURCE_BG, bg_image)
-            return
-        # open 结果：统一按单一 pending 标记分派（文件 / 图层），过期结果丢弃
-        pending = self._pending_open
-        if pending is None or pending[0] != rel:
-            return
-        self._pending_open = None
+    def _start_preloader(self) -> PreloadDriver:
+        driver = PreloadDriver(self._pages, effective_memory_policy(self.settings.memory_policy), self)
+        driver.open_finished.connect(self._on_open_finished)
+        driver.progress_changed.connect(self._update_preload_label)
+        driver.background_ready.connect(self._on_background_ready)
+        return driver
+
+    def _on_background_ready(self, image) -> None:
+        if self.viewer.split_mode and self.current_doc is not None:
+            self.viewer.inject_qimage(self.current_doc, SOURCE_BG, image)
+
+    def _on_open_finished(self, request: OpenRequest, ok: bool) -> None:
         self._close_open_progress()
-        if pending[1] == "layer":
-            _, _, index = pending
-            if ok and self.current_doc is not None:
-                self._select_layer_internal(index)
-                self._refresh_layer_selection()
-                self._mark_dirty()
-                # 慢路径也把焦点还给画布：与快路径（_request_layer_switch
-                # 命中已预热边界）保持一致。进度框是非模态的，关闭后焦点
-                # 可能停在按钮上，单键快捷键（Enter/Space/←→）就按不动了。
-                self.viewer.setFocus()
-            return
-        # 文件打开
-        if not ok:
-            QMessageBox.warning(self, "打开 PSD", f"无法读取该 PSD 文件：{rel}")
-            return
-        self._open_file_internal(rel, self._open_restore)
-        self._refresh_all_panels()
-        self._mark_dirty()
-        self.viewer.setFocus()
-        self._schedule_preloads(rel)
+        if request.kind == "layer":
+            if ok and request.document is self.current_doc:
+                self._select_layer(request.target)
+            else:
+                self._panels.restore_layer(self.position.index)
+                self._resume_deferred_position()
+        elif ok:
+            self._show_file(request.target, request.document)
+        else:
+            self._open_failed(request.target.file)
 
     def _show_open_progress(self, rel: str) -> None:
         if self._open_dialog is None:
@@ -1817,259 +1390,21 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.viewer.setFocus()
 
-    def _on_open_progress_cancelled(self) -> None:
-        self._preload.cancel_open()
-        self._pending_open = None
+    def _cancel_pending_open(self, *, restore: bool = True) -> None:
+        request = self._preload.cancel()
+        if request is None:
+            return
         self._close_open_progress()
+        if restore:
+            if request.kind == "file":
+                self._refresh_all_panels()
+            else:
+                self._panels.restore_layer(self.position.index)
+
+    def _on_open_progress_cancelled(self) -> None:
+        self._cancel_pending_open()
+        self._resume_deferred_position()
         self.statusBar().showMessage("已取消打开", 3000)
-
-    def _window_keep_set(self, rel: str) -> set:
-        """以 rel 为当前页的驱逐保留窗口 = 当前页 + 全部邻域（与预热范围同源）。
-
-        与 _current_keep_set 的区别：那个以「已生效」的 _current_file 为准，
-        这个接受调用方指定的目标页——切页时必须**先**用目标页刷新窗口，
-        否则目标页会被当成窗口外页面拒绝创建（见 _ensure_doc 的迟到预加载防护）。
-        """
-        if self.task is None:
-            return set()
-        order = [r.relative_path for r in self.task.files]
-        try:
-            i = order.index(rel)
-        except ValueError:
-            return {rel}
-        return {
-            order[i + d]
-            for d in preload_window_offsets()
-            if 0 <= i + d < len(order)
-        }
-
-    def _schedule_preloads(self, rel: str) -> None:
-        """预加载当前文件邻域（后 3 个 + 前 1 个），并回收窗口外大图内存。
-
-        两阶段队列（见 PreloadWorker）：
-        - 阶段 A：候选文件的 merged image（切换关键路径，优先铺开）；
-        - 阶段 B：背景图（自动对比用）+ 目标图层像素（定位缩放用），
-          当前文件优先。
-        """
-        if self.task is None:
-            return
-        order = [r.relative_path for r in self.task.files]
-        try:
-            i = order.index(rel)
-        except ValueError:
-            return
-        # 邻域（平台分档，见 config/settings.preload_window_offsets）：
-        # 桌面 = 后 3 + 前 1；Android = 后 1 + 前 1。
-        offsets = preload_window_offsets()
-        candidates: List[str] = [
-            order[i + d]
-            for d in offsets
-            if d != 0 and 0 <= i + d < len(order)
-        ]
-        # 驱逐保留窗口 = 当前页 + 全部邻域（与预热范围同源）
-        keep = self._window_keep_set(rel)
-
-        def target_layer_of(target_rel: str) -> str:
-            index = self._choose_layer_index(target_rel, restore=False)
-            if index is None:
-                return ""
-            ids = self._layer_ids_by_file.get(target_rel, [])
-            return ids[index] if index < len(ids) else ""
-
-        merged_jobs: List[Tuple[str, str]] = []
-        extra_jobs: List[Tuple[str, str]] = []
-        # 当前文件与邻域文件：后台预热背景图 + 全部图层的视觉边界
-        #（任意文件的任意 ←→ 图层切换免等待）；已完成的部分跳过，
-        # 避免重复排队。流式加载/驱逐后窗口内邻域文档可能缺失，
-        # 此处惰性创建保证预加载覆盖（否则新邻居永不入队，切换必走慢路径）。
-        # 快速定位模式（Android 默认）只补背景图：图层视觉边界永远不算，
-        # 任务里的 layer_id 传空串即可（PreloadWorker._warm_layer("") 直接返回，
-        # 预加载代码本身零改动）；merged / bg 的预取照旧，不受定位模式影响。
-        for c in [rel, *candidates]:
-            doc = self._docs.get(c)
-            if doc is None:
-                doc = self._ensure_doc(c)
-                if doc is None:
-                    continue
-            if not doc.has_merged():
-                merged_jobs.append((c, target_layer_of(c)))
-            warm_spec = self._extra_warm_spec(doc)
-            if warm_spec is not None:
-                extra_jobs.append((c, warm_spec))
-
-        self._preload_targets = {r for r, _ in merged_jobs}
-        self._extra_targets = {r for r, _ in extra_jobs}
-        self._keep_set = keep
-        self._preload.set_preloads(merged_jobs, extra_jobs)
-        self._preload_scheduled = True
-        self._update_preload_label()
-
-        # 内存策略：释放窗口外文档的 merged/bg 与预热显示图
-        #（图层树与 LRU 保留）。release_images 非阻塞：后台仍在
-        # 提取的文档自动跳过，下轮再回收。
-        for r in order:
-            if r in keep:
-                continue
-            doc = self._docs.get(r)
-            if doc is not None:
-                doc.release_images()
-            self._pending_qimages.pop(r, None)
-        # 内存策略：窗口外完整文档对象驱逐（psd-tools 结构 ≈ 文件大小，
-        # 是最大的随书增长内存池）。驱逐后重看时 _ensure_doc 惰性重建。
-        self._evict_outside_window(keep)
-
-    def _extra_warm_spec(self, doc: PSDDocument) -> Optional[str]:
-        """阶段 B 该给这个文档排什么任务（None = 不需要排队）。
-
-        - ``WARM_ALL``：视觉定位模式且图层边界还没算过 → 背景图 + 全部图层；
-        - ``""``：只需背景图（快速定位模式，或图层已预热完但 bg 还没有）；
-        - ``None``：背景图与图层都齐了。
-
-        返回值直接作为预加载任务的 ``layer_id``：空串会命中
-        ``PreloadWorker._warm_layer("")`` 的早退分支（只做 ``prepare_bg``），
-        因此本模块不需要给预加载线程传"定位模式"。
-        """
-        if self._layers_need_warm() and not self._all_layers_warm(doc):
-            return WARM_ALL
-        if not doc.has_bg():
-            return ""
-        return None
-
-    @staticmethod
-    def _all_layers_warm(doc: PSDDocument) -> bool:
-        """文档全部图层的视觉边界是否已计算（图层切换免提取）。
-
-        已标记「全量预热完成」的文档直接视为就绪（个别失败图层不重试）。
-        """
-        return doc.all_layers_warmed or all(
-            info.has_visual_bounds() for info in doc.layers
-        )
-
-    # -- 内存策略（三档热应用 / 驱逐 / 钉住 / bg QImage 池配额） -----------
-
-    def _apply_memory_policy(self) -> None:
-        """按设置档位热应用 LRU 预算与 bg QImage 池配额（无需重启）。
-
-        档位先过 effective_memory_policy()：它负责平台侧规整（Android 恒激进）
-        与非法值回落。设置对象本身已是规整后的值，这里再兜一层，防的是将来
-        有人绕过设置读取直接改字段。
-        """
-        policy = effective_memory_policy(self.settings.memory_policy)
-        cfg = _MEMORY_POLICIES.get(policy)
-        if cfg is None:   # effective_memory_policy 保证不会走到这里，防御性回落
-            log.warning("未知内存策略 %r，回落 balanced", policy)
-            cfg = _MEMORY_POLICIES["balanced"]
-        self._layer_cache.set_max_bytes(cfg["lru_bytes"])
-        self._bg_qimage_quota = cfg["bg_qimage_bytes"]
-        self._trim_bg_qimages()
-
-    def _trim_bg_qimages(self) -> None:
-        """bg QImage 池超配额时按「最久未预生成」驱逐（当前页除外）。
-
-        merged QImage 不参与配额（窗口有界，且是切页关键路径）。
-        """
-        total = 0
-        for slot in self._pending_qimages.values():
-            bg = slot.get("bg")
-            if bg is not None:
-                total += int(bg.sizeInBytes())
-        if total <= self._bg_qimage_quota:
-            return
-        for rel in list(self._pending_qimages):   # 插入序 = 最旧在前
-            if rel == self._current_file:
-                continue
-            slot = self._pending_qimages.get(rel)
-            if slot is None or slot.get("bg") is None:
-                continue
-            total -= int(slot["bg"].sizeInBytes())
-            del slot["bg"]
-            if not slot:
-                self._pending_qimages.pop(rel, None)
-            if total <= self._bg_qimage_quota:
-                return
-
-    def _pin_current_bg(self) -> None:
-        """钉住当前文档的 bg 条目（LRU 淘汰时跳过），解钉旧页。
-
-        bg id 未解析（None）时跳过：LRU 条目尚不存在，等阶段 B
-        完成后由 _on_preload_done 补钉；钉住集与条目存在性解耦。
-        """
-        if self._pinned_bg_key is not None:
-            self._layer_cache.unpin(*self._pinned_bg_key)
-            self._pinned_bg_key = None
-        doc = self.current_doc
-        if doc is None:
-            return
-        bg_id = doc.resolved_bg_layer_id()
-        if bg_id:
-            key = (str(doc.path), bg_id)
-            self._layer_cache.pin(*key)
-            self._pinned_bg_key = key
-
-    def _current_keep_set(self) -> set:
-        """驱逐保留窗口：当前页 + 邻域（范围按平台，见 preload_window_offsets）。
-
-        桌面 = 当前 + 后 3 + 前 1 + 前 2 松弛（共 6 页）；Android = 前 1 + 当前
-        + 后 1（共 3 页）。
-        """
-        if self.task is None or not self._current_file:
-            return set()
-        return self._window_keep_set(self._current_file)
-
-    def _evict_outside_window(self, keep: set) -> None:
-        """驱逐窗口外的完整文档对象（psd-tools 结构 ≈ 文件大小，
-        是唯一随书本页数线性增长的内存池）。
-
-        保护规则：当前页 / 在途打开目标 / io 锁被预加载线程占用
-        的文档跳过本轮（下次调度再试）；监制进度数据（task 模型
-        与图层 id/名称缓存）与文档对象解耦，驱逐不影响进度。
-        """
-        for rel in list(self._docs):
-            if rel in keep or rel == self._current_file:
-                self._evict_pending.discard(rel)
-                continue
-            pending = self._pending_open
-            if pending is not None and pending[0] == rel:
-                continue
-            doc = self._docs.get(rel)
-            if doc is None:
-                self._evict_pending.discard(rel)
-                continue
-            # 非阻塞拿锁：后台正在提取则跳过，避免 UI 卡在锁上
-            if not doc._io_lock.acquire(blocking=False):
-                # 锁被预加载线程占着 → 记入待驱逐集，等该线程交还后再收。
-                # 只跳过不重试会让窗口外文档永久驻留（实测切到 p08 后
-                # p01 因预加载在途而留在 _docs），内存窗口就形同虚设。
-                self._evict_pending.add(rel)
-                continue
-            try:
-                self._docs.pop(rel, None)
-                self._pending_qimages.pop(rel, None)
-                self._evict_pending.discard(rel)
-                doc.release()   # 释放 merged/bg + 按路径逐出共享 LRU 条目
-            finally:
-                doc._io_lock.release()
-
-    def _drain_pending_evictions(self) -> None:
-        """重试因 io 锁被占而推迟的驱逐（无待驱逐项时零开销）。
-
-        预加载线程是一次性的短任务，完成一个目标后锁即交还；每当预加载
-        结果回到主线程就重试一次，窗口外文档随即被回收，不会永久驻留。
-
-        单靠回调还不够：文档的 io 锁覆盖整段像素提取，若预加载线程手上
-        还压着整队邻域任务，排队期间窗口外文档会一直挂着。所以待驱逐集
-        非空时再挂一个短定时器持续重试——有界（最多 _EVICT_RETRY_MAX 次），
-        锁一空出来就收，避免"只在队列全部跑完才回收"。
-        """
-        if not self._evict_pending:
-            self._evict_retries = 0
-            return
-        self._evict_outside_window(self._current_keep_set())
-        if self._evict_pending and self._evict_retries < _EVICT_RETRY_MAX:
-            self._evict_retries += 1
-            self._evict_timer.start(_EVICT_RETRY_MS)
-        else:
-            self._evict_retries = 0
 
     def _update_preload_label(self) -> None:
         """两阶段独立显示：图像预加载（A）在左、阶段 B 在右。
@@ -2078,22 +1413,28 @@ class MainWindow(QMainWindow):
         视觉边界），快速模式只剩背景图 —— 文案必须如实反映，不能把
         "没有预热"说成"预热完成"。
         """
-        if self.task is None or not self._preload_scheduled:
+        progress = self._pages.progress
+        if progress is None:
             self.preload_label.setText("")
             self.warmup_label.setText("")
             return
-        if self._preload_targets:
-            self.preload_label.setText(f"图像预加载中…（{len(self._preload_targets)}）")
+        if progress.merged:
+            self.preload_label.setText(f"图像预加载中…（{progress.merged}）")
             self.preload_label.setStyleSheet("color: #f5a623;")
         else:
             self.preload_label.setText("图像预加载完成")
             self.preload_label.setStyleSheet("color: #4caf50;")
-        warm_layers = self._layers_need_warm()
-        if self._extra_targets:
+        warm_layers = self.settings.position_mode != POSITION_FAST
+        doc = self.current_doc
+        if doc is not None and doc.bg_error:
+            # 并排模式会在背景不可用时显示两份合成图，提示不能等到用户按对比键。
+            self.warmup_label.setText("背景图层解码失败，无法对比")
+            self.warmup_label.setStyleSheet("color: #f5a623;")
+        elif progress.extra:
             text = (
-                f"图层预热中…（{len(self._extra_targets)}）"
+                f"图层预热中…（{progress.extra}）"
                 if warm_layers
-                else f"背景图准备中…（{len(self._extra_targets)}）"
+                else f"背景图准备中…（{progress.extra}）"
             )
             self.warmup_label.setText(text)
             self.warmup_label.setStyleSheet("color: #f5a623;")
@@ -2103,38 +1444,24 @@ class MainWindow(QMainWindow):
             )
             self.warmup_label.setStyleSheet("color: #4caf50;")
 
-    def _select_layer_internal(self, index: int, *, auto_position: Optional[bool] = None) -> None:
-        """切换图层统一行为（需求 §12）：停对比 → Original → 切换 → 定位 → 缩放。
-
-        ``auto_position``：本次是否自动居中与缩放。
-        - ``None``（默认）：跟随设置「切换图层时自动定位与缩放」（``auto_locate``），
-          图层切换走这一支；
-        - ``True`` / ``False``：显式指定（打开文件 / 翻页的首帧由 ``_open_file_internal``
-          直接传开关值：开 → 定位到当前图层，关 → 不定位、改摆整页视角）。
-
-        关闭自动定位时**只跳过那一次相机调用**：蓝色虚线框照旧刷新（它要的图层
-        数据与自动定位同源，见 _refresh_viewer_outline），也**不能**提前 return，
-        否则蓝框会跟着一起消失。
-        """
-        self._compare.interrupt()
-        doc = self.current_doc
-        if doc is None or not (0 <= index < len(doc.layers)):
-            self._current_index = -1
-            self._refresh_viewer_outline()   # 清除上一个图层残留的虚线框
-            self._refresh_nav_pad()
+    def _select_layer(self, target: Position) -> None:
+        if self.current_doc is None or not self._session.select(target):
             return
-        self._current_index = index
-        info = doc.layers[index]
-        if self.task is not None:
-            self.task.current_file = self._current_file
-            self.task.current_layer = info.id
-        self._refresh_nav_pad()          # 图层位置变了 → 刷新方向键置灰
+        self._deferred_position = None
+        self._compare.interrupt()
+        self._show_current_layer()
+        selection = project_selection(self._session)
+        self._panels.select(selection)
+        self.viewer.set_issues(selection.visible_issues(self.settings.issue_scope))
+        self._refresh_nav_pad()
+        self._schedule_save()
+        self.viewer.setFocus()
 
-        self.viewer.set_issues(self._viewer_issues())
+    def _show_current_layer(self) -> None:
+        """无论是否自动定位都刷新蓝框。"""
+        info = self.current_doc.layers[self.position.index]
         self._refresh_viewer_outline()
-        if auto_position is None:
-            auto_position = self.settings.auto_locate
-        if auto_position:
+        if self.settings.auto_locate:
             # 自动定位 + 自动缩放（需求 §17、§20；bg / bg 拷贝 可用独立比例，§20.2）
             self.viewer.recenter_on_layer(
                 info,
@@ -2144,58 +1471,34 @@ class MainWindow(QMainWindow):
         else:
             # 画布保持不动，只用蓝框提示当前图层（需求方 2026-10 开关）
             log.debug("自动定位已关闭：切到图层 %s 只刷新蓝框", info.id)
-        self._refresh_issue_panel()
-        self.viewer.setFocus()
 
     def prev_psd(self) -> None:
-        if self.task is None:
-            return
-        idx = navigator.prev_file_index(self.task, self._current_file)
-        if idx is not None:
-            self._switch_file(self.task.files[idx].relative_path)
+        self._switch_file(self._session.adjacent_file(-1))
 
     def next_psd(self) -> None:
-        if self.task is None:
-            return
-        idx = navigator.next_file_index(self.task, self._current_file)
-        if idx is not None:
-            self._switch_file(self.task.files[idx].relative_path)
+        self._switch_file(self._session.adjacent_file(1))
 
     def _request_layer_switch(self, index: int) -> None:
-        """图层切换入口：可直接定位走快路径；否则交后台线程预热（进度框）。
-
-        「可直接定位」在视觉模式下 = 视觉边界已算过；快速模式下恒为真
-        （定位只读 PSD 图层原始框，根本不需要预热）。
-        """
-        doc = self.current_doc
-        if doc is None or not (0 <= index < len(doc.layers)):
+        if self._session.layer_at(index) is None:
             return
-        info = doc.layers[index]
-        if self._layer_ready(info):
-            self._select_layer_internal(index)
-            self._refresh_layer_selection()
-            self._mark_dirty()
-            self.viewer.setFocus()
+        if index == self.position.index:
+            # 这次请求已包含当前层定位，用户若取消预热，不再自动重试。
+            self._deferred_position = None
+        self._cancel_pending_open()
+        request = self._pages.request_layer(index, self.settings.position_mode)
+        if request is None:
             return
-        # 未预热：后台提取视觉边界（merged 已缓存，仅图层像素）
-        self._pending_open = (self._current_file, "layer", index)
-        self._preload.submit_open(self._current_file, info.id)
-        self._show_open_progress(f"{self._current_file} / {info.name}")
-
-    def _on_layer_activated(self, index: int) -> None:
-        if self._updating_panels:
-            return
-        self._request_layer_switch(index)
+        if request.job is None:
+            self._select_layer(request.target)
+        else:
+            self._preload.submit(request)
+            self._show_open_progress(f"{request.target.file} / {request.document.layers[index].name}")
 
     def prev_layer(self) -> None:
-        if self.current_doc is None or self._current_index <= 0:
-            return
-        self._request_layer_switch(self._current_index - 1)
+        self._request_layer_switch(self.position.index - 1)
 
     def next_layer(self) -> None:
-        if self.current_doc is None or self._current_index >= len(self.current_doc.layers) - 1:
-            return
-        self._request_layer_switch(self._current_index + 1)
+        self._request_layer_switch(self.position.index + 1)
 
     def _effective_display_ratio(self, info) -> float:
         """这次自动缩放该用哪个比例（需求 §20.2：bg / bg 拷贝 可用独立值）。
@@ -2239,10 +1542,10 @@ class MainWindow(QMainWindow):
         doc = self.current_doc
         if doc is None:
             return
-        if not (0 <= self._current_index < len(doc.layers)):
+        if not (0 <= self.position.index < len(doc.layers)):
             self._fit_page_view()
             return
-        info = doc.layers[self._current_index]
+        info = doc.layers[self.position.index]
         self.viewer.recenter_on_layer(
             info,
             self._effective_display_ratio(info),
@@ -2253,7 +1556,7 @@ class MainWindow(QMainWindow):
         """整页基准视角：整页居中 + 显示比例 100%。
 
         两个调用场景：
-        - 「自动定位与缩放」关闭时的翻页 / 打开文件（见 _open_file_internal）；
+        - 「自动定位与缩放」关闭时的翻页 / 打开文件（见 _show_file）；
         - **0 图层文件**（需求 §88）：没有图层可定位，只能用画布兜底——
           与开关无关，这类页永远按整页显示。
 
@@ -2288,130 +1591,81 @@ class MainWindow(QMainWindow):
     # ================================================================= 监制操作（需求 §14～§16）
 
     def mark_pass(self) -> None:
-        if self.task is None or self.current_doc is None or self._current_index < 0:
-            return
-        self._compare.interrupt()
-        info = self.current_doc.layers[self._current_index]
-        status = self.task.status_of(self._current_file, info.id)
-        if status == UNREVIEWED:
-            self.task.set_status(self._current_file, info.id, PASSED)
-            log.info("图层通过：%s/%s", self._current_file, info.id)
-        self._refresh_all_panels()
-        self._mark_dirty()
-        self._advance_to_next_unreviewed()
+        self._set_current_status(PASSED, source="keyboard")
 
     def mark_fail(self) -> None:
-        if self.task is None or self.current_doc is None or self._current_index < 0:
-            return
-        self._compare.interrupt()
-        info = self.current_doc.layers[self._current_index]
-        self.task.set_status(self._current_file, info.id, FAILED)
-        self._completion_announced = False   # 内容还会变（拖框批注）→ 允许再次触发
-        self.issue_panel.set_hint(
-            "已标记 ✗ 未通过 — 可拖框添加问题或输入自定义批注；"
-            f"{self._display_key(self.settings.binding('pass_layer') or 'Return')} 跳到下一个未监制图层。"
-        )
-        self._refresh_all_panels()
-        self._mark_dirty()
-        self.viewer.setFocus()
-        self._hint_if_all_reviewed()
-        log.info("图层未通过：%s/%s", self._current_file, info.id)
+        self._set_current_status(FAILED, source="keyboard")
 
     def _on_status_change_requested(self, status: str) -> None:
-        if self.task is None or self.current_doc is None or self._current_index < 0:
+        self._set_current_status(status, source="panel")
+
+    def _set_current_status(
+        self, status: str, *, source: Literal["keyboard", "panel", "annotation"]
+    ) -> None:
+        """Enter 只判定未监制层，面板可改判，新增标注留在原层继续编辑。"""
+        if self.task is None or self.current_doc is None or self.position.index < 0:
             return
-        info = self.current_doc.layers[self._current_index]
-        self.task.set_status(self._current_file, info.id, status)
-        self.issue_panel.set_hint("")
-        self._refresh_all_panels()
-        self._refresh_viewer_issues()
-        self._mark_dirty()
+        if source == "keyboard":
+            self._compare.interrupt()
+        info = self.current_doc.layers[self.position.index]
+        advance = source == "keyboard" and status == PASSED
+        changed = self.task.set_status(
+            self.position.file, info.id, status, only_if_unreviewed=advance
+        )
+        if source == "panel":
+            self.issue_panel.set_hint("")
+        # 即使图层原先就未通过，新加的问题仍要刷新和保存。
+        if changed or source == "annotation":
+            self._review_changed()
+        if source == "keyboard" and changed:
+            log.info("图层%s：%s/%s", "通过" if advance else "未通过", self.position.file, info.id)
+        if advance:
+            self._advance_to_next_unreviewed()
+            return
         self.viewer.setFocus()
-        if status == FAILED:
-            # 未通过通常紧接着拖框/写批注：只提示，不弹窗、不提前生成
-            self._completion_announced = False
-            self._hint_if_all_reviewed()
-        else:
+        if source == "annotation":
+            return  # 拖框模式有自己的提示和连续标注逻辑
+        if status != FAILED:
             self._on_all_reviewed()
+        elif not self._reports.announced:
+            if source == "keyboard":
+                self.issue_panel.set_hint(
+                    "已标记 ✗ 未通过 — 可拖框添加问题或输入自定义批注；"
+                    f"{self._shortcuts.display_key('pass_layer')} 跳到下一个未监制图层。"
+                )
+            self._hint_if_all_reviewed()
+
+    def _review_changed(self) -> None:
+        """一次监制或问题变更只安排一次防抖保存。"""
+        self._reports.review_changed()
+        self._refresh_all_panels()
+        self._session.mark_changed()
+        self._schedule_save()
 
     def _advance_to_next_unreviewed(self) -> None:
-        """Enter 后的自动跳转（需求 §15、§44）。"""
-        if self.task is None:
-            return
-        doc = self.current_doc
-        if doc is None:
-            return
-        layer_ids = self._layer_ids_by_file.get(self._current_file, [])
-        idx = navigator.next_unreviewed_in_list(
-            layer_ids, self.task.reviews, self._current_file, self._current_index
-        )
-        if idx is not None:
-            # 统一走图层切换通道（快路径/异步预热）
-            self._request_layer_switch(idx)
-            return
-
-        # 当前 PSD 完成 → 寻找下一个仍有未监制图层的 PSD（需求 §66）
-        order = [r.relative_path for r in self.task.files]
-        try:
-            cur = order.index(self._current_file)
-        except ValueError:
-            cur = -1
-        for offset in range(1, len(order) + 1):
-            rel = order[(cur + offset) % len(order)]
-            ids = self._layer_ids_by_file.get(rel, [])
-            if any(
-                self.task.status_of(rel, lid) == UNREVIEWED for lid in ids
-            ):
-                self._switch_file(rel)
-                return
-
-        self._on_all_reviewed()
-
-    def _all_reviewed(self) -> bool:
-        """任务是否所有可监制图层都已检查（需求 §44）。"""
-        if self.task is None:
-            return False
-        counts = self.task.count_all(self._layer_ids_by_file)
-        return counts["total"] > 0 and counts["unreviewed"] == 0
+        target = self._session.next_unreviewed()
+        if target is None:
+            self._on_all_reviewed()
+        elif target.file == self.position.file:
+            self._request_layer_switch(target.index)
+        else:
+            self._switch_file(target.file)
 
     def _on_all_reviewed(self) -> None:
-        """全部图层已检查（需求 §44、§46）。
-
-        - 同一次「完成」只提示一次、只自动生成一次返修单：连按 Enter 不会
-          反复弹窗、反复生成；
-        - 之后若又改动了内容（补问题、改状态等），标志复位，下次完成时会
-          重新提示并按设置重新生成；
-        - 是否自动生成返修单由设置「完成监制后自动生成返修单」控制（默认开）；
-        - 会弹选项窗口时（自动生成 + 设置「生成返修单前显示选项窗口」都开），
-          由那个窗口顶部的「✓ 所有图层已检查完成」承担完成告知，这里不再先弹
-          提示框——完成流程只打断一次（需求 §86.3）；
-        - 在选项窗口里点「取消」不会自动重来：本次完成已经提示过，需要时按
-          Ctrl+R 手动生成（需求 §86.4）。
-        """
-        if not self._all_reviewed():
-            self._completion_announced = False      # 有图层回到未监制 → 复位
+        request = self._reports.prepare(self.settings, completed=True)
+        if request is None:
             return
-        if self._completion_announced:
-            return
-        self._completion_announced = True
         self.issue_panel.set_hint("")
-        # 只有「自动生成 + 选项窗口」同时成立时窗口才会出现并接手完成告知
-        dialog_carries_notice = (
-            self.settings.generate_pdf_on_complete
-            and self.settings.report_show_options
-        )
-        if not dialog_carries_notice:
+        if request.show_notice:
             QMessageBox.information(
-                self,
-                "监制完成",
-                "所有图层已经检查。\n\n任务：%s" % (self.task.task_name if self.task else ""),
+                self, "监制完成", f"所有图层已经检查。\n\n任务：{request.task.task_name}",
             )
-        if self.settings.generate_pdf_on_complete:
-            self._generate_report(completed=dialog_carries_notice)
+        if request.generate:
+            self._generate_report(request)
 
     def _hint_if_all_reviewed(self) -> None:
         """刚标记未通过时通常还要拖框批注：只给状态栏提示，不弹窗打断。"""
-        if not self._all_reviewed():
+        if not self._session.all_reviewed():
             return
         tail = "按 Enter 结束并生成返修单" if self.settings.generate_pdf_on_complete else "按 Enter 结束"
         self.statusBar().showMessage(f"所有图层已检查 — {tail}", 5000)
@@ -2423,11 +1677,13 @@ class MainWindow(QMainWindow):
         # 切回闪切请到设置页改「对比形式」，模式会写入配置。
         if self.settings.compare_form == "split":
             return
-        if self.current_doc is None:
+        doc = self.current_doc
+        if doc is None:
             return
         # 预取 bg 图像，避免闪切中途卡顿（需求 §59：不重新读取）
-        if self.current_doc.bg_image() is None:
-            self.statusBar().showMessage("未找到可用背景图层，无法对比", 3000)
+        if doc.bg_image() is None:
+            reason = doc.bg_error or "未找到可用背景图层"
+            self.statusBar().showMessage(f"{reason}，无法对比", 3000)
             return
         if self.settings.compare_mode == "manual":
             # 手动挡：按一下切一次，无运行/停止状态
@@ -2439,7 +1695,7 @@ class MainWindow(QMainWindow):
         self._compare.start()
 
     def _update_compare_action_text(self) -> None:
-        key = self._display_key(self.settings.binding("toggle_compare") or "Space")
+        key = self._shortcuts.display_key("toggle_compare")
         if self.settings.compare_mode == "manual":
             self.action_compare.setText(f"对比切换 ({key})")
         elif self._compare.is_running:
@@ -2464,7 +1720,6 @@ class MainWindow(QMainWindow):
         finally:
             self._applying_compare_ui = False
         self.viewer.set_split_mode(self.settings.compare_form == "split")
-        self._update_shortcut_hints()   # 内含 _update_compare_action_text
         self._refresh_enabled_state()   # 并排下 action_compare 置灰
 
     def _on_compare_display_changed(self, state: str) -> None:
@@ -2506,7 +1761,7 @@ class MainWindow(QMainWindow):
 
     def _on_issue_key(self, type_name: str) -> None:
         """方式 A：快捷键选类型 → 拖框（需求 §35、§37）。"""
-        if self.task is None or self.current_doc is None or self._current_index < 0:
+        if self.task is None or self.current_doc is None or self.position.index < 0:
             return
         self._compare.interrupt()   # 需求 §40：停止对比后创建
         self.viewer.set_pending_type(type_name)
@@ -2516,13 +1771,14 @@ class MainWindow(QMainWindow):
     def _on_issue_drawn(
         self, issue_type: str, x: float, y: float, w: float, h: float, auto: bool = False
     ) -> None:
+        keys = self._shortcuts.issue_keys
         dialog = IssueDialog(
-            self._issue_type_names(),
+            list(keys),
             self,
             default_type=issue_type,
             rect=(x, y, w, h),
             title=f"添加问题：{issue_type}",
-            type_keys=self._issue_key_map(),
+            type_keys=keys,
             auto_pick=auto,
         )
         if dialog.exec() == IssueDialog.DialogCode.Accepted:
@@ -2540,11 +1796,12 @@ class MainWindow(QMainWindow):
         问题类型快捷键直接选定并跳到批注框（手动拖框保持原逻辑）。
         """
         self._compare.interrupt()
+        keys = self._shortcuts.issue_keys
         dialog = IssueDialog(
-            self._issue_type_names(),
+            list(keys),
             self,
             rect=(x, y, w, h),
-            type_keys=self._issue_key_map(),
+            type_keys=keys,
             auto_pick=auto,
         )
         if dialog.exec() == IssueDialog.DialogCode.Accepted:
@@ -2559,24 +1816,24 @@ class MainWindow(QMainWindow):
         对称外扩，因此中心与虚线框中心完全一致。随后走与手动拖框完全相同的
         流程：已选问题类型 → 直接建该类型；否则弹对话框选类型。
         """
-        if self.task is None or self.current_doc is None or self._current_index < 0:
+        if self.task is None or self.current_doc is None or self.position.index < 0:
             return
         if not self.viewer.any_issue_mode():
             self.statusBar().showMessage(
                 f"自动框选：请先进入拖框模式（"
-                f"{self._display_key(self.settings.binding('redraw_mode') or 'R')} 红框模式，"
+                f"{self._shortcuts.display_key('redraw_mode')} 红框模式，"
                 f"或按问题类型快捷键）",
                 5000,
             )
             self.issue_panel.set_hint(
                 self._annotation_hint(
                     "自动框选需先进入拖框模式：按 "
-                    f"{self._display_key(self.settings.binding('redraw_mode') or 'R')}"
+                    f"{self._shortcuts.display_key('redraw_mode')}"
                     " 或问题类型快捷键"
                 )
             )
             return
-        info = self.current_doc.layers[self._current_index]
+        info = self.current_doc.layers[self.position.index]
         rect = auto_box_rect(info, position_mode=self.settings.position_mode)
         if rect is None:
             self.statusBar().showMessage(
@@ -2586,7 +1843,7 @@ class MainWindow(QMainWindow):
         self._compare.interrupt()
         x, y, w, h = rect
         pending = self.viewer.pending_type
-        log.info("自动框选：%s %s → %s", self._current_file, info.id, rect)
+        log.info("自动框选：%s %s → %s", self.position.file, info.id, rect)
         if pending is not None:
             self._on_issue_drawn(pending, x, y, w, h, auto=True)
         else:
@@ -2599,7 +1856,7 @@ class MainWindow(QMainWindow):
             if self.settings.continuous_annotation
             else "标完一个自动退出"
         )
-        cancel = self._display_key(self.settings.binding("cancel_operation") or "Esc")
+        cancel = self._shortcuts.display_key("cancel_operation")
         return f"{prefix}（{tail}；{cancel} 取消）"
 
     def _after_issue_draw(self, rearm_type: Optional[str]) -> None:
@@ -2625,15 +1882,19 @@ class MainWindow(QMainWindow):
 
     def _on_continuous_toggled(self, enabled: bool) -> None:
         """「连续标注」开关：立即生效并持久化。"""
-        self.settings.continuous_annotation = bool(enabled)
-        self._save_settings()
+        if not self._save_settings(replace(self.settings, continuous_annotation=bool(enabled))):
+            self.issue_panel.set_continuous(self.settings.continuous_annotation)
+            return
         self.statusBar().showMessage(
             "连续标注：开启（标完一个问题仍保持拖框模式）"
             if enabled
             else "连续标注：关闭（标完一个问题自动退出拖框模式）",
             4000,
         )
-        # 提示文案随开关刷新（正在拖框时立即反映新语义）
+        self._refresh_annotation_hint()
+
+    def _refresh_annotation_hint(self) -> None:
+        """正在拖框时，连续标注开关和退出键的改动都应立即可见。"""
         if self.viewer.any_issue_mode():
             if self.viewer.pending_type is not None:
                 prefix = f"请在画布上拖拽红框：{self.viewer.pending_type}"
@@ -2643,23 +1904,17 @@ class MainWindow(QMainWindow):
 
     def _on_custom_comment(self) -> None:
         """自定义批注（需求 §36），无红框。"""
-        if self.task is None or self.current_doc is None or self._current_index < 0:
+        if self.task is None or self.current_doc is None or self.position.index < 0:
             return
         self._compare.interrupt()
+        keys = self._shortcuts.issue_keys
         dialog = IssueDialog(
-            self._issue_type_names(), self, default_type="其它",
+            list(keys), self, default_type="其它",
             title="自定义批注",
-            type_keys=self._issue_key_map(),
+            type_keys=keys,
         )
         if dialog.exec() == IssueDialog.DialogCode.Accepted:
             self._commit_new_issue(*dialog.result_values(), rect=(0, 0, 0, 0))
-
-    def _refresh_viewer_issues(self) -> None:
-        """问题变化后刷新 Viewer 红框 Overlay（需求 §39）。
-
-        显示范围跟随设置（见 _viewer_issues）：默认显示当前页全部问题。
-        """
-        self.viewer.set_issues(self._viewer_issues())
 
     def _refresh_viewer_outline(self) -> None:
         """刷新当前图层的蓝色虚线框（设置中可关闭）。
@@ -2673,8 +1928,8 @@ class MainWindow(QMainWindow):
         """
         doc = self.current_doc
         info = (
-            doc.layers[self._current_index]
-            if doc is not None and 0 <= self._current_index < len(doc.layers)
+            doc.layers[self.position.index]
+            if doc is not None and 0 <= self.position.index < len(doc.layers)
             else None
         )
         outline = None
@@ -2685,160 +1940,51 @@ class MainWindow(QMainWindow):
                 outline = layer_visual_bounds(info)
         self.viewer.set_layer_outline(outline)
 
-    def _viewer_issues(self) -> List[Issue]:
-        """Veiwer 当前应显示的问题集合。
-
-        - issue_scope == "page"（默认）：当前 PSD 的全部问题（跨图层），
-          翻到哪页就看全哪页的标注，便于整页通盘检查；
-        - issue_scope == "layer"：仅当前图层的问题（旧版本行为）。
-        """
-        if self.task is None:
-            return []
-        if self.settings.issue_scope == "layer":
-            if self.current_doc is None or self._current_index < 0:
-                return []
-            info = self.current_doc.layers[self._current_index]
-            return self.task.issues_for(self._current_file, info.id)
-        return self.task.issues_for_file(self._current_file)
-
     def _commit_new_issue(self, issue_type: str, comment: str, rect) -> None:
-        if self.task is None or self.current_doc is None or self._current_index < 0:
+        if self.task is None or self.current_doc is None or self.position.index < 0:
             return
-        info = self.current_doc.layers[self._current_index]
+        info = self.current_doc.layers[self.position.index]
         self.task.add_issue(
-            self._current_file, info.id, info.name, issue_type, comment, rect
+            self.position.file, info.id, info.name, issue_type, comment, rect
         )
-        self.task.set_status(self._current_file, info.id, FAILED)
-        self._refresh_all_panels()
-        self._refresh_viewer_issues()
-        self._mark_dirty()
-        self._completion_announced = False   # 内容已变：允许再次触发自动生成
-        self.viewer.setFocus()
+        self._set_current_status(FAILED, source="annotation")
 
     def _on_edit_issue(self, issue_id: str) -> None:
-        if self.task is None:
+        task = self.task
+        if task is None:
             return
-        issue = next((i for i in self.task.issues if i.issue_id == issue_id), None)
+        issue = task.issue_by_id(issue_id)
         if issue is None:
             return
+        keys = self._shortcuts.issue_keys
         dialog = IssueDialog(
-            self._issue_type_names(), self, issue=issue, title="编辑问题",
-            type_keys=self._issue_key_map(),
+            list(keys), self, issue=issue, title="编辑问题",
+            type_keys=keys,
         )
-        if dialog.exec() == IssueDialog.DialogCode.Accepted:
-            issue_type, comment = dialog.result_values()
-            issue.type = issue_type
-            issue.comment = comment
-            self._refresh_all_panels()
-            self._refresh_viewer_issues()
-            self._mark_dirty()
-            self._completion_announced = False
+        if dialog.exec() != IssueDialog.DialogCode.Accepted or self.task is not task:
+            return
+        if task.update_issue(issue_id, *dialog.result_values()):
+            self._review_changed()
 
     def _on_delete_issue(self, issue_id: str) -> None:
-        if self.task is None:
-            return
-        self.task.remove_issue(issue_id)
-        self._refresh_all_panels()
-        self._refresh_viewer_issues()
-        self._mark_dirty()
-        self._completion_announced = False
+        if self.task is not None and self.task.remove_issue(issue_id):
+            self._review_changed()
 
     # ================================================================= 问题编号检查/重排
 
     def check_issue_numbers(self) -> None:
-        """按 PSD / 图层顺序检查并重排问题编号（显式触发，不在标记时维护）。
-
-        编号在新增时取「最大值 + 1」：删除问题、或回头给前面的 PSD 补问题
-        会造成空号/跳号，红框徽标与问题面板的 #编号看起来就不对。这里按
-        文档顺序重排为 1..N，扫描过程在后台线程执行（进度框，界面不卡死），
-        结果回主线程一次性写回并立即保存。
-
-        同一次检查还会把「标记未通过但未注明问题」的图层改回未监制。
-        结果统一用弹窗呈现（不写状态栏）。
-        """
+        """显式检查，扫描阶段保留原有的防抖保存。"""
         if self.task is None:
             QMessageBox.information(self, "检查问题编号", "请先打开 PSD 或文件夹。")
             return
-        if self._numbering_worker is not None:
-            # 上一轮仍在进行（或结果尚未处理）→ 忽略重复请求
-            return
+        self._report_jobs.check_numbering()
 
-        self._autosave_timer.stop()   # 避免与重排后的保存交错
-        worker = NumberingWorker(self.task, dict(self._layer_ids_by_file))
-        dialog = QProgressDialog("准备检查…", "取消", 0, 1, self)
-        dialog.setWindowTitle("检查问题编号")
-        dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        dialog.setMinimumDuration(0)
-        dialog.setMinimumWidth(460)
-        dialog.setAutoClose(True)
-        # 与「打开任务」一致：autoReset 会在值到达 100% 时触发 reset 并连带
-        # canceled 信号，由 _close_numbering_ui 统一关闭。
-        dialog.setAutoReset(False)
-
-        worker.progress.connect(self._on_numbering_progress)
-        worker.succeeded.connect(self._on_numbering_finished)
-        worker.failed.connect(self._on_numbering_failed)
-        dialog.canceled.connect(worker.request_cancel)
-
-        self._numbering_worker = worker
-        self._numbering_dialog = dialog
-        self.action_renumber.setEnabled(False)
-        dialog.show()
-        worker.start()
-
-    def _on_numbering_progress(self, done: int, total: int, message: str) -> None:
-        dialog = self._numbering_dialog
-        if dialog is None:
-            return
-        dialog.setMaximum(max(total, 1))
-        dialog.setValue(min(done, total))
-        # 模态进度框的 setValue 内部会 pump 事件循环，可能重入导致对话框
-        # 已被关闭（self._numbering_dialog 置 None），需复查后再更新文案。
-        if self._numbering_dialog is dialog:
-            dialog.setLabelText(message)
-
-    def _close_numbering_ui(self) -> None:
-        self.action_renumber.setEnabled(self.task is not None)
-        if self._numbering_dialog is not None:
-            # 先断开 canceled：close() 可能触发该信号导致重入
-            try:
-                self._numbering_dialog.canceled.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            self._numbering_dialog.close()
-            self._numbering_dialog.deleteLater()
-            self._numbering_dialog = None
-        if self._numbering_worker is not None:
-            worker = self._numbering_worker
-            self._numbering_worker = None
-            worker.deleteLater()
-
-    def _on_numbering_failed(self, message: str) -> None:
-        self._close_numbering_ui()
-        QMessageBox.critical(
-            self,
-            "检查问题编号",
-            f"检查问题编号失败：\n{message}\n\n详情见 logs/mangaproof.log。",
-        )
-
-    def _on_numbering_finished(self, result) -> None:
-        self._close_numbering_ui()
-        if result.kind == NUMBERING_CANCELLED:
-            return
-        plan = result.plan
-        apply_numbering(self.task, plan)
-        if plan.changed:
-            # 图层可能被改回未监制：允许下次真正完成时重新走完成流程
-            self._completion_announced = False
+    def _on_numbering_finished(self, plan: NumberingPlan) -> None:
+        self._reports.apply_numbering(plan)
         self._refresh_all_panels()
-        self._refresh_viewer_issues()
-        self.save_task()      # 编号 / 状态已变更：立即落盘（不等防抖）
+        if self.save_task():  # 只有成功写回后才可取消先前的防抖保存。
+            self._autosave_timer.stop()
         QMessageBox.information(self, "检查结果", self._numbering_report(plan))
-        log.info(
-            "问题编号检查完成：共 %d 个，修正 %d 个，归属不明 %d 个，"
-            "撤销未通过标记 %d 个图层",
-            plan.total, plan.fixed, plan.orphans, plan.reset,
-        )
 
     def _numbering_report(self, plan: NumberingPlan) -> str:
         """「检查结果」弹窗正文：编号修正 + 未通过标记撤销（正文顶格，不缩进）。"""
@@ -2881,7 +2027,7 @@ class MainWindow(QMainWindow):
             self.viewer.set_redraw_mode(checked)
 
     def _on_add_issue_requested(self) -> None:
-        if self.task is None or self.current_doc is None or self._current_index < 0:
+        if self.task is None or self.current_doc is None or self.position.index < 0:
             return
         self._compare.interrupt()
         self.viewer.set_redraw_mode(True)
@@ -2906,48 +2052,24 @@ class MainWindow(QMainWindow):
     # ================================================================= 保存（需求 §8～§9）
 
     def progress_file_path(self) -> Optional[Path]:
-        if self.task is None or self._base_dir is None:
-            return None
-        if self.task.task_type == "single":
-            if self.task.files:
-                return progress_path_for_single(self._base_dir / self.task.files[0].relative_path)
-            return None
-        return progress_path_for_folder(self._base_dir)
+        return self._session.progress_path
 
-    def _mark_dirty(self, save_immediately: bool = False) -> None:
+    def _schedule_save(self) -> None:
         self._update_save_label(initial=False)
-        if save_immediately:
-            self.save_task()
-        else:
-            self._autosave_timer.start()
+        self._autosave_timer.start()
 
     def save_task(self) -> bool:
-        """保存任务，返回是否成功（无任务 / 无进度文件路径时视为成功）。
-
-        自动保存、Ctrl+S、生成返修单都不看返回值；只有「关闭当前任务」用它
-        判断要不要中止关闭——保存失败（磁盘满 / 只读 / 权限）时宁可留在原地，
-        也不静默丢弃监制进度。
-        """
+        """无任务时直接成功。有任务时只有进度文件写入成功才允许关闭。"""
         if self.task is None:
             return True
-        path = self.progress_file_path()
-        if path is None:
-            return True
-        try:
-            persistence.save_task(self.task, path)
-        except OSError as exc:
-            log.exception("保存任务失败")
-            self._save_error = str(exc)
-            self._update_save_label(initial=False, error=str(exc))
+        if not self._session.save(persistence.save_task):
+            self._update_save_label(error=self._session.save_error)
             return False
-        self._save_error = ""
-        self._update_save_label(initial=False, saved=True)
-        log.info("任务已保存：%s", path)
+        self._update_save_label(saved=True)
         return True
 
     def _update_save_label(self, initial: bool = False, saved: bool = False, error: str = ""):
         if initial:
-            self._save_error = ""
             self.save_label.setText("未打开任务")
         elif error:
             self.save_label.setText(f"保存失败：{error}")
@@ -2964,160 +2086,70 @@ class MainWindow(QMainWindow):
 
     def generate_report_dialog(self) -> None:
         """手动生成入口（工具栏 / Ctrl+R）。"""
-        if self.task is None or self._base_dir is None:
+        if self._manual_report_blocked():
+            return
+        request = self._reports.prepare(self.settings)
+        if request is None:
             QMessageBox.information(self, "生成返修单", "请先打开 PSD 或文件夹。")
             return
         self.save_task()
-        self._generate_report()
+        self._generate_report(request)
 
-    def _generate_report(self, completed: bool = False) -> None:
-        """生成返修单：手动（Ctrl+R）与「全部图层完成」后的自动生成共用这条路。
+    def _manual_report_blocked(self) -> bool:
+        """Ctrl+R 独立于工具栏动作，后台忙时仍给出提示。"""
+        if not self._report_jobs.busy:
+            return False
+        message = "问题编号检查尚未结束，请稍后再生成返修单。" if self._report_jobs.numbering else "正在生成返修单…"
+        self.statusBar().showMessage(message, 3000)
+        return True
 
-        是否先弹选项窗口由设置 `report_show_options` 决定（需求 §86：两条触发
-        路径共用同一个开关，不再一条弹一条不弹）；关闭时直接用设置里的名称 /
-        页面图像格式 / JPEG 质量 / 总览表选项生成。
-
-        completed：本次是否由「全部图层已检查完成」触发——选项窗口据此在顶部
-        显示完成告知，替代原先单独弹的「监制完成」提示框（见 _on_all_reviewed）。
-        """
-        if self.task is None or self._base_dir is None:
-            return
-        default_name = default_report_name(
-            self.task.task_type,
-            self._base_dir,
-            psd_file_name=(
-                self.task.files[0].file_name if self.task.files else ""
-            ),
-        )
-
-        name = self.settings.report_name or default_name
-        if self.settings.report_show_options:
-            incomplete = self.task.count_all(self._layer_ids_by_file)["unreviewed"] > 0
+    def _generate_report(self, request: ReportRequest) -> None:
+        """手动与完成监制后自动生成共用选项窗口。"""
+        options = request.options
+        if request.show_options:
             dialog = ReportDialog(
-                name,
-                self.task.task_name,
-                incomplete,
-                self,
-                image_format=self.settings.report_image_format,
-                jpeg_quality=self.settings.report_jpeg_quality,
-                hide_clean_files=self.settings.report_hide_clean_files,
-                completed=completed,
+                options.name, request.task.task_name, request.incomplete, self,
+                image_format=options.image_format, jpeg_quality=options.jpeg_quality,
+                hide_clean_files=options.hide_clean_files, completed=request.completed,
             )
-            if dialog.exec() != ReportDialog.DialogCode.Accepted:
+            if dialog.exec() != ReportDialog.DialogCode.Accepted or self.task is not request.task:
+                self._reports.discard_completion(request)
                 return
-            name = dialog.report_name()
-            # 生成选项（图片压缩 / 总览表隐藏干净页）记回设置，下次沿用
-            if (
-                dialog.image_format() != self.settings.report_image_format
-                or dialog.jpeg_quality() != self.settings.report_jpeg_quality
-                or dialog.hide_clean_files() != self.settings.report_hide_clean_files
-            ):
-                self.settings.report_image_format = dialog.image_format()
-                self.settings.report_jpeg_quality = dialog.jpeg_quality()
-                self.settings.report_hide_clean_files = dialog.hide_clean_files()
-                self._save_settings()
+            options = ReportOptions(
+                dialog.report_name(), dialog.image_format(), dialog.jpeg_quality(),
+                dialog.hide_clean_files(),
+            )
+            draft = options.settings_draft(self.settings)
+            if draft is not None:
+                self._save_settings(draft, warning="所选生成选项只用于本次返修单。")
+        if request.completed:
+            if not self._reports.confirm_completion(request, options):
+                return
+            if self._report_jobs.busy:
+                self.statusBar().showMessage("当前操作结束后，将重新核对并生成返修单。", 5000)
+            else:
+                self._start_confirmed_report()
+        elif not self._manual_report_blocked():  # 选项或设置告警的模态窗口可能处理了新的命令。
+            self._report_jobs.generate(replace(request, options=options))
 
-        out_path = resolve_report_path(self._base_dir, name, default_name)
-        # 确保全部任务文件的图层 id 都已扫描（每个 PSD 只解析一次，需求 §59）
-        for record in self.task.files:
-            if record.relative_path not in self._layer_ids_by_file:
-                doc = self._ensure_doc(record.relative_path)
-                if doc is not None:
-                    self._layer_ids_by_file[record.relative_path] = [
-                        info.id for info in doc.layers
-                    ]
-                    self._layer_names_by_file[record.relative_path] = [
-                        info.name for info in doc.layers
-                    ]
+    def _start_confirmed_report(self) -> None:
+        if request := self._reports.take_completion():
+            self._report_jobs.generate(request)
 
-        self._start_report(out_path)
-
-    # -- 后台生成（进度框 + 防 GUI 卡死） ----------------------------------
-
-    def _start_report(self, out_path: Path) -> None:
-        """把返修单生成交给后台线程，UI 显示页面级进度（可取消）。"""
-        if self._report_worker is not None:
-            # 上一轮生成仍在进行（或结果尚未处理）→ 忽略重复请求，
-            # 避免同时开两个 worker / 关掉新进度框
-            self.statusBar().showMessage("正在生成返修单…", 3000)
-            return
-
-        worker = ReportWorker(
-            self.task,
-            dict(self._layer_ids_by_file),
-            out_path,
-            base_dir=self._base_dir,
-            docs=self._docs,           # 已打开文档快照（worker 内部再复制一份）
-            layer_cache=self._layer_cache,
-            image_format=self.settings.report_image_format,
-            image_quality=self.settings.report_jpeg_quality,
-            hide_clean_files=self.settings.report_hide_clean_files,
-        )
-        dialog = QProgressDialog("准备返修单…", "取消", 0, 1, self)
-        dialog.setWindowTitle("生成返修单")
-        dialog.setWindowModality(Qt.WindowModality.WindowModal)
-        dialog.setMinimumDuration(0)
-        dialog.setMinimumWidth(460)
-        dialog.setAutoClose(True)
-        # 与「打开任务」一致：autoReset 会在值到达 100% 时触发 reset 并连带
-        # canceled 信号，由 _close_report_ui 统一关闭，无需自动重置。
-        dialog.setAutoReset(False)
-
-        worker.progress.connect(self._on_report_progress)
-        worker.succeeded.connect(self._on_report_finished)
-        worker.failed.connect(self._on_report_failed)
-        dialog.canceled.connect(worker.request_cancel)
-
-        self._report_worker = worker
-        self._report_dialog = dialog
-        self.action_report.setEnabled(False)
-        dialog.show()
-        worker.start()
-
-    def _on_report_progress(self, done: int, total: int, message: str) -> None:
-        dialog = self._report_dialog
-        if dialog is None:
-            return
-        dialog.setMaximum(max(total, 1))
-        dialog.setValue(min(done, total))
-        # 模态进度框的 setValue 内部会 pump 事件循环，可能重入导致对话框
-        # 已被关闭（self._report_dialog 置 None），需复查后再更新文案。
-        if self._report_dialog is dialog:
-            dialog.setLabelText(message)
-
-    def _close_report_ui(self) -> None:
-        self.action_report.setEnabled(self.task is not None)
-        if self._report_dialog is not None:
-            # 先断开 canceled：close() 可能触发该信号导致重入
-            try:
-                self._report_dialog.canceled.disconnect()
-            except (RuntimeError, TypeError):
-                pass
-            self._report_dialog.close()
-            self._report_dialog.deleteLater()
-            self._report_dialog = None
-        if self._report_worker is not None:
-            worker = self._report_worker
-            self._report_worker = None
-            worker.deleteLater()
-
-    def _on_report_failed(self, message: str) -> None:
-        self._close_report_ui()
+    def _on_report_job_failed(self, title: str, message: str) -> None:
         QMessageBox.critical(
-            self,
-            "生成返修单",
-            f"生成返修单失败：\n{message}\n\n详情见 logs/mangaproof.log。",
+            self, title, f"{title}失败：\n{message}\n\n详情见 logs/mangaproof.log。",
         )
 
-    def _on_report_finished(self, result) -> None:
-        self._close_report_ui()
-        if result.kind == REPORT_CANCELLED:
-            self.statusBar().showMessage("已取消生成返修单", 3000)
+    def _on_report_finished(self, path: Path | None) -> None:
+        if path is None:
+            message = "已取消上一份返修单，正在生成新返修单…" if self._report_jobs.reporting else "已取消生成返修单"
+            self.statusBar().showMessage(message, 3000)
             return
         # 报告按需重开的文档对象及时回收，避免驻留
-        self._evict_outside_window(self._current_keep_set())
-        QMessageBox.information(self, "生成返修单", f"已生成：\n{result.path}")
-        log.info("返修单已生成：%s", result.path)
+        self._preload.trim()
+        QMessageBox.information(self, "生成返修单", f"已生成：\n{path}")
+        log.info("返修单已生成：%s", path)
 
     # ================================================================= 首次使用引导
 
@@ -3151,153 +2183,137 @@ class MainWindow(QMainWindow):
         )
         self.settings_banner.setVisible(show)
 
-    def _save_settings(self) -> None:
-        """保存设置的统一入口（顺手刷新首次使用提醒条的状态）。"""
-        self.settings_manager.save()
-        self._refresh_settings_banner()
+    def _save_settings(self, draft: Settings | None = None, *, warning: str = "") -> bool:
+        """成功后刷新首次使用提醒。快捷操作失败只提示状态栏，避免反复打断。"""
+        saved = (
+            self.settings_manager.save() if draft is None else self.settings_manager.save(draft)
+        )
+        if saved:
+            self._refresh_settings_banner()
+            return True
+        reason = self.settings_manager.last_save_error
+        if warning:
+            QMessageBox.warning(
+                QApplication.activeModalWidget() or self, "设置保存失败",
+                f"{warning}\n\n{reason}",
+            )
+        else:
+            self.statusBar().showMessage(f"设置保存失败，已保留原设置。{reason}", 8000)
+        return False
+
+    def _commit_dialog_settings(self, draft: Settings) -> bool:
+        return self._save_settings(draft, warning="设置未写入，请处理后重试。")
 
     # ================================================================= 设置
 
-    def _refresh_scheme_state(self) -> None:
-        """重新读取方案目录并解析当前方案（不负责重建快捷键）。"""
-        self.scheme_store.refresh()
-        resolved = self._resolve_active_scheme()
-        self.settings.issue_scheme = resolved
-
-    def _handle_pending_after_scheme_change(self) -> None:
-        """Q47：切换方案后，待选类型仍存在则保留，否则清空并退出拖框。"""
-        pending = self.viewer.pending_type
-        if pending is None:
-            return
-        if pending not in self._issue_type_names():
-            self.viewer.cancel_pending()
-            self.issue_panel.set_hint("")
-
     def open_settings_dialog(self, intro: str = "") -> None:
+        previous = replace(self.settings)
         dialog = SettingsDialog(
             self.settings,
             self.scheme_store,
             self,
             intro=intro,
-            persist_settings=self._save_settings,
+            commit_settings=self._commit_dialog_settings,
         )
-        accepted = dialog.exec() == SettingsDialog.DialogCode.Accepted
-        if accepted:
-            old_form = self.settings.compare_form
-            old_position_mode = self.settings.position_mode
-            old_auto_locate = self.settings.auto_locate
-            dialog.apply_to(self.settings)
-            self._refresh_scheme_state()
-            self._save_settings()
-            self._handle_pending_after_scheme_change()
-            self._rebuild_shortcuts()
-            self._apply_compare_settings()
-            self._apply_memory_policy()   # 内存策略档位热应用
-            self.viewer.set_wheel_mode(self.settings.wheel_mode)
-            # 蓝框线宽热应用（与开/关、定位依据无关，先下发再刷新蓝框）
-            self.viewer.set_outline_pen_width(self.settings.layer_outline_width)
-            self._refresh_viewer_issues()  # 红框显示范围（整页/仅当前图层）热应用
-            idx = self.ratio_combo.findData(self.settings.layer_display_ratio)
-            self.ratio_combo.setCurrentIndex(max(0, idx))
-            # 「定位当前图层」按钮 tooltip 常显当前定位依据 + 自动定位状态
-            self._refresh_position_mode_ui()
-            # 对比形式变化 = 视口从整窗变半栏（或反向）：必须按新视口重算一次相机。
-            # 复用布局完成后的 _reposition_after_layout()：auto_locate 开 → 当前图层
-            # 适配新视口；关 → 整页适配新视口（Q8）。
-            form_changed = old_form != self.settings.compare_form
-            if form_changed:
-                self._reposition_after_layout()
-                if self.settings.compare_form == "split":
-                    self.statusBar().showMessage("左原图 / 右成品图", 3000)
-            # 定位依据可能变了：蓝框语义、预热策略、当前视图都要跟着变
-            mode_changed = old_position_mode != self.settings.position_mode
-            if mode_changed:
-                self._on_position_mode_changed(old_position_mode)
-            else:
-                self._refresh_viewer_outline()  # 蓝色虚线边界框开关热应用
-                # 自动定位关闭时改设置**不挪画布**（改个快捷键画布就跳回图层太刺眼）；
-                # 反之把它从关改成开时立刻定位一次，让开关"看得见效果"。
-                # 对比形式刚变过时已经重算过相机，这里不重复跳。
-                if self.settings.auto_locate and not form_changed:
-                    self.recenter_current_layer()
-            if old_auto_locate != self.settings.auto_locate:
-                log.info("自动定位与缩放：%s", "开" if self.settings.auto_locate else "关")
-            # 控制台开关即时生效（打包产物下隐藏/恢复控制台窗口）。
-            # AllocConsole 可能阻塞数百毫秒，放后台线程避免 UI 卡顿。
-            import threading
+        try:
+            accepted = dialog.exec() == SettingsDialog.DialogCode.Accepted
+        finally:
+            dialog.deleteLater()
 
-            from mangaproof.console import apply_console_visibility
+        # 方案文件的编辑、改名独立提交，取消主设置也要读回（Q13/Q29）。
+        self.scheme_store.refresh()
+        self._apply_shortcuts()
+        if not accepted:
+            return
 
-            threading.Thread(
-                target=apply_console_visibility,
-                args=(self.settings,),
-                daemon=True,
-            ).start()
-            self._notify_ui_scale_restart_needed()
-        else:
-            # 方案管理弹窗的文件写入/重命名即时生效（即使主设置取消，Q13/Q29）：
-            # 重新读方案文件并刷新运行期快捷键与提示（不改变用户其他设置）。
-            self._refresh_scheme_state()
-            self._handle_pending_after_scheme_change()
-            self._rebuild_shortcuts()
-
-    def _on_position_mode_changed(self, old_mode: str) -> None:
-        """「图层定位依据」热切换：刷新蓝框/视图，并重新排预加载队列。
-
-        切到快速模式：重新定位立即生效，预热队列改回"只补背景图"；
-        切回视觉模式：当前图层若还没算过视觉边界，走带进度框的异步路径
-        （`_request_layer_switch`），避免在 UI 线程里解图层像素造成冻结。
-
-        **不弹状态栏消息**（2026-10-21 需求方）：底栏左侧是常驻提示区，
-        改设置这种"用户自己刚做完的动作"没必要再回显一遍，反而会盖掉
-        正在显示的提示。当前依据常显在「定位当前图层」按钮 tooltip 与
-        阶段 B 文案里，够用了。
-        """
+        changes = SettingsChanges.between(
+            previous, self.settings, startup_ui_scale=self._startup_ui_scale,
+        )
+        self._apply_compare_settings()
+        self._preload.apply_policy(effective_memory_policy(self.settings.memory_policy))
+        self.viewer.set_wheel_mode(self.settings.wheel_mode)
+        self.viewer.set_outline_pen_width(self.settings.layer_outline_width)
+        selection = project_selection(self._session)
+        self.viewer.set_issues(selection.visible_issues(self.settings.issue_scope))
+        self._sync_ratio_combo()
         self._refresh_position_mode_ui()
+        self._apply_position_settings(changes)
+
+        if changes.entered_split:
+            self.statusBar().showMessage("左原图 / 右成品图", 3000)
+        if previous.auto_locate != self.settings.auto_locate:
+            log.info("自动定位与缩放：%s", "开" if self.settings.auto_locate else "关")
+        if changes.console_changed:
+            schedule_console_visibility(self.settings.hide_console, facts=self._platform)
+        if changes.restart_scale is not None:
+            self._notify_ui_scale_restart_needed(*changes.restart_scale)
+
+    def _apply_position_settings(self, changes: SettingsChanges) -> None:
+        """同时切换分屏与定位依据时，也要等视觉边界预热后再刷新相机和蓝框。"""
+        self._deferred_position = None
+        if not self.settings.show_layer_outline:
+            # 关闭蓝框不依赖像素，预热尚未返回或随后取消都要立即清掉。
+            self.viewer.set_layer_outline(None)
+        if changes.camera == "page":
+            self._fit_page_view()
+
+        if changes.position_mode_changed:
+            request = self._pages.replan_open_file(self.settings.position_mode)
+            if request is not None:
+                self._preload.submit(request)
+        if self._pages.warming_current_layer:
+            if self.settings.position_mode != POSITION_FAST:
+                # 非模态进度框仍在等待，完成信号会应用本次设置。
+                return
+            # 已切回快速模式，过期的视觉预热不能重新移动相机。
+            self._cancel_pending_open()
         doc = self.current_doc
         current = (
-            doc.layers[self._current_index]
-            if doc is not None and 0 <= self._current_index < len(doc.layers)
+            doc.layers[self.position.index]
+            if doc is not None and 0 <= self.position.index < len(doc.layers)
             else None
         )
-        if current is not None and not self._layer_ready(current):
-            # 切回视觉模式且当前层未预热：异步预热后自动定位（进度框可见）
-            self._request_layer_switch(self._current_index)
-        else:
+        if layer_ready(current, self.settings.position_mode):
             self._refresh_viewer_outline()
-            # 自动定位关闭时不挪画布，只换蓝框语义（与切图层同一口径）
-            if self.settings.auto_locate:
+            if changes.camera == "layer":
                 self.recenter_current_layer()
-        if self.task is not None and self._current_file:
-            self._schedule_preloads(self._current_file)
-        log.info("定位依据切换：%s → %s", old_mode, self.settings.position_mode)
+        elif self._open_dialog is None:
+            self._request_layer_switch(self.position.index)
+        else:
+            # 前台队列先完成导航。若切换失败或被取消，原页仍须应用新定位。
+            self._deferred_position = self.position
+        if changes.position_mode_changed and self.task is not None and self.position.file:
+            self._preload.schedule(self.settings.position_mode)
 
-    def _notify_ui_scale_restart_needed(self) -> None:
-        """界面缩放（Android 专有）改动后提示需重启应用。
+    def _resume_deferred_position(self) -> None:
+        """仅在导航最终停留于原页原层时，按最新设置复用异步定位路径。"""
+        if self._deferred_position == self.position:
+            self._request_layer_switch(self.position.index)
 
-        Qt 只在启动时读一次 QT_SCALE_FACTOR（见 config/settings.apply_startup_ui_scale），
-        所以本次会话改不了，必须重启才完全生效——这里如实告知，不做"假装生效"。
-        桌面端恒为 1.0，不会进入提示分支。
-        """
-        if not android_ui_scaling():
-            return
-        if abs(self.settings.ui_scale - effective_ui_scale()) < 1e-9:
-            return
+    def _notify_ui_scale_restart_needed(self, current: float, selected: float) -> None:
         QMessageBox.information(
             self,
             "界面缩放",
             "界面缩放已保存。\n\n"
-            f"当前显示仍为 {int(round(effective_ui_scale() * 100))}%，"
-            f"新设置的 {int(round(self.settings.ui_scale * 100))}% 需要"
+            f"当前显示仍为 {int(round(current * 100))}%，"
+            f"新设置的 {int(round(selected * 100))}% 需要"
             "**重启应用**后完全生效。",
         )
+
+    def _sync_ratio_combo(self) -> None:
+        with QSignalBlocker(self.ratio_combo):
+            ratio = self.settings.layer_display_ratio
+            if self.ratio_combo.findData(ratio) < 0:
+                self.ratio_combo.addItem(f"{ratio * 100:g}%", ratio)
+            self.ratio_combo.setCurrentIndex(self.ratio_combo.findData(ratio))
 
     def _on_ratio_changed(self, index: int) -> None:
         ratio = float(self.ratio_combo.itemData(index))
         if abs(ratio - self.settings.layer_display_ratio) < 1e-6:
             return
-        self.settings.layer_display_ratio = ratio
-        self._save_settings()
+        if not self._save_settings(replace(self.settings, layer_display_ratio=ratio)):
+            self._sync_ratio_combo()
+            return
         # 自动定位关闭时改比例只存值、不挪画布：它只影响「定位当前图层」那一下
         if self.settings.auto_locate:
             self.recenter_current_layer()
@@ -3305,80 +2321,19 @@ class MainWindow(QMainWindow):
     # ================================================================= 面板刷新
 
     def _refresh_all_panels(self) -> None:
-        self._updating_panels = True
-        try:
-            self._refresh_file_panel()
-            self._refresh_layer_panel()
-            self._refresh_stats_panel()
-            self._refresh_issue_panel()
-            self._refresh_layer_selection()
-            self._refresh_enabled_state()
-            self._refresh_title()
-        finally:
-            self._updating_panels = False
-
-    def _refresh_file_panel(self) -> None:
-        if self.task is None:
-            return
-        statuses = {}
-        for record in self.task.files:
-            rel = record.relative_path
-            ids = self._layer_ids_by_file.get(rel, [])
-            if self._is_zero_layer_file(rel):
-                # 0 图层文件：没有可监制内容 → 直接按通过显示
-                statuses[rel] = PASSED
-            else:
-                statuses[rel] = self.task.file_status(rel, ids)
-        self.file_panel.set_file_statuses(statuses)
-        try:
-            row = [r.relative_path for r in self.task.files].index(self._current_file)
-            self.file_panel.set_current_row(row)
-        except ValueError:
-            self.file_panel.clear_selection()
-
-    def _refresh_layer_panel(self) -> None:
-        ids = self._layer_ids_by_file.get(self._current_file, [])
-        statuses = [
-            self.task.status_of(self._current_file, lid) for lid in ids
-        ] if self.task else []
-        issue_counts = [
-            len(self.task.issues_for(self._current_file, lid)) for lid in ids
-        ] if self.task else []
-        self.layer_panel.set_statuses(statuses, issue_counts)
-
-    def _refresh_layer_selection(self) -> None:
-        self.layer_panel.set_current_row(self._current_index)
-
-    def _refresh_stats_panel(self) -> None:
-        if self.task is None:
-            return
-        # 当前 PSD
-        ids = self._layer_ids_by_file.get(self._current_file, [])
-        names = self._layer_names_by_file.get(self._current_file, [])
-        statuses = [self.task.status_of(self._current_file, lid) for lid in ids]
-        issue_counts = [len(self.task.issues_for(self._current_file, lid)) for lid in ids]
-        self.stats_panel.set_current_psd(
-            self._current_file, names, statuses, issue_counts
-        )
-        # 总体
-        self.stats_panel.set_total(self.task.count_all(self._layer_ids_by_file))
-
-    def _refresh_issue_panel(self) -> None:
-        if self.task is None or self.current_doc is None or self._current_index < 0:
-            self.issue_panel.clear()
-            return
-        info = self.current_doc.layers[self._current_index]
-        status = self.task.status_of(self._current_file, info.id)
-        issues = self.task.issues_for(self._current_file, info.id)
-        self.issue_panel.set_current(info.name, status, issues)
-        self.issue_panel.set_buttons_enabled(True)
+        data = project_panels(self._session)
+        if data is not None:
+            self._panels.show(data)
+            self.viewer.set_issues(data.selection.visible_issues(self.settings.issue_scope))
+        self._refresh_enabled_state()
+        self._refresh_title()
 
     def _refresh_enabled_state(self) -> None:
         has_task = self.task is not None
         self.action_close.setEnabled(has_task)
         self.action_save.setEnabled(has_task)
-        self.action_renumber.setEnabled(has_task)
-        self.action_report.setEnabled(has_task)
+        self.action_renumber.setEnabled(has_task and not self._report_jobs.numbering)
+        self.action_report.setEnabled(has_task and not self._report_jobs.busy)
         self.action_redraw.setEnabled(has_task)
         # 并排是独立显示模式：闪切按钮仅置灰，文案不改（Q1）
         self.action_compare.setEnabled(
@@ -3386,8 +2341,6 @@ class MainWindow(QMainWindow):
         )
         self.action_recenter.setEnabled(has_task)
         self.ratio_combo.setEnabled(has_task)
-        if not has_task:
-            self.issue_panel.set_buttons_enabled(False)
         self._refresh_nav_pad()
 
     # ------------------------------------------------- Android 专有：浮动方向键
@@ -3435,18 +2388,11 @@ class MainWindow(QMainWindow):
             )
             pad.setVisible(False)
             return
-        files = self.task.files
-        try:
-            file_idx = next(i for i, f in enumerate(files) if f.relative_path == self._current_file)
-        except StopIteration:
-            file_idx = -1
-        doc = self.current_doc
-        layer_count = len(doc.layers) if doc is not None else 0
         pad.set_enabled_state(
-            can_prev_file=file_idx > 0,
-            can_next_file=0 <= file_idx < len(files) - 1,
-            can_prev_layer=self._current_index > 0,
-            can_next_layer=0 <= self._current_index < layer_count - 1,
+            can_prev_file=self._session.adjacent_file(-1) is not None,
+            can_next_file=self._session.adjacent_file(1) is not None,
+            can_prev_layer=self._session.layer_at(self.position.index - 1) is not None,
+            can_next_layer=self._session.layer_at(self.position.index + 1) is not None,
         )
         pad.setVisible(True)
         pad.raise_()
@@ -3457,41 +2403,62 @@ class MainWindow(QMainWindow):
             self.setWindowTitle(f"{APP_NAME} v{__version__}")
             return
         self.setWindowTitle(
-            f"{APP_NAME} v{__version__} — {self.task.task_name} — {self._current_file}"
+            f"{APP_NAME} v{__version__} — {self.task.task_name} — {self.position.file}"
         )
 
     def _on_camera_changed(self) -> None:
         self.zoom_label.setText(f"缩放：{self.viewer.camera.zoom * 100:.0f}%")
 
-    def _on_chip_clicked(self, index: int) -> None:
-        if 0 <= index < len(self._layer_ids_by_file.get(self._current_file, [])):
-            self._request_layer_switch(index)
-
     # ================================================================= 生命周期
 
+    def dispose(self) -> None:
+        """启动中断或宿主直接退出时，仅收尾自有窗口，不弹框或改写首次设置。"""
+        if self._preload is None:  # 正常关窗已经完成保存和收尾。
+            return
+        self._autosave_timer.stop()
+        self._compare.interrupt()
+        jobs = self._cancel_task_jobs()
+        try:
+            self.save_task()  # 写入失败由任务会话记录。此时已无法让用户重试。
+        finally:
+            # 所有线程共用一次有限等待。Poprako 已在 aboutToQuit 中独立收尾。
+            deadline = QDeadlineTimer(1000)
+            stopped = self._preload.stop_on_exit(deadline)
+            for job in jobs:
+                if not job.wait_on_exit(deadline):
+                    stopped = False
+            self._update_jobs.stop_on_exit(deadline)
+            if stopped:
+                self._release_task_data()
+            self.hide()
+            self.deleteLater()
+            # 可能再也不进入事件循环。只派发本窗口的删除事件。
+            QApplication.sendPostedEvents(self, QEvent.Type.DeferredDelete)
+
     def closeEvent(self, event) -> None:
-        # 后台加载仍在运行 → 请求取消并等待其退出，避免线程残留
-        if self._loader is not None and self._loader.isRunning():
-            self._loader.request_cancel()
-            self._loader.wait(5000)
-        # 返修单仍在生成 → 同样请求取消并等待（取消在页边界生效）
-        if self._report_worker is not None and self._report_worker.isRunning():
-            self._report_worker.request_cancel()
-            self._report_worker.wait(5000)
-        # 问题编号检查仍在进行 → 请求取消并等待
-        if self._numbering_worker is not None and self._numbering_worker.isRunning():
-            self._numbering_worker.request_cancel()
-            self._numbering_worker.wait(5000)
-        self._preload.stop()
-        self._preload.wait(8000)
-        self._evict_timer.stop()   # 关窗后不再重试驱逐
-        if self.task is not None:
-            self._autosave_timer.stop()
-            self.save_task()
-        # 释放文档 / 图层像素 / 预生成 QImage 等重载荷。
-        # 关闭路径过去漏了这一步：窗口对象关闭后仍持有整份任务数据，
-        # 每窗口常驻内存只涨不落（真实尺寸 PSD 下约 110 MB）。
-        # 放在 save_task() 之后：任务数据已落盘，清空不会丢进度。
+        if self._preload is None:  # 已完成关闭
+            super().closeEvent(event)
+            return
+        update = self._update_on_close
+        action = "安装更新" if update else "退出"
+        if not self._stop_network_jobs(action) or not self._prepare_close(action):
+            event.ignore()
+            return
+        # 设置失败不阻止退出。警告框会处理排队的 Qt 事件，启动安装器或释放任务
+        # 之前再次确认任务与线程状态，进度未变化时不重复写任务文件。
+        revision = self._session.revision
+        if not self._save_settings(warning=f"程序设置未写入。检查任务进度后将继续{action}。"):
+            if not self._stop_network_jobs(action) or not self._prepare_close(
+                action, already_saved=revision == self._session.revision,
+            ):
+                self._preload.resume()
+                event.ignore()
+                return
+        if update and not self._launch_desktop_installer(update):
+            self._preload.resume()
+            event.ignore()
+            return
+
+        self._compare.interrupt()
         self._release_task_data()
-        self._save_settings()
         super().closeEvent(event)

@@ -10,13 +10,14 @@
 
 from __future__ import annotations
 
-from typing import List, Optional
+from collections.abc import Sequence
+from typing import Optional
 
 from mangaproof.review.state import TaskState, UNREVIEWED
 
 
 def next_unreviewed_in_list(
-    layer_ids: List[str],
+    layer_ids: Sequence[str],
     reviews,
     file_rel: str,
     current_index: Optional[int],
@@ -39,7 +40,7 @@ def next_unreviewed_in_list(
     return None
 
 
-def first_unreviewed_index(layer_ids: List[str], reviews, file_rel: str) -> Optional[int]:
+def first_unreviewed_index(layer_ids: Sequence[str], reviews, file_rel: str) -> Optional[int]:
     return next_unreviewed_in_list(layer_ids, reviews, file_rel, None)
 
 

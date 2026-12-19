@@ -26,75 +26,17 @@ import pytest
 
 from updater import archive, rollback
 from updater import state as state_mod
-from updater.installer import ExitCode, Installer, InstallerOptions, Runtime
+from updater.installer import ExitCode, Installer
 
 import test_updater_support as sup  # noqa: E402
+from test_updater_support import build_env, make_options, make_runtime, read_state  # noqa: E402
 
-pytestmark = pytest.mark.skipif(
-    os.name == "nt", reason="假新版程序是 POSIX sh 脚本（真实流程在 CI 的 Windows 上人工验证）"
-)
-
-#: 全部等待都压到亚秒级；relocate_timeout 是"pid 消失后按名字找主程序"的宽限期，
-#: 正常路径（test_updater_launcher.py 的 macOS 型场景）由用例自己调大。
-FAST = dict(
-    success_timeout=8.0, poll_interval=0.05, parent_timeout=1.0, retry_delay=0.05,
-    relocate_timeout=0.5, lookup_interval=0.05,
-)
-
-
-def build_env(tmp_path: Path, *, main_content: bytes | None = None,
-              extra: list[sup.ArchiveEntry] | None = None) -> sup.FlowEnv:
-    install = sup.make_install_dir(tmp_path / "example")
-    witness = tmp_path / "marker-witness.json"
-    package = sup.make_linux_package(
-        tmp_path / "MangaProof-1.1.0.alpha-linux-x64.tar.gz",
-        main_content=main_content if main_content is not None else sup.main_script_ok(witness),
-        extra=extra,
-    )
-    return sup.FlowEnv(
-        install=install,
-        package=package,
-        backup=tmp_path / "MangaProof-update-data",
-        marker=tmp_path / "tmp-update" / "success-marker.json",
-        status=tmp_path / "state" / state_mod.STATE_FILE_NAME,
-        witness=witness,
-        sha256=sup.sha256_of(package),
-    )
-
-
-def make_options(env: sup.FlowEnv, **overrides) -> InstallerOptions:
-    data = dict(
-        install_dir=env.install,
-        package=env.package,
-        data_backup=env.backup,
-        success_marker=env.marker,
-        version=env.version,
-        token=env.token,
-        platform=env.platform,
-        sha256=env.sha256,
-        parent_pid=0,
-        status_file=env.status,
-        cli=True,
-    )
-    data.update(overrides)
-    return InstallerOptions(**data)
-
-
-def make_runtime(env: sup.FlowEnv, **overrides) -> Runtime:
-    # ops 默认注入替身：**绝不扫描测试机上的真实进程表**（否则"有没有同名进程"
-    # 会取决于开发机上是否正跑着 MangaProof，用例就会随机失败）
-    kwargs = dict(
-        reporter=env.reporter, allow_elevation=False,
-        ops=sup.ScriptedLookupOps(), **FAST,
-    )
-    kwargs.update(overrides)
-    return Runtime(**kwargs)
-
-
-def read_state(path: Path) -> dict:
-    payload = state_mod.read_json(path)
-    assert payload is not None, f"状态文件必须存在：{path}"
-    return payload
+pytestmark = [
+    pytest.mark.usefixtures("isolated_update_cache"),
+    pytest.mark.skipif(
+        os.name == "nt", reason="假新版程序是 POSIX sh 脚本（真实流程在 CI 的 Windows 上人工验证）"
+    ),
+]
 
 
 def wait_dead(ops, pid: int, timeout: float = 5.0) -> bool:
@@ -175,36 +117,24 @@ def test_success_path_replaces_installs_data_and_cleans_up(tmp_path: Path):
     assert any(total == -1 for _done, total in env.reporter.progress_calls), "改名/等待阶段应是不确定进度"
 
 
-def test_stale_extraction_target_is_purged_not_merged(tmp_path: Path):
-    """解压目标处的残留目录必须先清掉，否则会被"合并"（还可能借软链接逃逸）。"""
+def test_reoccupied_install_path_is_neither_deleted_nor_merged(tmp_path: Path):
+    """改名后出现的目录属于外部，禁止合并、删除或向其中写入。"""
     env = build_env(tmp_path)
-    example = tmp_path / "example"
-    leftover = example / "leftover"
-    leftover.mkdir()
-    (leftover / "stale.txt").write_text("stale", encoding="utf-8")
-    (leftover / "evil-link").symlink_to("/etc")
+    def replace(src, dst, **kwargs):
+        rollback.replace_path(src, dst, **kwargs)
+        # 原目录移走之后，模拟解压目标残留。
+        src.mkdir()
+        (src / "stale.txt").write_text("stale", encoding="utf-8")
+        (src / "evil-link").symlink_to(tmp_path)
 
-    original = Installer._extract
+    runtime = make_runtime(env, replace_path=replace)
+    code = Installer(make_options(env), runtime).run()
 
-    def patched(self: Installer):
-        # 解压前把残留目录摆到"归档顶层目录"的位置（模拟上次失败留下的现场）
-        import shutil
-
-        target = self.options.install_dir.parent / "MangaProof"
-        if not target.exists():
-            shutil.copytree(leftover, target, symlinks=True)
-        return original(self)
-
-    Installer._extract = patched  # type: ignore[method-assign]
-    try:
-        code = Installer(make_options(env), make_runtime(env)).run()
-    finally:
-        Installer._extract = original  # type: ignore[method-assign]
-
-    assert code == int(ExitCode.OK), env.reporter.logs
-    assert not (env.install / "stale.txt").exists(), "残留内容不得被合并进新版本"
-    assert not (env.install / "evil-link").exists()
-    assert (env.install / "_internal" / "data.txt").is_file()
+    assert code == int(ExitCode.ROLLBACK_FAILED), env.reporter.logs
+    assert (env.install / "stale.txt").read_bytes() == b"stale"
+    assert (env.install / "evil-link").is_symlink()
+    assert not (env.install / "_internal" / "data.txt").exists()
+    assert (rollback.old_dir_for(env.install) / "_internal" / "old-only.txt").is_file()
 
 
 def test_success_path_supports_renamed_install_dir(tmp_path: Path):
@@ -382,21 +312,28 @@ sleep 60
 # --------------------------------------------------------------------------- #
 
 
-def test_recover_previous_incomplete_update_before_starting(tmp_path: Path):
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_recover_previous_incomplete_update_before_starting(tmp_path: Path, after_publish):
     env = build_env(tmp_path)
     old_content = (env.install / "MangaProof").read_bytes()
 
-    # 造出"上次更新做了一半"的现场：新版本目录在，旧版本在 .old
-    half = tmp_path / "half"
-    (half / "MangaProof").parent.mkdir(parents=True, exist_ok=True)
-    (half / "MangaProof").write_text("half-extracted", encoding="utf-8")
-    rollback.remove_tree(env.install)
-    import shutil
-
-    shutil.copytree(half, env.install)
+    # 分别模拟暂存中断和新目录就位后断电，由安装器生成真实的会话记录。
+    runtime = (
+        make_runtime(env, replace_path=sup.interrupt_after_publish(env.install))
+        if after_publish else make_runtime(env, reporter=sup.InterruptExtraction())
+    )
+    with pytest.raises(sup.PowerLoss):
+        Installer(
+            make_options(env, token="previous-session", version="1.0"),
+            runtime,
+        ).run()
     old = rollback.old_dir_for(env.install)
-    shutil.copytree(half, old)
-    (old / "MangaProof").write_bytes(old_content)
+    assert (old / "MangaProof").read_bytes() == old_content
+    if after_publish:
+        assert (env.install / "MangaProof").read_bytes() != old_content
+    else:
+        assert not env.install.exists()
+    assert read_state(env.status)["phase"] == "EXTRACT"
 
     code = Installer(make_options(env), make_runtime(env)).run()
 
@@ -477,6 +414,10 @@ def test_elevation_cancelled_by_user_stops_everything(tmp_path: Path):
     code = Installer(make_options(env), runtime).run()
     assert code == int(ExitCode.CANCELLED)
     assert (env.install / "settings.json").is_file()
+    assert env.reporter.result == (False, "用户取消")
+    assert env.reporter.phases == ["INIT", "VALIDATE", "FAILED"]
+    assert read_state(env.status)["error"] == "用户取消"
+    assert not env.backup.exists()
 
 
 def test_dry_run_verify_only_does_not_touch_anything(tmp_path: Path):
@@ -497,14 +438,16 @@ def test_dry_run_verify_only_does_not_touch_anything(tmp_path: Path):
 # --------------------------------------------------------------------------- #
 
 
-def test_success_path_preserves_installer_log_then_removes_package_dir(tmp_path: Path):
+def test_success_path_preserves_installer_log_then_removes_package_dir(
+    tmp_path: Path, isolated_update_cache: Path,
+):
     """安装日志先复制进程序目录 logs/，随后整个更新包目录被删掉（含日志原件）。
 
     留日志的本意是排查用；日志原本躺在更新包目录里，而那个目录要被清理。
     所以顺序必须是"先留存、后删除"，且留存下来的那份要能读出内容。
     """
     env = build_env(tmp_path)
-    log_file = tmp_path / "MangaProof-update-package" / "installer-tok.log"
+    log_file = isolated_update_cache / "MangaProof-update-package" / "installer-tok.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_file.write_text("安装器启动：版本=1.1.0.alpha\n失败（退出码 40）：示例\n", encoding="utf-8")
 
@@ -521,18 +464,16 @@ def test_success_path_preserves_installer_log_then_removes_package_dir(tmp_path:
     # 文件名带版本与 token 片段，一次更新一个文件，互不覆盖
     assert "1.1.0.alpha" in preserved[0].name
 
-    # 内容留存成功后才允许清掉原件（原目录不是/也曾是更新包目录都无妨）
+    # 日志副本留存成功，更新包目录与日志原件一起清掉。
+    assert not log_file.parent.exists()
     assert (env.install / "MangaProof").is_file(), "程序本体必须仍在"
 
 
-def test_package_dir_is_removed_at_the_end(tmp_path: Path, monkeypatch):
+def test_package_dir_is_removed_at_the_end(tmp_path: Path, isolated_update_cache: Path):
     """成功收尾时更新包目录被整个删掉（包本体 + 备份 + 标记 + 安装日志）。"""
-    from mangaproof.update import platform_dirs
-
     env = build_env(tmp_path)
-    # 把"更新临时目录的根"指到 tmp_path，让 canonical 目录落在测试沙箱里
-    monkeypatch.setattr(platform_dirs, "temp_root", lambda: tmp_path)
-    canonical = platform_dirs.update_package_dir()
+    canonical = isolated_update_cache / "MangaProof-update-package"
+    canonical.mkdir()
     (canonical / "installer-tok.log").write_text("日志", encoding="utf-8")
     assert canonical.is_dir()
 
@@ -595,14 +536,14 @@ def test_allow_direct_launch_skips_the_running_process_check(tmp_path: Path):
     assert code == int(ExitCode.OK), env.reporter.logs
 
 
-def test_parent_pid_present_never_scans_the_process_table(tmp_path: Path):
-    """主程序发起的更新（带 pid）不该因这条检查去扫进程表 —— 免得干扰 §46 的编排。"""
+def test_parent_pid_skips_manual_check_while_parent_still_running(tmp_path: Path):
+    """主程序仍在运行时，只等指定 pid 退出，手动启动防护不得抢先拒绝。"""
     env = build_env(tmp_path)
     ops = sup.ScriptedLookupOps(lookup=[[4242]])
-    installer = Installer(
-        make_options(env, parent_pid=os.getpid()), make_runtime(env, ops=ops)
-    )
+    runtime = make_runtime(env, ops=ops, parent_timeout=0)
 
-    installer._check_manual_invocation_safety()
+    code = Installer(make_options(env, parent_pid=os.getpid()), runtime).run()
 
+    assert code == ExitCode.VALIDATION
+    assert "等待主程序退出超时" in read_state(env.status)["error"]
     assert ops.lookup_calls == 0

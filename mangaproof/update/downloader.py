@@ -38,9 +38,9 @@ from typing import Callable
 
 import httpx
 
-from mangaproof.update.checksum import ChecksumMismatch, verify_file, verify_size
+from mangaproof.update.checksum import ChecksumMismatch, sha256_of, verify_file, verify_size
 from mangaproof.update.errors import DownloadError, UpdateError
-from mangaproof.update.models import DownloadPlan
+from mangaproof.update.models import DownloadedPackage, DownloadPlan
 
 log = logging.getLogger("mangaproof.update.downloader")
 
@@ -167,6 +167,23 @@ def download_and_verify(
     - ``plan.use_speed_limit=False`` 时忽略 ``speed_limit_mbps``；
     - 任一环节失败/取消都会删掉 ``.part``（需求 §35）。
     """
+    return download_package(
+        plan, dest_dir, proxy=proxy, speed_limit_mbps=speed_limit_mbps,
+        on_progress=on_progress, cancel=cancel, transport=transport,
+    ).path
+
+
+def download_package(
+    plan: DownloadPlan,
+    dest_dir: Path,
+    *,
+    proxy: str = "",
+    speed_limit_mbps: int = 0,
+    on_progress: ProgressCallback | None = None,
+    cancel: CancelCallback | None = None,
+    transport: httpx.BaseTransport | None = None,
+) -> DownloadedPackage:
+    """只在临时文件上读取一次摘要，替换正式包前完成校验和最后一次取消检查。"""
     dest_dir = Path(dest_dir)
     try:
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -204,8 +221,10 @@ def download_and_verify(
         f"{effective_limit} MB/s" if effective_limit else "不限速",
     )
 
+    committed = False
     try:
         report(0, plan.filesize, None, PHASE_CONNECTING)
+        check_cancel()
         downloaded, total = _stream_to_part(
             plan, part_path, proxy=effective_proxy, limit_bps=limit_bps,
             on_progress=report, check_cancel=check_cancel, transport=transport,
@@ -221,23 +240,25 @@ def download_and_verify(
             )
         if plan.sha256:
             try:
-                verify_file(part_path, plan.sha256)
+                digest = verify_file(part_path, plan.sha256)
             except ChecksumMismatch as exc:
                 raise DownloadError(str(exc)) from exc
         else:
-            log.warning("没有可用的 SHA-256，跳过校验：%s（渠道 %s）",
+            log.warning("没有可用的 SHA-256，跳过远端摘要校验：%s（渠道 %s）",
                         plan.filename, plan.source)
+            digest = sha256_of(part_path)
 
+        check_cancel()  # 校验大文件期间也可能已收到取消，保留原有正式包。
         part_path.replace(final_path)       # 需求 §35：校验通过才改名为正式文件名
+        committed = True
         log.info("下载完成：%s", final_path.name)
-        return final_path
-    except BaseException:
-        # 取消、校验失败、网络中断、磁盘写满……一律不留半成品
-        try:
-            part_path.unlink(missing_ok=True)
-        except OSError:  # pragma: no cover - 删除失败不该掩盖真正的异常
-            log.warning("删除临时文件失败：%s", part_path.name)
-        raise
+        return DownloadedPackage(final_path, digest, plan.version)
+    finally:
+        if not committed:
+            try:
+                part_path.unlink(missing_ok=True)
+            except OSError:  # 清理失败不应覆盖操作失败或取消的原因。
+                log.warning("删除临时文件失败：%s", part_path.name)
 
 
 def _stream_to_part(

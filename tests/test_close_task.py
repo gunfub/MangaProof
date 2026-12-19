@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 gunfub
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""关闭当前任务（Ctrl+W /「文件 → 关闭当前任务」）测试。
+"""关闭当前任务（Ctrl+W）、关闭窗口与「文件 → 退出」测试。
 
 覆盖：
 - 关闭后窗口完整回到「未打开」状态（任务、文档缓存、画布、面板、按钮、标题）；
@@ -21,8 +21,9 @@ import shutil
 import sys
 import tempfile
 import time
+import weakref
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -42,9 +43,11 @@ from mangaproof.config.settings import (
     shortcut_conflicts,
 )
 from mangaproof.review import persistence
-from mangaproof.review.state import PASSED
-from mangaproof.ui.main_window import MainWindow
+from mangaproof.review.session import TaskSession
+from mangaproof.review.state import FAILED, PASSED
+from mangaproof.ui.main_window import AUTOSAVE_DEBOUNCE_MS, MainWindow
 from mangaproof.ui.viewer_widget import SOURCE_MERGED
+from tests.settings_ui import save_shortcuts
 
 DATA_DIR = Path(__file__).parent / "data" / "chapter01"
 
@@ -58,33 +61,28 @@ def _copy_fixtures(dst: Path) -> Path:
     return dst
 
 
-def _wait_for_task(window: MainWindow, timeout_s: float = 60.0) -> None:
-    deadline = time.time() + timeout_s
-    while (window.task is None or window._current_file == "") and time.time() < deadline:
+def _wait_for_task(window: MainWindow, expected_file: str = "001.psd") -> None:
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
         app.processEvents()
+        if (
+            window.task is not None and window.task.current_file == expected_file
+            and window.viewer.document is not None
+            and window.viewer.document.path.name == expected_file
+        ):
+            return
         time.sleep(0.02)
-    assert window.task is not None, "任务加载超时（后台 worker 未完成）"
-    assert window._current_file != "", "首文件异步打开超时"
+    raise AssertionError(f"打开 {expected_file} 超时，当前窗口为 {window.windowTitle()}")
 
 
-def _open_fixture_task(root: Path, window: MainWindow):
-    """打开夹具文件夹并返回 (folder, window)。"""
+def _open_fixture_task(root: Path, window: MainWindow) -> Path:
+    """打开夹具文件夹，等待首个文档可用。"""
     folder = _copy_fixtures(root / "chapter01")
     window.resize(1000, 700)
     window.show()
     app.processEvents()
     window.open_folder(folder)
     _wait_for_task(window)
-    # 背景图由预加载线程阶段 B 异步提取（真实尺寸 PSD 下不再是瞬时完成）。
-    # 自动对比需要 bg 才能启动，wait 一下让首文件背景就绪，
-    # 否则 toggle_compare() 直接返回、is_running 恒为 False。
-    deadline = time.time() + 60.0
-    while time.time() < deadline:
-        doc = window.current_doc
-        if doc is not None and doc.bg_image() is not None:
-            break
-        app.processEvents()
-        time.sleep(0.02)
     window.activateWindow()      # 快捷键只在窗口激活时触发
     app.processEvents()
     return folder
@@ -95,35 +93,63 @@ def _open_fixture_task(root: Path, window: MainWindow):
 
 def test_close_task_resets_to_empty_state() -> None:
     """关闭后窗口回到未打开状态：任务/缓存/画布/面板/按钮/标题全部复位。"""
+    from mangaproof.ui.preloader import DisplayImages
+
+    cached_images = {}
+    store = DisplayImages.store
+
+    def record(pool, rel, source, image):
+        store(pool, rel, source, image)
+        cached_images[rel, source] = weakref.ref(image)
+
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         window = MainWindow(SettingsManager(root / "settings.json"))
-        folder = _open_fixture_task(root, window)
         try:
+            with patch.object(DisplayImages, "store", record):
+                folder = _open_fixture_task(root, window)
+                deadline = time.monotonic() + 30
+                while window.warmup_label.text() != "图层预热完成" and time.monotonic() < deadline:
+                    app.processEvents()
+                    time.sleep(0.02)
+            # 邻页从未展示，合成图、背景图均由预加载的显示图池持有。
+            assert cached_images["002.psd", "merged"]() is not None
+            assert cached_images["002.psd", "bg"]() is not None
             # 关闭前：确实处于「有任务 + 正在标注 + 正在自动对比」的状态
             assert window.action_close.isEnabled()
             assert window.file_panel.list_widget.count() >= 3
+            # has_bg() 在开始提取时就置位，自动对比要等实际像素就绪。
+            deadline = time.monotonic() + 60
+            while window.current_doc.bg_image() is None and time.monotonic() < deadline:
+                QTest.qWait(20)
             window.toggle_compare()
-            assert window._compare.is_running is True
+            assert window.action_compare.isChecked()
             window.toggle_redraw_mode()
             assert window.viewer.redraw_mode is True
             assert window.stats_panel.psd_name_label.text() != "当前 PSD：-"
 
+            old_doc = window.current_doc
+            # 选一个不作背景的图层，以像素的实际生命周期验证共享缓存释放。
+            layer_id = old_doc.layers[1].id
+            pixels = old_doc.layer_image(layer_id)
+            assert pixels is not None and old_doc.layer_image(layer_id) is pixels
+            cached = weakref.ref(pixels)
+            del pixels
             window.close_task()
             app.processEvents()
 
             # 任务与文档
             assert window.task is None
-            assert window._base_dir is None
-            assert window._current_file == ""
-            assert window._current_index == -1
-            assert window._docs == {}
-            assert window._layer_ids_by_file == {}
-            assert window._layer_names_by_file == {}
-            assert len(window._layer_cache) == 0, "图层像素缓存未释放"
-            assert window._pending_qimages == {}
-            assert window._preload_targets == set()
-            assert window._extra_targets == set()
+            assert window.progress_file_path() is None
+            assert window.current_doc is None
+            assert not window.action_compare.isChecked()
+            assert not window.position.file and window.position.index == -1
+            assert cached() is None, "图层像素缓存未释放"
+            assert all(ref() is None for ref in cached_images.values()), "预加载显示图未释放"
+            # 模拟持有旧文档的调用方迟到写入，验证清空后仍有缓存代次保护。
+            late = old_doc.layer_image(layer_id)
+            assert late is not None and old_doc.layer_image(layer_id) is not late
+            assert window.preload_label.text() == window.warmup_label.text() == ""
 
             # 画布：无文档、原图、非拖框、无虚线框、相机复位
             assert window.viewer.document is None
@@ -141,7 +167,7 @@ def test_close_task_resets_to_empty_state() -> None:
             assert window.stats_panel.psd_name_label.text() == "当前 PSD：-"
             assert "0 / 0" in window.stats_panel.psd_cells["reviewed"].text()
             assert window.stats_panel.progress_bar.value() == 0
-            assert window.stats_panel._chips == []
+            assert window.stats_panel.chip_layout.count() == 0
             assert window.issue_panel.layer_name_label.text() == "图层：-"
             assert window.issue_panel.status_label.text() == "状态：○ 未监制"
             assert window.issue_panel.issue_list.count() == 0
@@ -156,7 +182,6 @@ def test_close_task_resets_to_empty_state() -> None:
             assert window.action_save.isEnabled() is False
             assert window.action_report.isEnabled() is False
             assert window.ratio_combo.isEnabled() is False
-            assert window._autosave_timer.isActive() is False
 
             # 关闭 ≠ 删除记录：任务文件还在，「最近打开」仍留着这个文件夹
             assert persistence.progress_path_for_folder(folder).exists()
@@ -177,8 +202,15 @@ def test_close_task_noop_without_task() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         window = MainWindow(SettingsManager(Path(tmp) / "settings.json"))
         try:
-            with patch.object(QMessageBox, "warning") as warn:
+            window.show()
+            with patch.object(QMessageBox, "warning") as warn, patch.object(
+                persistence, "save_task"
+            ) as save:
                 window.close_task()
+                assert window.isVisible()
+                assert window.close()
+                assert not window.isVisible()
+            save.assert_not_called()
             assert warn.call_count == 0
             assert window.task is None
         finally:
@@ -193,30 +225,32 @@ def test_close_task_noop_without_task() -> None:
 
 def test_close_task_flushes_pending_save() -> None:
     """标完立刻关闭（防抖窗口内）也不丢改动；重开同一文件夹能接着上次。"""
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, patch.object(
+        MainWindow, "save_task", autospec=True, side_effect=MainWindow.save_task
+    ) as save:
         root = Path(tmp)
         window = MainWindow(SettingsManager(root / "settings.json"))
-        folder = _open_fixture_task(root, window)
         try:
-            rel = window._current_file
-            lid = window._layer_ids_by_file[rel][0]
-            window.task.set_status(rel, lid, PASSED)
-            window._refresh_all_panels()
-            window._mark_dirty()             # 起 1.5s 防抖计时（此时还没落盘）
+            folder = _open_fixture_task(root, window)
+            rel, lid = window.task.current_file, window.task.current_layer
+            window.mark_pass()
             assert window.save_label.text() == "未保存"
 
-            window.close_task()              # 不等防抖，直接关闭
-            app.processEvents()
+            save.reset_mock()
+            QTest.keySequence(window, QKeySequence("Ctrl+W"))
+            # 若防抖未取消，旧任务会在关闭后再次触发保存，快速重开时影响新任务。
+            QTest.qWait(AUTOSAVE_DEBOUNCE_MS + 200)
+            save.assert_called_once_with(window)
 
-            assert window._autosave_timer.isActive() is False
+            assert window.isVisible()
+            assert window.task is None
             assert window.save_label.text() == "未打开任务"
             progress = persistence.progress_path_for_folder(folder)
             saved = persistence.load_task(progress)
             assert saved.status_of(rel, lid) == PASSED, "关闭前未落盘，改动丢失"
 
             # 重新打开：进度原样恢复（关闭只是收起任务，不是丢弃）
-            with patch.object(MainWindow, "_strong_rebind_warning", return_value=True):
-                window.open_folder(folder)
+            window.open_folder(folder)
             _wait_for_task(window)
             assert window.task.status_of(rel, lid) == PASSED
         finally:
@@ -231,20 +265,20 @@ def test_close_task_aborts_when_save_fails() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         window = MainWindow(SettingsManager(root / "settings.json"))
-        _open_fixture_task(root, window)
         try:
-            import mangaproof.ui.main_window as mw
-
+            _open_fixture_task(root, window)
+            task = window.task
+            window.mark_fail()
             with patch.object(
-                mw.persistence, "save_task", side_effect=OSError("磁盘空间不足")
+                persistence, "save_task", side_effect=OSError("磁盘空间不足")
             ), patch.object(
                 QMessageBox, "warning", return_value=QMessageBox.StandardButton.Ok
             ) as warn:
-                window.close_task()
+                QTest.keySequence(window, QKeySequence("Ctrl+W"))
             app.processEvents()
 
-            assert window.task is not None, "保存失败时不应关闭任务"
-            assert window._base_dir is not None
+            assert window.task is task, "保存失败时不应关闭任务"
+            assert window.progress_file_path() is not None
             assert window.viewer.document is not None
             assert warn.call_count == 1, warn.call_args_list
             assert "保存失败" in warn.call_args[0][2]
@@ -259,6 +293,109 @@ def test_close_task_aborts_when_save_fails() -> None:
             app.processEvents()
 
     print("PASS test_close_task_aborts_when_save_fails")
+
+
+def test_window_and_quit_refuse_failed_save_then_allow_edit_and_retry() -> None:
+    """拒绝退出后，切到首屏预加载范围以外的页面仍可编辑并保存。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        folder = _copy_fixtures(root / "chapter01")
+        for name in ("004.psd", "005.psd"):
+            shutil.copy2(folder / "001.psd", folder / name)
+        window = MainWindow(SettingsManager(root / "settings.json"))
+        try:
+            window.show()
+            window.open_folder(folder)
+            _wait_for_task(window)
+            task = window.task
+            first = task.current_file, task.current_layer
+            window.mark_fail()
+            file_menu = window.menuBar().actions()[0].menu()
+            quit_action = next(a for a in file_menu.actions() if a.text() == "退出")
+            with patch.object(
+                persistence, "save_task", side_effect=OSError("磁盘空间不足")
+            ), patch.object(QMessageBox, "warning") as warn:
+                assert not window.close()
+                assert window.isVisible() and window.task is task
+                quit_action.trigger()
+                assert window.isVisible() and window.task is task
+                assert warn.call_count == 2
+                assert all("磁盘空间不足" in c.args[2] for c in warn.call_args_list)
+                assert window.save_label.text().startswith("保存失败")
+            assert task.status_of(*first) == FAILED
+            assert window.save_task()
+            progress = persistence.progress_path_for_folder(folder)
+            assert persistence.load_task(progress).status_of(*first) == FAILED
+
+            # 退出菜单也必须同步保存刚改过的位置与状态。
+            window.file_panel.list_widget.setCurrentRow(4)
+            _wait_for_task(window, "005.psd")
+            last = task.current_file, task.current_layer
+            window.mark_fail()
+            assert window.save_label.text() == "未保存"
+            quit_action.trigger()
+            assert not window.isVisible() and window.task is None
+            saved = persistence.load_task(progress)
+            assert saved.status_of(*first) == saved.status_of(*last) == FAILED
+            assert (saved.current_file, saved.current_layer) == last
+        finally:
+            window.close()
+            app.processEvents()
+
+
+def test_missing_progress_path_blocks_close_until_repaired() -> None:
+    """已打开任务却不能定位进度文件时，不把未写入当作保存成功。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        window = MainWindow(SettingsManager(root / "settings.json"))
+        try:
+            folder = _open_fixture_task(root, window)
+            task = window.task
+            window.mark_fail()
+            with (
+                patch.object(TaskSession, "progress_path", new_callable=PropertyMock, return_value=None),
+                patch.object(QMessageBox, "warning") as warn,
+            ):
+                assert not window.save_task()
+                window.action_close.trigger()
+                assert not window.close()
+                assert window.isVisible() and window.task is task
+                assert warn.call_count == 2
+                assert all("进度文件路径" in c.args[2] for c in warn.call_args_list)
+            assert window.close()
+            saved = persistence.load_task(persistence.progress_path_for_folder(folder))
+            assert saved.status_of(task.current_file, task.current_layer) == FAILED
+        finally:
+            window.close()
+            app.processEvents()
+
+
+def test_serialization_error_keeps_previous_progress_and_current_edits() -> None:
+    """扩展数据无法写入 JSON 时，原文件和窗口内的新修改都应保留。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        window = MainWindow(SettingsManager(root / "settings.json"))
+        try:
+            folder = _open_fixture_task(root, window)
+            task = window.task
+            assert window.save_task()
+            progress = persistence.progress_path_for_folder(folder)
+            before = progress.read_bytes()
+            window.mark_fail()
+            with patch.dict(task.integrations, {"example": {"value": object()}}), patch.object(
+                QMessageBox, "warning"
+            ) as warn:
+                assert not window.close()
+                assert window.isVisible() and window.task is task
+                assert warn.call_count == 1
+                assert "JSON" in warn.call_args.args[2]
+                assert progress.read_bytes() == before
+            assert window.close()
+            saved = persistence.load_task(progress)
+            assert saved.status_of(task.current_file, task.current_layer) == FAILED
+        finally:
+            window.close()
+            app.processEvents()
 
 
 # ================================================================ 入口与快捷键
@@ -319,8 +456,7 @@ def test_close_task_entry_points_and_shortcut() -> None:
             assert raw["keybindings"]["close_task"] == "Ctrl+W"
 
             # 改绑打开类快捷键后，空画布提示跟着更新（不写死默认键）
-            window.settings.keybindings["open_folder"] = "Ctrl+Alt+O"
-            window._rebuild_shortcuts()
+            save_shortcuts(window, open_folder="Ctrl+Alt+O")
             assert "Ctrl+Alt+O" in window.viewer.empty_hint, window.viewer.empty_hint
         finally:
             window.close()

@@ -26,7 +26,6 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -38,40 +37,12 @@ from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from mangaproof.camera.zoom import fit_zoom  # noqa: E402
 from mangaproof.config.settings import SettingsManager  # noqa: E402
-from mangaproof.psd.layer_model import LayerInfo  # noqa: E402
 from mangaproof.ui.main_window import MainWindow  # noqa: E402
+from tests.task_ui import StubDocument, open_stub, resize_after_first_position
 
 app = QApplication.instance() or QApplication([])
 
 CANVAS = (1600, 2400)
-
-
-class _ZeroLayerDoc:
-    """只实现 _open_file_internal / 整页视角用到的接口：没有图层。"""
-
-    def __init__(self, size=CANVAS):
-        self.layers: list[LayerInfo] = []
-        self.path = Path("/tmp/zero.psd")
-        self.size = size
-        self.all_layers_warmed = True
-
-    def has_bg(self):
-        return True
-
-    def has_merged(self):
-        return True
-
-    def bg_layer_id(self):
-        return None
-
-    def resolved_bg_layer_id(self):
-        return None
-
-    def bg_copy_layer_id(self):
-        return None
-
-    def merged_np(self):
-        return np.zeros((4, 4, 4), dtype=np.uint8)
 
 
 @pytest.fixture()
@@ -85,13 +56,8 @@ def window(tmp_path):
     app.processEvents()
 
 
-def _bind_zero(window: MainWindow, rel: str = "zero.psd", doc=None) -> _ZeroLayerDoc:
-    """把 0 图层文档挂进窗口（_ensure_doc 优先读 _docs，但要求 _base_dir 非空）。"""
-    doc = doc or _ZeroLayerDoc()
-    window._base_dir = Path("/tmp")
-    window._docs[rel] = doc
-    window._layer_ids_by_file[rel] = []
-    return doc
+def _bind_zero(window: MainWindow):
+    open_stub(window, StubDocument([], size=CANVAS), "zero.psd")
 
 
 def _page_camera(window: MainWindow, canvas=CANVAS):
@@ -114,11 +80,8 @@ def test_open_zero_layer_file_fits_whole_page(window, auto_locate):
     window.settings.auto_locate = auto_locate
     _bind_zero(window)
 
-    window._open_file_internal("zero.psd", restore=False)
-    app.processEvents()
-
-    assert window._current_index == -1, "0 图层文件没有当前图层"
-    assert window._is_zero_layer_file("zero.psd") is True
+    assert window.position.index == -1, "0 图层文件没有当前图层"
+    assert window.current_doc.layers == [] and window.task.current_layer == ""
     cx, cy, zoom = _camera(window)
     ex, ey, ezoom = _page_camera(window)
     assert (cx, cy) == (ex, ey), "应把画布中心对准视口中心"
@@ -135,19 +98,13 @@ def test_switching_into_zero_layer_page_resets_camera(window):
     window.viewer.camera.zoom = 2.5
     _bind_zero(window)
 
-    window._open_file_internal("zero.psd", restore=False)
-    app.processEvents()
     assert _camera(window) == pytest.approx(_page_camera(window))
 
 
 def test_recenter_current_layer_falls_back_to_page(window):
     """「定位当前图层」在 0 图层页上要有反应（退化成整页视角）。"""
     window.settings.auto_locate = True
-    doc = _bind_zero(window)
-    window._current_file = "zero.psd"
-    window._current_index = -1
-    window.viewer.set_document(doc)
-    app.processEvents()
+    _bind_zero(window)
 
     window.viewer.camera.center_x = 12.0
     window.viewer.camera.zoom = 3.0
@@ -159,13 +116,9 @@ def test_recenter_current_layer_falls_back_to_page(window):
 def test_reposition_after_layout_on_zero_layer(window, auto_locate):
     """任务打开后的布局补定位：0 图层页两种开关状态都落到整页视角。"""
     window.settings.auto_locate = auto_locate
-    doc = _bind_zero(window)
-    window._current_file = "zero.psd"
-    window._current_index = -1
-    window.viewer.set_document(doc)
-    app.processEvents()
-
-    window._reposition_after_layout()
+    resize_after_first_position(window)
+    _bind_zero(window)
+    assert window.width() == 1500
     assert _camera(window) == pytest.approx(_page_camera(window))
 
 
@@ -189,11 +142,11 @@ def _make_zero_layer_psd(path: Path, size=(1200, 1800)) -> None:
 
 def _wait_for_task(window: MainWindow, timeout_s: float = 60.0) -> None:
     deadline = time.time() + timeout_s
-    while (window.task is None or window._current_file == "") and time.time() < deadline:
+    while (window.task is None or window.position.file == "") and time.time() < deadline:
         app.processEvents()
         time.sleep(0.02)
     assert window.task is not None, "任务加载超时"
-    assert window._current_file != "", "首文件打开超时"
+    assert window.position.file != "", "首文件打开超时"
 
 
 def test_e2e_zero_layer_psd_opens_as_whole_page(tmp_path):
@@ -213,7 +166,7 @@ def test_e2e_zero_layer_psd_opens_as_whole_page(tmp_path):
         _wait_for_task(window)
         app.processEvents()
 
-        assert window._is_zero_layer_file("zero.psd") is True
+        assert window.current_doc.layers == [] and window.task.current_layer == ""
         doc = window.current_doc
         assert doc.size == (1200, 1800)
         cx, cy, zoom = _camera(window)

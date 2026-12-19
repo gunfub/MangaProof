@@ -65,6 +65,23 @@ def _use(monkeypatch, module) -> None:
     monkeypatch.setattr(credentials, "_keyring_module", lambda: module)
 
 
+@pytest.mark.parametrize("keyring", [True, False])
+def test_token_uses_the_same_server_as_requests(monkeypatch, keyring):
+    from mangaproof.config.settings import PoprakoSettings
+    from mangaproof.poprako.client import PoprakoClient
+
+    _use(monkeypatch, _FakeKeyring() if keyring else None)
+    base = "https://example.test/Api/v1"
+    settings = PoprakoSettings(base_url=f"  {base}/// ")
+    with PoprakoClient(settings.base_url) as client:
+        assert client.base_url == base
+        credentials.save_token(settings, "tok")
+        settings.base_url = client.base_url
+    assert credentials.load_token(settings) == "tok"
+    settings.base_url = base.lower()
+    assert not credentials.load_token(settings)
+
+
 # ---------------------------------------------------------------- keyring 可用
 
 

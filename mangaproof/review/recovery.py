@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
-from typing import Iterable, List, Sequence, Set
+from typing import Iterable, Sequence, Set
 
 from mangaproof.review.persistence import build_file_records, now_iso
 from mangaproof.review.state import TaskState
@@ -91,6 +91,9 @@ def rebuild_recovered_task(
         )
 
     new_task = copy.deepcopy(task)
+    if action == ACTION_IGNORE_DIFFERENCES and task.task_type == "single" and task.files:
+        # 必须在按新文件列表清理之前迁移旧名，保留状态、批注和当前图层。
+        new_task.bind_single_filename(source_path.resolve())
     new_task.files = list(records)
 
     if action == ACTION_CLEAR_FAILED:

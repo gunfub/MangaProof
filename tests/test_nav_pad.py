@@ -61,7 +61,7 @@ def _open_task(window: MainWindow, tmp_path: Path) -> None:
     for psd in sorted(DATA_DIR.glob("*.psd"))[:2]:
         shutil.copy2(psd, folder / psd.name)
     window.open_folder(folder)
-    _wait(lambda: window.task is not None and window._current_file != "")
+    _wait(lambda: window.task is not None and window.position.file != "")
 
 
 # --------------------------------------------------------------------- 创建条件
@@ -108,9 +108,8 @@ def test_buttons_track_position(android, window, tmp_path):
     _open_task(window, tmp_path)
     pad = window.nav_pad
     window.next_psd()
-    # 等"异步打开真正落定"：_current_file 是在打开完成前就赋值的（_switch_file 是
-    # 异步的），所以判据要用"末尾状态已刷新到按钮上"，否则会抢跑。
-    _wait(lambda: window._current_file != "001.psd" and not pad.btn_down.isEnabled())
+    # 翻页异步完成，等待按钮状态一并刷新。
+    _wait(lambda: window.position.file != "001.psd" and not pad.btn_down.isEnabled())
     assert not pad.btn_down.isEnabled()        # 只有 2 个 PSD，已在最后一个
     assert pad.btn_up.isEnabled()
     while pad.btn_right.isEnabled():           # 一直往右直到最后一个图层
@@ -155,10 +154,10 @@ def test_click_actually_navigates(android, window, tmp_path):
     """真实点击要真的产生导航效果（不只是调了个桩）。"""
     _open_task(window, tmp_path)
     pad = window.nav_pad
-    first = window._current_file
+    first = window.position.file
     pad.btn_down.click()
-    _wait(lambda: window._current_file != first)
-    assert window._current_file != first
+    _wait(lambda: window.position.file != first)
+    assert window.position.file != first
 
 
 # --------------------------------------------------------------------- 定位

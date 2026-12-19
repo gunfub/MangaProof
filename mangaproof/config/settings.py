@@ -16,22 +16,26 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import threading
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
-from mangaproof.camera.centering import (
-    POSITION_FAST,
-    POSITION_MODES,
-    POSITION_VISUAL,
-)
 from mangaproof.config import paths
 from mangaproof.config.issue_schemes import (
     DEFAULT_SCHEME_NAME,
     OFFICIAL_SCHEME_KEYS,
 )
-from mangaproof.poprako import API_BASE_URL as _POPRAKO_API_BASE_URL
+from mangaproof.config.settings_migrations import migrate_to_v1
+from mangaproof.position_modes import POSITION_FAST, POSITION_MODES, POSITION_VISUAL
+from mangaproof.service_urls import (
+    POPRAKO_API_BASE_URL as DEFAULT_POPRAKO_BASE_URL,
+    R2_PUBLIC_BASE as R2_PUBLIC_BASE,
+)
 from mangaproof.utils.platform import is_android_strict
 
 log = logging.getLogger("mangaproof.config.settings")
@@ -266,10 +270,6 @@ UPDATE_CDK_KEY = "mirrorchyan_cdk"
 #: mangaproof/update/sources.py 的 github_plan()。
 UPDATE_GITHUB_TOKEN_KEY = "github_token"
 
-# Cloudflare R2 公网前缀（需求 §23）。放在设置之外的原因：它不是用户可调项，
-# 而是发布侧的事实；写在这里便于 UI/下载器共用，且改一处即可。
-R2_PUBLIC_BASE = "https://download.mangaproof.priloba.com"
-
 # 内存回收策略档位：宽松 / 平衡 / 激进。
 # 各档预算（bg QImage 池字节上限、图层像素 LRU 字节上限）在
 # mangaproof/ui/main_window.py 的 _MEMORY_POLICIES 中定义；
@@ -384,8 +384,14 @@ UI_SCALE_MIN = 0.5
 UI_SCALE_MAX = 1.5
 UI_SCALE_STEP = 0.05
 
-#: 本次启动实际生效的缩放（由 apply_startup_ui_scale 写入；默认 1.0）
-_effective_ui_scale: float | None = None
+
+@dataclass(frozen=True, slots=True)
+class _StartupScale:
+    value: float = DEFAULT_UI_SCALE
+    installed: str | None = None  # 仅记录本次启动写入的值，不能清理宿主的环境变量
+
+
+_startup_scale = ContextVar("mangaproof.ui_scale", default=_StartupScale())
 
 
 def ui_scale_choices() -> list[float]:
@@ -510,7 +516,7 @@ def clamp_ui_scale(value: Any, *, default: float = DEFAULT_UI_SCALE) -> float:
     """
     try:
         scale = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if scale != scale:  # NaN
         return default
@@ -519,17 +525,35 @@ def clamp_ui_scale(value: Any, *, default: float = DEFAULT_UI_SCALE) -> float:
     return round(round(scale / UI_SCALE_STEP) * UI_SCALE_STEP, 2)
 
 
-def _read_raw_settings(path: Path) -> dict[str, Any]:
-    """容错读取 settings.json 原始字典（失败返回 {}）。
+def _settings_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """JSON 默认采用同名键的最后一个值，可能掩盖前面的高版本号。"""
+    data = {}
+    for key, value in pairs:
+        if key == "settings_version" and key in data:
+            raise ValueError("设置文件包含重复的版本号")
+        data[key] = value
+    return data
 
-    仅供启动期"读一个键"使用：此时 SettingsManager 还没构造（必须在
-    QApplication 之前拿到缩放），所以这里不复用它的解析逻辑。
-    """
+
+def _read_raw_settings(path: Path) -> dict[str, Any]:
+    """仅文件不存在时视为空配置。读取失败必须与合法的无版本旧文件区分。"""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, json.JSONDecodeError, ValueError):
+        with open(path, "r", encoding="utf-8-sig") as f:
+            raw = json.load(f, object_pairs_hook=_settings_object)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("设置文件顶层应为 JSON 对象")
+    return raw
+
+
+def _startup_settings(path: Path, *, warn: bool = False) -> dict[str, Any]:
+    """启动期读取失败时使用平台默认值，只有完整加载时报告错误。"""
+    try:
+        return _read_raw_settings(path)
+    except (OSError, ValueError, RecursionError) as exc:
+        if warn:
+            log.warning("读取 settings.json 失败，使用默认设置：%s", exc)
         return {}
 
 
@@ -545,7 +569,7 @@ def resolve_ui_scale(app_dir: Path | None = None) -> float:
         return DEFAULT_UI_SCALE
     fallback = default_ui_scale()
     directory = Path(app_dir) if app_dir is not None else paths.get_app_dir()
-    raw = _read_raw_settings(directory / "settings.json")
+    raw = _startup_settings(directory / "settings.json")
     if "ui_scale" not in raw:
         return fallback
     return clamp_ui_scale(raw.get("ui_scale"), default=fallback)
@@ -560,24 +584,46 @@ def apply_startup_ui_scale(app_dir: Path | None = None) -> float:
     - 用 `setdefault`：**绝不覆盖**用户/系统自己设置的 `QT_SCALE_FACTOR`；
     - 返回值与 effective_ui_scale() 记录的是"实际生效值"（含环境变量优先的情况）。
     """
-    global _effective_ui_scale
     scale = resolve_ui_scale(app_dir)
-    if scale != DEFAULT_UI_SCALE:
-        os.environ.setdefault("QT_SCALE_FACTOR", f"{scale:g}")
-
     env_value = os.environ.get("QT_SCALE_FACTOR")
-    if env_value:
+    installed = _startup_scale.get().installed
+    if env_value != installed:
+        installed = None
+    if env_value is None and scale != DEFAULT_UI_SCALE:
+        installed = f"{scale:g}"
+        os.environ.setdefault("QT_SCALE_FACTOR", installed)
+    elif env_value:
         try:
             scale = float(env_value)
         except ValueError:
             pass
-    _effective_ui_scale = scale
+    _startup_scale.set(_StartupScale(scale, installed))
     return scale
+
+
+@contextmanager
+def use_ui_scale(app_dir: Path | None = None) -> Iterator[float]:
+    """在创建 Qt 应用前进入，退出时只还原由应用设置且未被宿主更改的环境变量。"""
+    previous = _startup_scale.get().installed
+    if previous != os.environ.get("QT_SCALE_FACTOR"):
+        previous = None
+    if previous is not None:
+        del os.environ["QT_SCALE_FACTOR"]
+    token = _startup_scale.set(_StartupScale())
+    try:
+        yield apply_startup_ui_scale(app_dir)
+    finally:
+        installed = _startup_scale.get().installed
+        _startup_scale.reset(token)
+        if installed is not None and os.environ.get("QT_SCALE_FACTOR") == installed:
+            del os.environ["QT_SCALE_FACTOR"]
+        if previous is not None:
+            os.environ.setdefault("QT_SCALE_FACTOR", previous)
 
 
 def effective_ui_scale() -> float:
     """本次启动实际生效的界面缩放（未调用 apply_startup_ui_scale 时为 1.0）。"""
-    return DEFAULT_UI_SCALE if _effective_ui_scale is None else _effective_ui_scale
+    return _startup_scale.get().value
 
 
 def reconcile_android_ui_scale(manager: "SettingsManager") -> float | None:
@@ -594,15 +640,15 @@ def reconcile_android_ui_scale(manager: "SettingsManager") -> float | None:
     """
     if not android_ui_scaling():
         return None
-    raw = _read_raw_settings(paths.settings_path())
+    raw = _startup_settings(manager.path)
     if "ui_scale" in raw:
         return None                      # 用户已明确设置过（或上次已确定），不覆盖
     desired = default_ui_scale()
     current = effective_ui_scale()
     if abs(desired - current) < 1e-9:
         return None
-    manager.settings.ui_scale = desired
-    manager.save()
+    if not manager.save(replace(manager.settings, ui_scale=desired)):
+        return None
     log.warning(
         "设备形态默认缩放 = %.2f，与本次启动生效值 %.2f 不一致：已写入设置，重启应用后生效",
         desired,
@@ -614,7 +660,7 @@ def reconcile_android_ui_scale(manager: "SettingsManager") -> float | None:
 def reconcile_android_memory_policy(manager: "SettingsManager") -> str | None:
     """启动期把 Android 锁定的内存策略写回 settings.json。
 
-    读取时 SettingsManager 已经强制过（见 _from_dict → effective_memory_policy），
+    读取时 SettingsManager 已经强制过（见 effective_memory_policy），
     所以**运行值一定是对的**；这里补的是磁盘一致性：旧版本写的 `balanced`、
     手工编辑过的档位，都不该在文件里留着一个永不生效的值。
 
@@ -631,20 +677,38 @@ def reconcile_android_memory_policy(manager: "SettingsManager") -> str | None:
     """
     if not android_memory_policy_locked():
         return None
-    raw = _read_raw_settings(manager.path)
+    raw = _startup_settings(manager.path)
     if raw.get("memory_policy") == ANDROID_MEMORY_POLICY:
         return None
     if not raw:
         return None                      # 还没有配置文件：没什么可纠正的
     previous = raw.get("memory_policy")
-    manager.settings.memory_policy = ANDROID_MEMORY_POLICY
-    manager.save()
+    if not manager.save(replace(manager.settings, memory_policy=ANDROID_MEMORY_POLICY)):
+        return None
     log.info(
         "Android 内存策略锁定为 %s（配置里原值 %r）：已写回配置，运行值不受影响",
         ANDROID_MEMORY_POLICY,
         previous,
     )
     return ANDROID_MEMORY_POLICY
+
+
+def _boolean(value: object, default: bool) -> bool:
+    """仅接受 JSON 的 true / false，字符串和数字都沿用字段默认值。"""
+    return value if isinstance(value, bool) else default
+
+
+def _choice(value: object, choices: tuple[str, ...], default: str) -> str:
+    return value if isinstance(value, str) and value in choices else default
+
+
+def _integer_choice(value: Any, choices: Collection[int], default: int) -> int:
+    """兼容旧文件里的数字字符串，超出档位时使用默认值。"""
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if number in choices else default
 
 
 @dataclass
@@ -698,22 +762,15 @@ class UpdateSettings:
         if not isinstance(raw, dict):
             return s
 
-        branch = str(raw.get("branch", DEFAULT_UPDATE_BRANCH) or "")
-        s.branch = branch if branch in UPDATE_BRANCHES else DEFAULT_UPDATE_BRANCH
-
-        channel = str(raw.get("channel", DEFAULT_UPDATE_CHANNEL) or "")
-        s.channel = channel if channel in UPDATE_CHANNELS else DEFAULT_UPDATE_CHANNEL
+        s.branch = _choice(raw.get("branch"), UPDATE_BRANCHES, s.branch)
+        s.channel = _choice(raw.get("channel"), UPDATE_CHANNELS, s.channel)
 
         # 代理必须是字符串：非字符串（例如误写成数字）一律当作"没填"，
         # 不 str() 转换——那会把 5 变成 "5" 这种看起来像配置、实际发不出去的代理。
         proxy = raw.get("proxy", DEFAULT_UPDATE_PROXY)
         s.proxy = proxy.strip() if isinstance(proxy, str) else DEFAULT_UPDATE_PROXY
 
-        try:
-            limit = int(raw.get("speed_limit", DEFAULT_UPDATE_SPEED_LIMIT))
-        except (TypeError, ValueError):
-            limit = DEFAULT_UPDATE_SPEED_LIMIT
-        s.speed_limit = limit if limit in SPEED_LIMIT_CHOICES else DEFAULT_UPDATE_SPEED_LIMIT
+        s.speed_limit = _integer_choice(raw.get("speed_limit"), SPEED_LIMIT_CHOICES, s.speed_limit)
 
         s.cdk = str(raw.get(UPDATE_CDK_KEY, "") or "").strip() if isinstance(
             raw.get(UPDATE_CDK_KEY, ""), str
@@ -727,10 +784,6 @@ class UpdateSettings:
 # ---------------------------------------------------------------------------
 # 监制数据同步（Poprako）：顶层 "poprako" 对象
 # ---------------------------------------------------------------------------
-
-#: Poprako 生产 API 基址（与 mangaproof/poprako/__init__.py 保持一致；
-#: 这里引用它而不是再抄一遍字符串，避免两处漂移）
-DEFAULT_POPRAKO_BASE_URL = _POPRAKO_API_BASE_URL
 
 #: 代理地址默认值：空 = 直连（与更新模块同一口径，2026-10-20 决策）
 DEFAULT_POPRAKO_PROXY = ""
@@ -766,6 +819,8 @@ class PoprakoSettings:
     #: 注意：「上次选择的团队/项目集/作品」**不在本文件**——见
     #: mangaproof/poprako/last_choice.py（与 recent.json 同级的独立文件）。
     rank_comics: bool = True
+    #: 令牌与服务器地址的校验值。缺省兼容旧文件，退出后显式停用旧凭据。
+    token_binding: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -778,6 +833,7 @@ class PoprakoSettings:
             "keep_signed_in": self.keep_signed_in,
             "preserve_unmapped": self.preserve_unmapped,
             "rank_comics": self.rank_comics,
+            **({"token_binding": self.token_binding} if self.token_binding else {}),
         }
 
     @classmethod
@@ -806,10 +862,18 @@ class PoprakoSettings:
             if isinstance(value, str):
                 setattr(settings, field_name, value.strip())
 
-        for flag in ("keep_signed_in", "preserve_unmapped", "rank_comics"):
-            value = raw.get(flag)
-            if isinstance(value, bool):
-                setattr(settings, flag, value)
+        settings.keep_signed_in = _boolean(raw.get("keep_signed_in"), settings.keep_signed_in)
+        settings.preserve_unmapped = _boolean(
+            raw.get("preserve_unmapped"), settings.preserve_unmapped
+        )
+        settings.rank_comics = _boolean(raw.get("rank_comics"), settings.rank_comics)
+        if "token_binding" in raw:
+            binding = raw["token_binding"]
+            valid = (
+                isinstance(binding, str) and len(binding) == 64
+                and all(c in "0123456789abcdef" for c in binding)
+            )
+            settings.token_binding = binding if valid else "none"
 
         return settings
 
@@ -837,7 +901,7 @@ class Settings:
     layer_outline_width: float = DEFAULT_OUTLINE_WIDTH
     # 图层定位依据：POSITION_VISUAL（视觉边界，精准）/ POSITION_FAST（原始框，零解析）。
     # 这里写的是**与平台无关**的默认值；实际缺键默认由 default_position_mode()
-    # 按平台给（Android 快速、桌面视觉），见 _default_settings / _from_dict。
+    # 按平台给（Android 快速、桌面视觉），见 _decode_display。
     position_mode: str = DEFAULT_POSITION_MODE
     # 连续标注（默认关：标完一个问题自动退出拖框模式）
     continuous_annotation: bool = DEFAULT_CONTINUOUS_ANNOTATION
@@ -881,11 +945,163 @@ def parse_display_ratio(value: Any, default: float) -> float:
     """
     try:
         ratio = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if not (DISPLAY_RATIO_MIN <= ratio <= DISPLAY_RATIO_MAX):
         return default
     return ratio
+
+
+def _outline_width(value: Any, default: float) -> float:
+    """蓝框只接受整档，JSON true 不能经 float() 误解为 1 像素。"""
+    if isinstance(value, bool):
+        return default
+    try:
+        width = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return width if width in OUTLINE_WIDTH_CHOICES else default
+
+
+def _decode_display(raw: dict[str, Any], s: Settings) -> None:
+    s.layer_display_ratio = parse_display_ratio(
+        raw.get("layer_display_ratio"), s.layer_display_ratio
+    )
+    s.bg_ratio_enabled = _boolean(raw.get("bg_ratio_enabled"), s.bg_ratio_enabled)
+    s.bg_display_ratio = parse_display_ratio(raw.get("bg_display_ratio"), s.bg_display_ratio)
+    s.bg_copy_display_ratio = parse_display_ratio(
+        raw.get("bg_copy_display_ratio"), s.bg_copy_display_ratio
+    )
+    s.compare_form = _choice(raw.get("compare_form"), COMPARE_FORMS, s.compare_form)
+    s.compare_mode = _choice(raw.get("compare_mode"), ("auto", "manual"), s.compare_mode)
+    s.compare_speed_hz = _integer_choice(
+        raw.get("compare_speed_hz"), range(1, 11), s.compare_speed_hz
+    )
+    s.wheel_mode = _choice(raw.get("wheel_mode"), ("pan", "zoom"), s.wheel_mode)
+    s.show_layer_outline = _boolean(raw.get("show_layer_outline"), s.show_layer_outline)
+    s.layer_outline_width = _outline_width(raw.get("layer_outline_width"), s.layer_outline_width)
+    s.auto_locate = _boolean(raw.get("auto_locate"), s.auto_locate)
+    # Android 仅在缺键或非法时选快速模式，尊重显式设置的视觉模式。
+    s.position_mode = _choice(raw.get("position_mode"), POSITION_MODES, default_position_mode())
+
+
+def _decode_review(raw: dict[str, Any], s: Settings) -> None:
+    s.issue_scope = _choice(raw.get("issue_scope"), ISSUE_SCOPES, s.issue_scope)
+    s.continuous_annotation = _boolean(
+        raw.get("continuous_annotation"), s.continuous_annotation
+    )
+    s.recursive_scan = _boolean(raw.get("recursive_scan"), s.recursive_scan)
+    s.experimental_mismatch_recovery = _boolean(
+        raw.get("experimental_mismatch_recovery"), s.experimental_mismatch_recovery
+    )
+
+
+def _decode_report(raw: dict[str, Any], s: Settings) -> None:
+    s.generate_pdf_on_complete = _boolean(
+        raw.get("generate_pdf_on_complete"), s.generate_pdf_on_complete
+    )
+    s.report_name = str(raw.get("report_name") or "")
+    s.report_image_format = _choice(
+        raw.get("report_image_format"), REPORT_IMAGE_FORMATS, s.report_image_format
+    )
+    s.report_jpeg_quality = _integer_choice(
+        raw.get("report_jpeg_quality"), JPEG_QUALITY_CHOICES, s.report_jpeg_quality
+    )
+    s.report_hide_clean_files = _boolean(
+        raw.get("report_hide_clean_files"), s.report_hide_clean_files
+    )
+    s.report_show_options = _boolean(raw.get("report_show_options"), s.report_show_options)
+
+
+def _decode_shortcuts(raw: dict[str, Any], s: Settings) -> None:
+    # 方案文件是否可用由启动时的 IssueSchemeStore 检查。
+    scheme = raw.get("issue_scheme")
+    if isinstance(scheme, str) and scheme.strip():
+        s.issue_scheme = scheme.strip()
+
+    bindings = raw.get("keybindings")
+    if isinstance(bindings, dict):
+        for action, seq in bindings.items():
+            if isinstance(seq, str) and seq.strip():
+                s.keybindings[action] = seq.strip()
+
+    # 官方方案保留裸键 1～6，核心键冲突时恢复该动作的默认值。
+    for action, label in CORE_SHORTCUT_LABELS.items():
+        seq = s.binding(action)
+        if normalize_key(seq) in OFFICIAL_SCHEME_KEYS:
+            fallback = DEFAULT_KEYBINDINGS.get(action, "")
+            log.warning(
+                "核心快捷键修复：%s 的「%s」占用官方方案保留键，回退为 %s",
+                label, seq, fallback,
+            )
+            s.keybindings[action] = fallback
+
+
+def _decode_system(raw: dict[str, Any], s: Settings) -> None:
+    s.hide_console = _boolean(raw.get("hide_console"), s.hide_console)
+    s.memory_policy = effective_memory_policy(raw.get("memory_policy"))
+    s.ui_scale = clamp_ui_scale(raw.get("ui_scale"), default=default_ui_scale())
+
+
+def _decode_settings(raw: dict[str, Any]) -> Settings:
+    """解码已迁移的字段。缺文件、损坏和缺键走同一套平台默认值。"""
+    s = Settings()
+    _decode_display(raw, s)
+    _decode_review(raw, s)
+    _decode_report(raw, s)
+    _decode_shortcuts(raw, s)
+    _decode_system(raw, s)
+    s.update = UpdateSettings.from_dict(raw.get("update"))
+    s.poprako = PoprakoSettings.from_dict(raw.get("poprako"))
+    return s
+
+
+def _encode_settings(settings: Settings) -> dict[str, Any]:
+    return {
+        "settings_version": SETTINGS_VERSION,
+        "layer_display_ratio": settings.layer_display_ratio,
+        "bg_ratio_enabled": settings.bg_ratio_enabled,
+        "bg_display_ratio": settings.bg_display_ratio,
+        "bg_copy_display_ratio": settings.bg_copy_display_ratio,
+        "compare_form": settings.compare_form,
+        "compare_mode": settings.compare_mode,
+        "compare_speed_hz": settings.compare_speed_hz,
+        "wheel_mode": settings.wheel_mode,
+        "issue_scope": settings.issue_scope,
+        "show_layer_outline": settings.show_layer_outline,
+        "auto_locate": settings.auto_locate,
+        "layer_outline_width": settings.layer_outline_width,
+        "position_mode": settings.position_mode,
+        "continuous_annotation": settings.continuous_annotation,
+        "recursive_scan": settings.recursive_scan,
+        "experimental_mismatch_recovery": (
+            settings.experimental_mismatch_recovery
+        ),
+        "generate_pdf_on_complete": settings.generate_pdf_on_complete,
+        "report_name": settings.report_name,
+        "report_image_format": settings.report_image_format,
+        "report_jpeg_quality": settings.report_jpeg_quality,
+        "report_hide_clean_files": settings.report_hide_clean_files,
+        "report_show_options": settings.report_show_options,
+        "hide_console": settings.hide_console,
+        "keybindings": settings.keybindings,
+        "issue_scheme": settings.issue_scheme,
+        "memory_policy": settings.memory_policy,
+        "ui_scale": settings.ui_scale,
+        "update": settings.update.to_dict(),
+        "poprako": settings.poprako.to_dict(),
+    }
+
+
+def _settings_overwrite_error(path: Path) -> str:
+    """每次写入前重新检查，防止退出或 Android 自愈覆盖启动后更换的文件。"""
+    try:
+        version = _read_raw_settings(path).get("settings_version", 0)
+    except (ValueError, RecursionError):
+        return "无法解析 settings.json 并确认版本，已保留原文件。请修复文件后重试。"
+    if type(version) is not int or version not in (0, SETTINGS_VERSION):
+        return "当前程序不支持此设置文件的版本，已保留原文件。请使用兼容版本。"
+    return ""
 
 
 class SettingsManager:
@@ -894,13 +1110,15 @@ class SettingsManager:
     def __init__(self, path: Path | None = None):
         self._path = path if path is not None else paths.settings_path()
         self._lock = threading.Lock()
+        self.last_save_error = ""
         # 本次启动时配置文件是否存在：用于「首次使用」引导（只提示，不代替决策）。
         # 注意 save() 之后文件就存在了，所以这是启动快照，不是实时状态。
         self.was_missing = not self._path.exists()
         # 旧版残留的最近打开记录（settings.json 里的 recent_paths）：
         # 只读一次，交给 RecentManager 迁移到 recent.json，见 config/recent.py
-        self._legacy_recent_paths: list[str] = []
-        self.settings = self._load()
+        raw = _startup_settings(self._path, warn=True)
+        current, self._legacy_recent_paths = migrate_to_v1(raw)
+        self.settings = _decode_settings(current)
 
     @property
     def path(self) -> Path:
@@ -942,231 +1160,43 @@ class SettingsManager:
         """旧版混在 settings.json 里的最近打开记录（新装程序为空）。"""
         return list(self._legacy_recent_paths)
 
-    # -- 读写 --------------------------------------------------------------
+    def save(self, candidate: Settings | None = None) -> bool:
+        """原子保存。传入草稿时，只有磁盘提交成功后才更新共享的运行时对象。
 
-    def _load(self) -> Settings:
-        try:
-            if not self._path.exists():
-                return self._default_settings()
-            with open(self._path, "r", encoding="utf-8") as f:
-                raw: dict[str, Any] = json.load(f)
-            return self._from_dict(raw)
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            log.warning("读取 settings.json 失败，使用默认设置：%s", exc)
-            return self._default_settings()
-
-    @staticmethod
-    def _default_settings() -> Settings:
-        """无配置文件（或文件损坏）时的默认设置。
-
-        界面缩放取**平台默认**（Android 0.75 / 桌面 1.0），与 resolve_ui_scale()
-        保持一致——这样设置页显示的档位就是本次启动实际生效的档位。
-        图层定位依据同理：桌面视觉边界、Android 快速原始框。
+        无参调用仍写当前设置。失败返回 False，last_save_error 给出可展示的原因。
         """
-        s = Settings()
-        s.ui_scale = default_ui_scale()
-        s.position_mode = default_position_mode()
-        return s
-
-    def _from_dict(self, raw: dict[str, Any]) -> Settings:
-        s = Settings()
-
-        s.layer_display_ratio = parse_display_ratio(
-            raw.get("layer_display_ratio", DEFAULT_DISPLAY_RATIO), DEFAULT_DISPLAY_RATIO
-        )
-        s.bg_ratio_enabled = bool(raw.get("bg_ratio_enabled", DEFAULT_BG_RATIO_ENABLED))
-        s.bg_display_ratio = parse_display_ratio(
-            raw.get("bg_display_ratio", DEFAULT_BG_DISPLAY_RATIO), DEFAULT_BG_DISPLAY_RATIO
-        )
-        s.bg_copy_display_ratio = parse_display_ratio(
-            raw.get("bg_copy_display_ratio", DEFAULT_BG_COPY_DISPLAY_RATIO),
-            DEFAULT_BG_COPY_DISPLAY_RATIO,
-        )
-
-        form = raw.get("compare_form", DEFAULT_COMPARE_FORM)
-        s.compare_form = form if form in COMPARE_FORMS else DEFAULT_COMPARE_FORM
-
-        mode = raw.get("compare_mode", DEFAULT_COMPARE_MODE)
-        s.compare_mode = mode if mode in ("auto", "manual") else DEFAULT_COMPARE_MODE
-
-        try:
-            hz = int(raw.get("compare_speed_hz", DEFAULT_COMPARE_SPEED_HZ))
-        except (TypeError, ValueError):
-            hz = DEFAULT_COMPARE_SPEED_HZ
-        if not (1 <= hz <= 10):
-            hz = DEFAULT_COMPARE_SPEED_HZ
-        s.compare_speed_hz = hz
-
-        wheel = raw.get("wheel_mode", DEFAULT_WHEEL_MODE)
-        s.wheel_mode = wheel if wheel in ("pan", "zoom") else DEFAULT_WHEEL_MODE
-
-        scope = raw.get("issue_scope", DEFAULT_ISSUE_SCOPE)
-        s.issue_scope = scope if scope in ISSUE_SCOPES else DEFAULT_ISSUE_SCOPE
-
-        s.show_layer_outline = bool(
-            raw.get("show_layer_outline", DEFAULT_SHOW_LAYER_OUTLINE)
-        )
-        # 自动定位与缩放：缺键即默认开（旧版 settings.json 无需迁移，行为零变化）
-        s.auto_locate = bool(raw.get("auto_locate", DEFAULT_AUTO_LOCATE))
-        # 蓝框线宽：只认 1～6px 的整档；缺键 / 越界 / 非数字 / 非整档一律回落默认值。
-        # 离散档位用白名单而不是"夹取"，避免把 2.5 之类的损坏配置静默变成别的数。
-        # 布尔值单独挡掉：JSON 的 true 会被 float() 变成 1.0，但它显然不是线宽。
-        raw_width = raw.get("layer_outline_width", DEFAULT_OUTLINE_WIDTH)
-        try:
-            outline_width = float(raw_width)
-        except (TypeError, ValueError):
-            outline_width = DEFAULT_OUTLINE_WIDTH
-        if isinstance(raw_width, bool):
-            outline_width = DEFAULT_OUTLINE_WIDTH
-        s.layer_outline_width = (
-            outline_width if outline_width in OUTLINE_WIDTH_CHOICES else DEFAULT_OUTLINE_WIDTH
-        )
-        # 缺键 / 非法值 → **平台默认**（桌面视觉、Android 快速）；显式写过
-        # "visual"/"fast" 的一律照用户的选择，Android 上也不强制覆盖。
-        position_mode = raw.get("position_mode")
-        s.position_mode = (
-            position_mode if position_mode in POSITION_MODES else default_position_mode()
-        )
-        s.continuous_annotation = bool(
-            raw.get("continuous_annotation", DEFAULT_CONTINUOUS_ANNOTATION)
-        )
-
-        s.recursive_scan = bool(raw.get("recursive_scan", False))
-        s.experimental_mismatch_recovery = bool(
-            raw.get(
-                "experimental_mismatch_recovery",
-                DEFAULT_EXPERIMENTAL_MISMATCH_RECOVERY,
-            )
-        )
-        s.generate_pdf_on_complete = bool(
-            raw.get("generate_pdf_on_complete", True)
-        )
-        s.report_name = str(raw.get("report_name", "") or "")
-
-        fmt = raw.get("report_image_format", DEFAULT_REPORT_IMAGE_FORMAT)
-        s.report_image_format = (
-            fmt if fmt in REPORT_IMAGE_FORMATS else DEFAULT_REPORT_IMAGE_FORMAT
-        )
-        try:
-            quality = int(raw.get("report_jpeg_quality", DEFAULT_JPEG_QUALITY))
-        except (TypeError, ValueError):
-            quality = DEFAULT_JPEG_QUALITY
-        # 只接受界面上的档位（40～95）：区间外、或区间内但不在档位上（如手改的 55）
-        # 一律回落到默认 80，避免下拉框显示值与存储值不一致。
-        if quality not in JPEG_QUALITY_CHOICES:
-            quality = DEFAULT_JPEG_QUALITY
-        s.report_jpeg_quality = quality
-        s.report_hide_clean_files = bool(raw.get("report_hide_clean_files", True))
-        s.report_show_options = bool(raw.get("report_show_options", True))
-        s.hide_console = bool(raw.get("hide_console", True))
-
-        kb = raw.get("keybindings", {})
-        if isinstance(kb, dict):
-            merged = dict(DEFAULT_KEYBINDINGS)
-            for k, v in kb.items():
-                if isinstance(v, str) and v.strip():
-                    merged[k] = v.strip()
-            # 旧版把自定义批注键位单独存在顶层 custom_comment_key；只有
-            # keybindings 里没有 custom_comment 时才把旧值迁入统一字段。
-            legacy_comment = raw.get("custom_comment_key")
-            if (
-                "custom_comment" not in kb
-                and isinstance(legacy_comment, str)
-                and legacy_comment.strip()
-            ):
-                merged["custom_comment"] = legacy_comment.strip()
-            s.keybindings = merged
-
-        # 核心功能快捷键禁止占用官方方案使用的裸单键 1~6（保证回退默认方案可用）。
-        # 旧配置若手工写入了这些键位，载入时回退到该动作默认值并写日志。
-        for action in CORE_SHORTCUT_LABELS:
-            seq = s.keybindings.get(action, "")
-            if normalize_key(seq) in OFFICIAL_SCHEME_KEYS:
-                fallback = DEFAULT_KEYBINDINGS.get(action, "")
-                log.warning(
-                    "核心快捷键修复：%s 的「%s」占用官方方案保留键，回退为 %s",
-                    CORE_SHORTCUT_LABELS[action], seq, fallback,
-                )
-                s.keybindings[action] = fallback
-
-        # 当前方案名（旧配置没有此键 → 默认「常见问题」；具体可用性由启动时
-        # IssueSchemeStore 解析并回退，不在设置读取阶段碰方案文件）。
-        issue_scheme = raw.get("issue_scheme", DEFAULT_SCHEME_NAME)
-        s.issue_scheme = (
-            issue_scheme.strip()
-            if isinstance(issue_scheme, str) and issue_scheme.strip()
-            else DEFAULT_SCHEME_NAME
-        )
-
-        # 旧版问题类型表（issue_types / issue_types_version）按需求全部废弃：
-        # 这里既不读取也不迁移，保存时会自然从 settings.json 中消失。
-
-        # 兼容旧版：最近打开原本混存在 settings.json（现为独立 recent.json）。
-        # 这里只读不写——迁移由 config/recent.py 完成，之后该键自然消失。
-        recent = raw.get("recent_paths", [])
-        if isinstance(recent, list):
-            self._legacy_recent_paths = [
-                str(p) for p in recent if isinstance(p, str) and p.strip()
-            ][:10]
-
-        # 内存回收策略：Android 强制激进（effective_memory_policy 内部判平台），
-        # 桌面端读文件值、非法值回落默认。
-        s.memory_policy = effective_memory_policy(
-            raw.get("memory_policy", DEFAULT_MEMORY_POLICY)
-        )
-
-        # 界面缩放（Android 专有）：缺键时取平台默认（Android 0.75 / 桌面 1.0），
-        # 与实际生效值保持一致；桌面端该值不会被用于缩放（见 resolve_ui_scale）。
-        s.ui_scale = clamp_ui_scale(raw.get("ui_scale"), default=default_ui_scale())
-
-        # 自更新设置（需求 §13）：顶层 "update" 对象；缺键/非法值一律回落默认，
-        # 因此旧版 settings.json 无需迁移即可直接读。
-        s.update = UpdateSettings.from_dict(raw.get("update"))
-        # 监制数据同步（1.2.0）：顶层 "poprako" 对象；缺键/非法值回落默认
-        s.poprako = PoprakoSettings.from_dict(raw.get("poprako"))
-
-        return s
-
-    def save(self) -> None:
         with self._lock:
             try:
-                payload = {
-                    "settings_version": SETTINGS_VERSION,
-                    "layer_display_ratio": self.settings.layer_display_ratio,
-                    "bg_ratio_enabled": self.settings.bg_ratio_enabled,
-                    "bg_display_ratio": self.settings.bg_display_ratio,
-                    "bg_copy_display_ratio": self.settings.bg_copy_display_ratio,
-                    "compare_form": self.settings.compare_form,
-                    "compare_mode": self.settings.compare_mode,
-                    "compare_speed_hz": self.settings.compare_speed_hz,
-                    "wheel_mode": self.settings.wheel_mode,
-                    "issue_scope": self.settings.issue_scope,
-                    "show_layer_outline": self.settings.show_layer_outline,
-                    "auto_locate": self.settings.auto_locate,
-                    "layer_outline_width": self.settings.layer_outline_width,
-                    "position_mode": self.settings.position_mode,
-                    "continuous_annotation": self.settings.continuous_annotation,
-                    "recursive_scan": self.settings.recursive_scan,
-                    "experimental_mismatch_recovery": (
-                        self.settings.experimental_mismatch_recovery
-                    ),
-                    "generate_pdf_on_complete": self.settings.generate_pdf_on_complete,
-                    "report_name": self.settings.report_name,
-                    "report_image_format": self.settings.report_image_format,
-                    "report_jpeg_quality": self.settings.report_jpeg_quality,
-                    "report_hide_clean_files": self.settings.report_hide_clean_files,
-                    "report_show_options": self.settings.report_show_options,
-                    "hide_console": self.settings.hide_console,
-                    "keybindings": self.settings.keybindings,
-                    "issue_scheme": self.settings.issue_scheme,
-                    "memory_policy": self.settings.memory_policy,
-                    "ui_scale": self.settings.ui_scale,
-                    "update": self.settings.update.to_dict(),
-                    "poprako": self.settings.poprako.to_dict(),
-                }
-                tmp = self._path.with_suffix(".json.tmp")
-                with open(tmp, "w", encoding="utf-8") as f:
-                    json.dump(payload, f, ensure_ascii=False, indent=2)
-                tmp.replace(self._path)
+                self.last_save_error = _settings_overwrite_error(self._path)
+                if not self.last_save_error:
+                    self._write(candidate if candidate is not None else self.settings)
             except OSError as exc:
-                log.warning("写入 settings.json 失败：%s", exc)
+                self.last_save_error = f"无法读写设置文件，请检查目录权限和剩余空间。\n{exc}"
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                # 编码异常可能包含令牌或带密码的代理地址，不转发原始异常内容。
+                self.last_save_error = "设置内容无法转换为 JSON，请检查设置值。"
+            if self.last_save_error:
+                log.warning("写入 settings.json 失败：%s", self.last_save_error)
+                return False
+            if candidate is not None:
+                for item in fields(Settings):
+                    setattr(self.settings, item.name, getattr(candidate, item.name))
+            return True
+
+    def _write(self, settings: Settings) -> None:
+        """临时文件仅限当前用户访问，写完并关闭后再替换原文件。"""
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=self._path.parent, delete=False,
+            ) as stream:
+                tmp = Path(stream.name)
+                json.dump(_encode_settings(settings), stream, ensure_ascii=False, indent=2)
+            tmp.replace(self._path)
+            tmp = None
+        finally:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError as exc:
+                    log.warning("清理设置临时文件失败：%s", exc)

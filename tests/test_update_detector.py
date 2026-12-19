@@ -19,18 +19,8 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 from mangaproof.update import detector  # noqa: E402
-
-
-@pytest.fixture
-def fake_platform(monkeypatch):
-    """伪造运行平台（is_android_strict 是直接导入的，必须打在 detector 上）。"""
-
-    def _apply(*, android: bool, sys_platform: str, machine: str):
-        monkeypatch.setattr(detector, "is_android_strict", lambda: android)
-        monkeypatch.setattr(detector.sys, "platform", sys_platform)
-        monkeypatch.setattr(detector, "_machine", lambda: machine)
-
-    return _apply
+from mangaproof.update import platform as update_platform  # noqa: E402
+from mangaproof.utils.platform import PlatformFacts  # noqa: E402
 
 
 @pytest.mark.parametrize(
@@ -158,9 +148,11 @@ def test_r2_url_shape():
         ("darwin", "x86_64", ("macos", "x64")),
     ],
 )
-def test_current_target_on_desktops(fake_platform, sys_platform, machine, expected):
-    fake_platform(android=False, sys_platform=sys_platform, machine=machine)
-    target = detector.current_target()
+def test_current_target_on_desktops(sys_platform, machine, expected):
+    facts = PlatformFacts(sys_platform, machine, android_root=True)
+    assert detector.current_os(facts) == update_platform.current_name(facts) == expected[0]
+    assert update_platform.current(facts).__name__ == f"mangaproof.update.platform.{expected[0]}"
+    target = detector.current_target(facts)
     assert target is not None and target.key == "-".join(expected)
 
 
@@ -168,15 +160,17 @@ def test_current_target_on_desktops(fake_platform, sys_platform, machine, expect
     "machine,expected",
     [("aarch64", "aarch64"), ("arm64-v8a", "aarch64"), ("x86_64", "x86_64")],
 )
-def test_android_is_detected_before_linux(fake_platform, machine, expected):
+def test_android_is_detected_before_linux(machine, expected):
     """Android 的 Python 报 sys.platform == "linux"，判定顺序不能反。"""
-    fake_platform(android=True, sys_platform="linux", machine=machine)
-    target = detector.current_target()
+    facts = PlatformFacts("linux", machine, qt_os_type="Android")
+    assert detector.current_os(facts) == update_platform.current_name(facts) == "android"
+    assert update_platform.current(facts).__name__ == "mangaproof.update.platform.android"
+    target = detector.current_target(facts)
     assert target is not None and target.key == f"android-{expected}"
 
 
 @pytest.mark.parametrize("machine", ["i686", "mips", "riscv64", ""])
-def test_unsupported_arch_returns_none(fake_platform, machine):
+def test_unsupported_arch_returns_none(machine):
     """需求 §9：没有对应发行包时返回 None，由 UI 提示"暂不支持更新"。"""
-    fake_platform(android=False, sys_platform="linux", machine=machine)
-    assert detector.current_target() is None
+    facts = PlatformFacts("linux", machine)
+    assert detector.current_target(facts) is None

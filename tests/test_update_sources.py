@@ -29,6 +29,7 @@ VERSION = "1.1.0.alpha"
 TARGET = detector.target_for("linux", "x64")
 FILENAME = detector.artifact_name(VERSION, TARGET)
 SHA = "a" * 64
+R2_BASE = "https://download.mangaproof.priloba.com"
 
 
 def router(routes: dict[str, httpx.Response]):
@@ -48,18 +49,19 @@ def router(routes: dict[str, httpx.Response]):
 
 # --- Cloudflare R2 -----------------------------------------------------------
 
+def manifest_url(branch: str) -> str:
+    return f"{R2_BASE}/{branch}/MangaProof-{VERSION}-sha256.json"
+
+
 def test_r2_plan_uses_branch_directory_and_manifest():
-    manifest_url = (
-        f"{detector.r2_url(sources._r2_base(), 'beta', detector.sha256_manifest_name(VERSION))}"
-    )
     transport, record = router({
-        manifest_url: httpx.Response(200, json={FILENAME: SHA}),
+        manifest_url("beta"): httpx.Response(200, json={FILENAME: SHA}),
     })
     plan = sources.r2_plan(
         version=VERSION, target=TARGET, branch="beta", transport=transport
     )
     assert plan.filename == FILENAME
-    assert plan.url == detector.r2_url(sources._r2_base(), "beta", FILENAME)
+    assert plan.url == f"{R2_BASE}/beta/{FILENAME}"
     assert plan.sha256 == SHA
     assert plan.use_proxy is True and plan.use_speed_limit is True
     # manifest 请求必须带 cache-bust（Cloudflare 默认缓存 4 小时）
@@ -89,21 +91,22 @@ def test_r2_branch_is_not_the_download_source():
 )
 def test_r2_plan_survives_broken_manifest(response):
     """manifest 缺失/损坏时降级为"无校验值"，但不阻断下载（并给出提示）。"""
-    transport, _ = router({detector.sha256_manifest_name(VERSION): response})
+    transport, record = router({manifest_url("stable"): response})
     plan = sources.r2_plan(
         version=VERSION, target=TARGET, branch="stable", transport=transport
     )
+    assert len(record) == 1 and str(record[0].url).startswith(manifest_url("stable"))
     assert plan.sha256 is None
     assert plan.notes, "应当留下「跳过校验」的说明"
 
 
 def test_probe_size_reads_content_length():
     transport, _ = router({
-        "https://download.mangaproof.priloba.com/": httpx.Response(
+        f"{R2_BASE}/": httpx.Response(
             200, headers={"Content-Length": "123456"}, content=b""
         )
     })
-    assert sources.probe_size("https://download.mangaproof.priloba.com/x", transport=transport) == 123456
+    assert sources.probe_size(f"{R2_BASE}/x", transport=transport) == 123456
 
 
 def test_probe_size_failure_is_not_fatal():
@@ -275,15 +278,12 @@ def test_build_plan_passes_token_to_github():
 
 def test_build_plan_ignores_token_for_r2():
     """R2 渠道没有凭证概念：即使误传 token 也不能出现在请求里。"""
-    manifest_url = detector.r2_url(
-        sources._r2_base(), "stable", detector.sha256_manifest_name(VERSION)
-    )
-    transport, record = router({manifest_url: httpx.Response(200, json={FILENAME: SHA})})
+    transport, record = router({manifest_url("stable"): httpx.Response(200, json={FILENAME: SHA})})
     sources.build_plan(
         source="r2", branch="stable", version=VERSION,
         target=TARGET, transport=transport, token="ghp_should_not_leak",
     )
-    assert all(not _has_authorization(r) for r in record)
+    assert record and all(not _has_authorization(r) for r in record)
 
 
 
@@ -326,10 +326,7 @@ def test_mirrorchyan_plan_requires_url():
 # --- build_plan 统一入口 ------------------------------------------------------
 
 def test_build_plan_dispatch_r2():
-    manifest_url = detector.r2_url(
-        sources._r2_base(), "stable", detector.sha256_manifest_name(VERSION)
-    )
-    transport, _ = router({manifest_url: httpx.Response(200, json={FILENAME: SHA})})
+    transport, _ = router({manifest_url("stable"): httpx.Response(200, json={FILENAME: SHA})})
     plan = sources.build_plan(
         source="r2", branch="stable", version=VERSION, target=TARGET, transport=transport
     )

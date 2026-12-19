@@ -7,7 +7,7 @@
 
 - 安装器传来的 ``--update-*`` 参数必须被主程序摘掉（Qt 不认识它们）；
 - 成功标记的内容必须带 ``token`` 与 ``version``（只判"文件存在"不幂等）；
-- 断电/被杀后重启：marker 版本 == 当前版本 → 说明更新其实成功了，由新版收尾；
+- 重启清理需核对会话、版本和实际目录，历史标记本身不足以证明已经成功；
 - 有 ``.old`` 残留但没有成功标记 → **只提示，不擅自删**（它可能是用户唯一能跑的副本）。
 """
 
@@ -22,13 +22,10 @@ import pytest
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from mangaproof.update import platform_dirs, startup  # noqa: E402
+from mangaproof.update import platform, platform_dirs, startup  # noqa: E402
 
 
-@pytest.fixture(autouse=True)
-def temp_cache(monkeypatch, tmp_path):
-    """把临时/CACHE 根指到 tmp_path，避免污染真实 ~/.cache。"""
-    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+pytestmark = pytest.mark.usefixtures("isolated_update_cache")
 
 
 def test_parse_handshake_extracts_and_leaves_rest():
@@ -88,27 +85,32 @@ def test_mark_success_failure_does_not_raise(tmp_path):
     assert startup.mark_update_launch_success(handshake) is False
 
 
-def test_recovery_detects_successful_but_uncleaned_update(monkeypatch, tmp_path):
-    """marker 版本 == 当前版本 → 上次更新成功，只是没清理：由新版收尾。"""
+def test_legacy_marker_without_directory_binding_keeps_both_copies(monkeypatch, tmp_path):
+    """早期版本的标记、状态都匹配，也不能证明 .old 属于该次替换。"""
     from mangaproof import __version__
 
     old_dir = tmp_path / "MangaProof.old"
     old_dir.mkdir()
-    monkeypatch.setattr(startup, "_old_dir_candidates", lambda: [old_dir])
+    (tmp_path / "MangaProof").mkdir()
+    monkeypatch.setattr(platform.current(), "install_dir", lambda: tmp_path / "MangaProof")
 
     marker = platform_dirs.success_marker_path()
     marker.parent.mkdir(parents=True, exist_ok=True)
     marker.write_text(json.dumps({"token": "t", "version": __version__}), encoding="utf-8")
     (platform_dirs.state_file_path()).write_text(
-        json.dumps({"phase": "WAIT_SUCCESS"}), encoding="utf-8"
+        json.dumps({
+            "phase": "WAIT_SUCCESS", "token": "t", "version": __version__,
+            "install_dir": str(tmp_path / "MangaProof"), "old_dir": str(old_dir),
+            "status_file": str(platform_dirs.state_file_path()), "success_marker": str(marker),
+            "platform": platform.current_name(), "renamed_old": True,
+        }), encoding="utf-8"
     )
 
     report = startup.detect_interrupted_update()
-    assert report.finished_marker is True
-    assert not report.needs_attention
-    assert not old_dir.exists(), "成功收尾时必须删掉 .old"
-    assert str(old_dir) in report.cleaned
-    assert not platform_dirs.update_package_dir(create=False).exists()
+    assert report.needs_attention and not report.finished_marker
+    assert not report.cleaned
+    assert old_dir.is_dir() and (tmp_path / "MangaProof").is_dir()
+    assert marker.is_file()
 
 
 def test_recovery_flags_interrupted_update_without_deleting(monkeypatch, tmp_path):
@@ -116,7 +118,7 @@ def test_recovery_flags_interrupted_update_without_deleting(monkeypatch, tmp_pat
     old_dir = tmp_path / "MangaProof.old"
     old_dir.mkdir()
     (old_dir / "MangaProof").write_text("old binary", encoding="utf-8")
-    monkeypatch.setattr(startup, "_old_dir_candidates", lambda: [old_dir])
+    monkeypatch.setattr(platform.current(), "install_dir", lambda: tmp_path / "MangaProof")
     backup = tmp_path / "MangaProof-update-data"
     backup.mkdir()
     monkeypatch.setattr(startup.platform_dirs, "data_backup_dir", lambda **_kw: backup)
@@ -136,7 +138,7 @@ def test_recovery_message_notices_a_cleared_backup(tmp_path, monkeypatch):
     """「清理升级缓存」删掉备份之后，提示不许再说"备份在更新临时目录里"。"""
     old_dir = tmp_path / "MangaProof.old"
     old_dir.mkdir()
-    monkeypatch.setattr(startup, "_old_dir_candidates", lambda: [old_dir])
+    monkeypatch.setattr(platform.current(), "install_dir", lambda: tmp_path / "MangaProof")
     monkeypatch.setattr(
         startup.platform_dirs, "data_backup_dir",
         lambda **_kw: tmp_path / "不存在的备份目录",
@@ -152,7 +154,7 @@ def test_recovery_ignores_marker_of_another_version(monkeypatch, tmp_path):
     """别的版本的 marker 不能当作"本次成功"（否则会误删 .old）。"""
     old_dir = tmp_path / "MangaProof.old"
     old_dir.mkdir()
-    monkeypatch.setattr(startup, "_old_dir_candidates", lambda: [old_dir])
+    monkeypatch.setattr(platform.current(), "install_dir", lambda: tmp_path / "MangaProof")
 
     marker = platform_dirs.success_marker_path()
     marker.parent.mkdir(parents=True, exist_ok=True)
@@ -167,7 +169,7 @@ def test_recovery_ignores_marker_of_another_version(monkeypatch, tmp_path):
 def test_recovery_reads_installer_stage(monkeypatch, tmp_path):
     old_dir = tmp_path / "MangaProof.old"
     old_dir.mkdir()
-    monkeypatch.setattr(startup, "_old_dir_candidates", lambda: [old_dir])
+    monkeypatch.setattr(platform.current(), "install_dir", lambda: tmp_path / "MangaProof")
     platform_dirs.update_package_dir()
     platform_dirs.state_file_path().write_text(
         json.dumps({"phase": "EXTRACT"}), encoding="utf-8"
@@ -177,7 +179,7 @@ def test_recovery_reads_installer_stage(monkeypatch, tmp_path):
 
 
 def test_clean_state_reports_nothing(monkeypatch, tmp_path):
-    monkeypatch.setattr(startup, "_old_dir_candidates", lambda: [tmp_path / "nope.old"])
+    monkeypatch.setattr(platform.current(), "install_dir", lambda: tmp_path / "nope")
     report = startup.detect_interrupted_update()
     assert report.needs_attention is False
     assert startup.recovery_message(report) == ""

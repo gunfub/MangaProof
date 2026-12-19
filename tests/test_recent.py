@@ -29,6 +29,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from PySide6.QtCore import QEvent
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from mangaproof.config.recent import MAX_RECENT, RecentManager, normalize
@@ -58,11 +59,11 @@ def _copy_fixtures(dst: Path) -> Path:
 def _wait_for_task(window: MainWindow, timeout_s: float = 60.0) -> None:
     """打开为后台异步流程：轮询事件循环直到任务绑定且首文件打开完成。"""
     deadline = time.time() + timeout_s
-    while (window.task is None or window._current_file == "") and time.time() < deadline:
+    while (window.task is None or window.position.file == "") and time.time() < deadline:
         app.processEvents()
         time.sleep(0.02)
     assert window.task is not None, "任务加载超时（后台 worker 未完成）"
-    assert window._current_file != "", "首文件异步打开超时"
+    assert window.position.file != "", "首文件异步打开超时"
 
 
 def _menu_items(window: MainWindow) -> list[tuple[str, bool]]:
@@ -386,11 +387,18 @@ def test_recent_menu_reuses_action_parent() -> None:
         )
         window = MainWindow(SettingsManager(root / "settings.json"))
         try:
-            before = len(window.findChildren(type(window.recent_menu.actions()[0])))
-            for _ in range(5):
-                window._rebuild_recent_menu()
-            after = len(window.findChildren(type(window.recent_menu.actions()[0])))
-            assert after == before, (before, after)
+            # 只跟踪这批菜单项的销毁信号，避免窗口中其他动态动作影响结果。
+            with patch.object(QMessageBox, "warning") as warning:
+                for remaining in reversed(range(5)):
+                    old = window.recent_menu.actions()
+                    destroyed = []
+                    for action in old:
+                        action.destroyed.connect(lambda: destroyed.append(True))
+                    old[0].trigger()
+                    app.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+                    assert len(window.recent_manager.paths) == remaining
+                    assert len(destroyed) == len(old)
+                assert warning.call_count == 5
         finally:
             window.close()
             app.processEvents()

@@ -85,6 +85,17 @@ def test_credentials_do_not_shadow_each_other(fake_keyring):
     assert cdk_store.load_github_token(draft) == "ghp_1"
 
 
+def test_credential_rollback_restores_deleted_and_new_entries(fake_keyring):
+    draft = UpdateSettings()
+    cdk_store.save_cdk(draft, "old-cdk")
+    restore = cdk_store.credential_rollback()
+    cdk_store.clear_cdk(draft)
+    cdk_store.save_github_token(draft, "new-token")
+    assert restore()
+    assert cdk_store.load_cdk(draft) == "old-cdk"
+    assert cdk_store.load_github_token(draft) == ""
+
+
 # --- 清空（2026-10-20 的核心约定） -------------------------------------------
 
 def test_clearing_cdk_removes_keyring_entry_and_plaintext(fake_keyring):

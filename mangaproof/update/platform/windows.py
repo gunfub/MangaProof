@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import logging
 import subprocess
-import sys
 from pathlib import Path
+
+from mangaproof.update.install_permissions import probe_name, probe_writable
+from mangaproof_shared.platform_dirs import temp_root
 
 log = logging.getLogger("mangaproof.update.platform.windows")
 
@@ -27,7 +29,9 @@ _PYI_PREFIX = "_PYI_"
 
 def install_dir() -> Path:
     """需求 §38：Windows 的安装目录 = 主程序 exe 所在目录。"""
-    return Path(sys.executable).resolve().parent
+    from mangaproof.config.paths import current_paths
+
+    return current_paths().executable.parent
 
 
 def safe_working_dir() -> Path:
@@ -46,15 +50,8 @@ def safe_working_dir() -> Path:
     优先用户 TEMP；取不到就退到安装目录的**父目录** —— 那层不会被改名，
     而且子目录被占用不影响父目录改名。
     """
-    import os
-    import tempfile
-
-    for key in ("TEMP", "TMP"):
-        value = os.environ.get(key)
-        if value and Path(value).is_dir():
-            return Path(value)
     try:
-        return Path(tempfile.gettempdir())
+        return temp_root(windows=True)
     except OSError:  # pragma: no cover - 极端环境
         return parent_dir()
 
@@ -64,14 +61,8 @@ def parent_dir() -> Path:
     return install_dir().parent
 
 
-def probe_name() -> str:
-    return "MangaProof-upgrade-test"
-
-
 def needs_elevation() -> bool:
     """需求 §39：安装目录父目录的实际写入能力（真实建/删探针目录）。"""
-    from mangaproof.update.platform import probe_writable
-
     return not probe_writable(parent_dir(), probe_name=probe_name())
 
 

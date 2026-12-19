@@ -76,7 +76,6 @@ class IssueDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(420, 320)
-        self._rect = rect
         self._auto_pick = bool(auto_pick)
         # 问题类型快捷键 → 类型名（自动框选模式下用按键直接选定类型）
         self._type_keys: Dict[str, str] = {

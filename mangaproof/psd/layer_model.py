@@ -8,10 +8,19 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Tuple
 
 import numpy as np
+
+log = logging.getLogger(__name__)
+PixelLoader = Callable[[], Optional[np.ndarray]]
+
+
+class LayerDecodeError(Exception):
+    """解码器未能确定图层内容。与正常读取后无像素不同。"""
+
 
 # 矩形统一使用 PSD World Coordinates：(left, top, right, bottom) 或
 # (x, y, width, height)。两者都表示整像素坐标。
@@ -35,9 +44,9 @@ class LayerInfo:
     image_mode: str = "composite"  # 像素提取路径：composite | topil | topil_only
     parent_id: Optional[str] = None
     children: list[str] = field(default_factory=list)
-    image_loader: Optional[Callable[[], Optional[np.ndarray]]] = None
+    image_loader: Optional[PixelLoader] = None
     # 视觉边界专用加载器：alpha 直取快路径（平坦图层），None 时回退完整像素提取
-    bounds_loader: Optional[Callable[[], Optional[np.ndarray]]] = None
+    bounds_loader: Optional[PixelLoader] = None
     # 视觉边界（alpha > 0 像素的包围盒），惰性缓存
     _visual_bounds: Optional[Tuple[int, int, int, int]] = field(
         default=None, repr=False, init=False
@@ -63,13 +72,21 @@ class LayerInfo:
 
     # -- 像素 --------------------------------------------------------------
 
-    def load_image(self) -> Optional[np.ndarray]:
-        """加载该图层自身像素（RGBA numpy 数组），失败返回 None。"""
+    def decode_image(self) -> Optional[np.ndarray]:
+        """严格读取图层。正常无像素返回 None，解码失败保留原始异常链。"""
         if self.image_loader is None:
             return None
         try:
             return self.image_loader()
-        except Exception:
+        except Exception as exc:
+            log.warning("图层 %s（%s）解码失败", self.id, self.name, exc_info=True)
+            raise LayerDecodeError(f"图层“{self.name or self.id}”解码失败") from exc
+
+    def load_image(self) -> Optional[np.ndarray]:
+        """加载该图层自身像素（RGBA numpy 数组），失败返回 None。"""
+        try:
+            return self.decode_image()
+        except LayerDecodeError:
             return None
 
     def load_bounds_image(self) -> Optional[np.ndarray]:

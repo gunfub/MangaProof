@@ -1,111 +1,146 @@
 # SPDX-FileCopyrightText: 2026 gunfub
 # SPDX-License-Identifier: GPL-3.0-only
 
-"""平台判定（供"平台专有行为"使用）。
+"""进程平台事实及其两种 Android 判定。
 
-与 `utils/shutdown.py::is_android()` 的区别（重要，务必分清用途）：
-
-- `is_android()` 是"三重判定、任一命中即算 Android"，其中包含 `ANDROID_ROOT`
-  环境变量。用于**退出方式**这类低风险分支没问题，但环境变量会"泄漏"：
-  桌面机器只要从容器 / proot / Android 工具链会话里继承了 `ANDROID_ROOT`，
-  就会被误判成 Android（实测：Linux 桌面 + `ANDROID_ROOT=/system` →
-  `is_android()` 返回 True）。
-- 本模块的 `is_android_strict()` **只认编译期平台标识，不看任何环境变量**：
-  Qt 的 `QOperatingSystemVersion::currentType()` 是 constexpr + `#if defined(Q_OS_*)`
-  【源码】qtbase/src/corelib/global/qoperatingsystemversion.h：
-
-      #if defined(Q_OS_WIN)       return Windows;
-      #elif defined(Q_OS_MACOS)    return MacOS;
-      ...
-      #elif defined(Q_OS_ANDROID)  return Android;
-      #else                        return Unknown;   // 桌面 Linux 走这里
-
-  因此 Windows / Linux / macOS 上**永远**返回 False，运行期无法被污染
-  （PySide6 的 `OSType` 甚至没有 Linux 成员，Linux 桌面必然是 Unknown）。
-
-用途约束：任何"只在 Android 上生效、误判会伤害桌面"的功能，必须用本模块的
-判定。当前使用者：
-
-- `config/settings.py`：Android 专有界面缩放（QT_SCALE_FACTOR）；
-- `main.py`：Android 上禁用 Qt 原生菜单栏路径（找回 文件/设置/关于）。
-
-除平台判定外，本模块也收留"**运行形态**"判定（源码运行 vs 打包产物），
-见 :func:`is_source_run` —— 它与平台判定同属"本次运行的环境事实"，
-且 `config/paths.py` / `console.py` 已在各自模块里就同一事实做过分流，
-集中在这里可以避免第四处重复实现。
+p4a 的 CPython 可能把 Android 报成 Linux。Qt 的 currentType() 由编译期平台
+决定，可补足这个差异。ANDROID_ROOT 可能由桌面开发环境继承，只用于
+兼容旧版退出策略，不参与业务判定（缩放、菜单栏、更新等）。
 """
 
 from __future__ import annotations
 
 import logging
+import os
+import platform
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 log = logging.getLogger("mangaproof.utils.platform")
 
+OS_WINDOWS = "windows"
+OS_LINUX = "linux"
+OS_MACOS = "macos"
+OS_ANDROID = "android"
 
-def qt_os_type_name() -> str:
-    """Qt 判定出的当前操作系统类型名（如 "Android" / "Windows" / "Unknown"）。
 
-    仅用于日志与诊断；取不到时返回 "unknown"。
-    """
+def _process_frozen() -> bool:
+    return bool(getattr(sys, "frozen", False))
+
+
+def _android(sys_platform: str, qt_os_type: str) -> bool:
+    return sys_platform == "android" or qt_os_type == "Android"
+
+
+def _qt_os_type() -> str:
     try:
         from PySide6.QtCore import QOperatingSystemVersion
 
         return QOperatingSystemVersion.currentType().name
-    except Exception:  # pragma: no cover - 仅在 Qt 缺失/异常时触发
+    except Exception:  # Qt 缺失或绑定异常时，不能仅凭环境变量启用 Android 功能
         log.debug("读取 QOperatingSystemVersion 失败", exc_info=True)
         return "unknown"
 
 
-def is_android_strict() -> bool:
-    """是否运行在 Android 上（严格判定，用于平台专有行为）。
+@dataclass(frozen=True, slots=True)
+class PlatformFacts:
+    """一次启动的只读快照。machine 保持系统报告的架构名，更新协议自行映射。"""
 
-    判据只有两条，均为编译期/解释器级事实，**不含任何环境变量**：
+    sys_platform: str
+    machine: str
+    frozen: bool = False
+    qt_os_type: str = "unknown"
+    android_root: bool = False
 
-    1. `QOperatingSystemVersion.currentType() == OSType.Android`
-       —— Android 版 Qt 的编译期常量（桌面三平台分别是 Windows / MacOS / Unknown）；
-    2. `sys.platform == "android"`
-       —— 官方 Android CPython（p4a 编译的 3.11 报 "linux"，两条互为补充）。
-
-    任何异常或未知情况一律返回 False（fail-safe：宁可 Android 上不生效，
-    也绝不在桌面上误生效）。
-    """
-    if sys.platform == "android":
-        return True
-    try:
-        from PySide6.QtCore import QOperatingSystemVersion
-
-        return (
-            QOperatingSystemVersion.currentType()
-            == QOperatingSystemVersion.OSType.Android
+    @classmethod
+    def detect(cls) -> PlatformFacts:
+        try:
+            machine = (platform.machine() or "").strip().lower()
+        except Exception:
+            log.debug("读取 CPU 架构失败", exc_info=True)
+            machine = ""
+        return cls(
+            sys_platform=sys.platform,
+            machine=machine,
+            frozen=_process_frozen(),
+            qt_os_type=_qt_os_type(),
+            android_root=bool(os.environ.get("ANDROID_ROOT")),
         )
-    except Exception:  # pragma: no cover - 仅在 Qt 缺失/异常时触发
-        log.debug("Qt 平台类型判定失败，按非 Android 处理", exc_info=True)
-        return False
+
+    @property
+    def android(self) -> bool:
+        return _android(self.sys_platform, self.qt_os_type)
+
+    @property
+    def android_exit(self) -> bool:
+        return self.android or self.android_root
+
+    @property
+    def os_key(self) -> str:
+        if self.android:
+            return OS_ANDROID
+        if self.sys_platform == "win32":
+            return OS_WINDOWS
+        if self.sys_platform == "darwin":
+            return OS_MACOS
+        return OS_LINUX
+
+    @property
+    def source_run(self) -> bool:
+        # p4a APK 不设 sys.frozen，同样允许下载发行包。
+        return is_source_run(frozen=self.frozen, android=self.android)
+
+
+_active: ContextVar[PlatformFacts | None] = ContextVar("mangaproof.platform", default=None)
+
+
+@contextmanager
+def use_platform(facts: PlatformFacts) -> Iterator[None]:
+    """在当前调用上下文内为兼容入口提供同一快照。新线程应显式传递快照。"""
+    token = _active.set(facts)
+    try:
+        yield
+    finally:
+        _active.reset(token)
+
+
+def current_platform() -> PlatformFacts:
+    """独立组件未经过启动入口时，按调用时的环境判定。"""
+    return _active.get() or PlatformFacts.detect()
+
+
+def is_frozen() -> bool:
+    """路径服务也可独立使用，不需要初始化 Qt。"""
+    facts = _active.get()
+    return facts.frozen if facts else _process_frozen()
+
+
+def is_windows() -> bool:
+    """Windows 原生接口及动态库判断，无需导入 Qt。"""
+    facts = _active.get()
+    return facts.os_key == OS_WINDOWS if facts else sys.platform == "win32"
+
+
+def qt_os_type_name() -> str:
+    """Qt 判定的操作系统类型名，供日志与诊断使用。"""
+    facts = _active.get()
+    return facts.qt_os_type if facts else _qt_os_type()
+
+
+def is_android_strict() -> bool:
+    """仅依据解释器和 Qt 的平台标识判定 Android。"""
+    facts = _active.get()
+    # 独立调用时只读严格判定所需的两项，不访问环境或探测 CPU。
+    return facts.android if facts else _android(sys.platform, _qt_os_type())
 
 
 def is_source_run(*, frozen: bool | None = None, android: bool | None = None) -> bool:
-    """是否以**源码方式**运行（而非打包好的发行版）。
-
-    两条判据都为假，才算源码运行：
-
-    1. `sys.frozen`（PyInstaller 冻结态）—— 与 `config/paths.py` 的
-       `get_app_dir()`、`console.py` 的控制台可见性判定**同源**；
-    2. Android —— p4a 打的 APK **不是** PyInstaller、**不设** `sys.frozen`，
-       但它和桌面三端的发行包一样是"打包好的发行版"（由系统包管理器管理）。
-       不排掉它，安卓端就会被误当成源码运行：更新页会禁用更新包下载、并提示
-       "请 git pull"——而下载 APK 恰恰是安卓端唯一的更新方式。
-
-    为什么两个事实都做成可传入而不是直接读 `sys`：照
-    `console.decide_console_hidden()` 的做法，把运行事实当参数传进来，单测就能
-    直接枚举真值表，不必去 patch 全局 `sys`（见 tests/test_smoke.py 的同名用例）。
-
-    用途约束（重要）：本判定只用于**与打包形态强相关**的策略分支。当前唯一
-    使用者是更新页的「源码运行不提供更新包下载」——源码树该用 `git pull`，
-    打包发行版（含 Android APK）才该下载对应的更新包。
-    """
+    """源码运行不提供发行包下载。保留单独指定两项事实的调用方式。"""
     if frozen is None:
-        frozen = bool(getattr(sys, "frozen", False))
+        frozen = is_frozen()
     if android is None:
         android = is_android_strict()
-    return (not frozen) and (not android)
+    return not frozen and not android

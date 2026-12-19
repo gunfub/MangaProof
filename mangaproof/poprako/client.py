@@ -28,7 +28,7 @@ from urllib.parse import quote
 import httpx
 
 from mangaproof import __version__
-from mangaproof.poprako import API_BASE_URL, SITE_URL
+from mangaproof.poprako import API_BASE_URL, SITE_URL, normalize_base_url
 from mangaproof.poprako.errors import (
     PoprakoAuthError,
     PoprakoError,
@@ -49,6 +49,8 @@ from mangaproof.poprako.models import (
     User,
     Workset,
 )
+from mangaproof.poprako.operation import Operation, OperationStopped, check_operation, operation
+from mangaproof.poprako.transport import HttpConnection
 
 log = logging.getLogger("mangaproof.poprako.client")
 
@@ -83,6 +85,16 @@ PROXY_TEST_URL = f"{SITE_URL}/"
 
 #: 代理地址长度上限（防止把整段 JSON 粘进来）
 _PROXY_MAX_LEN = 300
+
+
+def _upload_path(chapter_id: str) -> str:
+    return f"chapters/{quote(chapter_id, safe='')}/issues/import"
+
+
+def upload_target(server: str, chapter_id: str) -> tuple[str, bytes, int | None, bytes]:
+    """按实际 HTTPX 请求生成互斥键，排除代理凭据、用户信息、查询和片段。"""
+    url = httpx.URL(f"{normalize_base_url(server)}/{_upload_path(chapter_id)}")
+    return url.scheme, url.raw_host, url.port, url.raw_path.split(b"?", 1)[0]
 
 
 def validate_proxy(text: str) -> tuple[str, str]:
@@ -125,42 +137,18 @@ def mask_proxy(text: str) -> str:
     return value
 
 
-def _build_http_client(
-    timeout: tuple[float, float],
-    headers: dict[str, str],
-    transport: Optional[httpx.BaseTransport],
-    proxy: str,
-) -> httpx.Client:
-    """构造 httpx 客户端。
-
-    **一律 ``trust_env=False``**（用户决策 2026-10-20：与更新模块一致）：
-
-    - ``proxy`` 为空 → 直连；
-    - 非空 → 只走这个代理；
-    - 顺带避开 ``NO_PROXY`` 里裸 IPv6 让 httpx 在构造阶段抛 ``InvalidURL`` 的坑
-      （那曾导致"菜单点了没反应"）。
-    """
-    return httpx.Client(
-        timeout=httpx.Timeout(timeout[1], connect=timeout[0]),
-        headers=headers,
-        transport=transport,
-        trust_env=False,
-        proxy=(proxy or None),
-    )
-
-
 def probe_connection(
     proxy: str,
     *,
     timeout: float = 10.0,
-    transport: Optional[httpx.BaseTransport] = None,
+    transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
 ) -> tuple[bool, str, int]:
     """用候选代理（留空 = 直连）访问 **poprako.com**，并量出往返延迟。
 
     **不读写任何设置**（需求：测试只做临时连接）。判定标准只有一条：
     能不能经这条链路拿到 HTTP 响应（401/403/404 也算通）——不要求 200。
 
-    走的客户端与业务请求**同一个构造函数**（:func:`_build_http_client`）：
+    走的客户端与业务请求**同一个构造函数**（:func:`HttpConnection`）：
     同一个 UA、同样 ``trust_env=False``、同样的超时口径，"测的就是用的"。
 
     :returns: ``(是否连通, 说明文本, 往返毫秒)``；连不上时毫秒是"等了多久才失败"。
@@ -172,27 +160,35 @@ def probe_connection(
     label = "代理" if value else "直连"
     started = time.perf_counter()
     try:
-        with _build_http_client(
+        client = HttpConnection(
             (timeout, timeout),
             {"User-Agent": f"MangaProof/{__version__}"},
             transport,
             value,
-        ) as client:
-            response = client.get(PROXY_TEST_URL)
+        )
+        try:
+            with operation(seconds=timeout) as scope:
+                response = client.request(
+                    scope, "GET", PROXY_TEST_URL, headers_only=True, timeout=scope.remaining(),
+                )
+        finally:
+            client.close()
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         slow = "（较慢）" if elapsed_ms >= SLOW_PROBE_MS else ""
         return True, (
             f"{label}可用（poprako.com → HTTP {response.status_code}，"
             f"{elapsed_ms} ms）{slow}"
         ), elapsed_ms
+    except OperationStopped as exc:
+        return False, str(exc), int((time.perf_counter() - started) * 1000)
     except httpx.HTTPError as exc:
         elapsed = time.perf_counter() - started
         return False, (
-            f"{label}不可用：{type(exc).__name__}: {exc}（{elapsed:.1f} s）"
+            f"{label}不可用：{type(exc).__name__}（{elapsed:.1f} s）"
         ), int(elapsed * 1000)
     except Exception as exc:  # pragma: no cover —— 代理串非法等
         elapsed = time.perf_counter() - started
-        return False, f"{label}不可用：{exc}", int(elapsed * 1000)
+        return False, f"{label}不可用：{type(exc).__name__}", int(elapsed * 1000)
 
 
 #: 构造客户端的契约：``(base_url, proxy)`` 两个位置参数。
@@ -220,16 +216,16 @@ class PoprakoClient:
         timeout: tuple[float, float] = DEFAULT_TIMEOUT,
         max_retries: int = DEFAULT_MAX_RETRIES,
         retry_delay: float = RETRY_DELAY,
-        transport: Optional[httpx.BaseTransport] = None,
+        transport: httpx.BaseTransport | httpx.AsyncBaseTransport | None = None,
         user_agent: Optional[str] = None,
     ):
-        normalized = (base_url or "").strip() or API_BASE_URL
-        self._base_url = normalized.rstrip("/")
+        self._base_url = normalize_base_url(base_url)
         self._token = (token or "").strip()
         proxy_value, proxy_error = validate_proxy(proxy)
         if proxy_error:
             log.warning("忽略非法的代理地址（%s）：%s", proxy_error, mask_proxy(proxy))
         self._proxy = proxy_value
+        self._timeout = timeout
         self._max_retries = max(0, int(max_retries))
         self._retry_delay = max(0.0, float(retry_delay))
         headers = {
@@ -237,7 +233,7 @@ class PoprakoClient:
             "User-Agent": user_agent or f"MangaProof/{__version__}",
         }
         # 留空 = 直连；非空 = 只走该代理（与更新模块同一口径，用户决策 2026-10-20）
-        self._http = _build_http_client(timeout, headers, transport, self._proxy)
+        self._http = HttpConnection(timeout, headers, transport, self._proxy)
 
     # -- 生命周期 ----------------------------------------------------------
 
@@ -286,7 +282,7 @@ class PoprakoClient:
         if not session.token:
             raise PoprakoError("登录响应缺少令牌")
         self._token = session.token
-        log.info("Poprako 登录成功（user_id=%s）", session.user_id)
+        log.info("Poprako 登录成功")
         return session
 
     def me(self) -> User:
@@ -383,7 +379,7 @@ class PoprakoClient:
         """``POST /chapters/{id}/issues/import``：整体替换该章问题。"""
         data = self._request(
             "POST",
-            f"chapters/{quote(chapter_id, safe='')}/issues/import",
+            _upload_path(chapter_id),
             json_body=payload,
         )
         return ImportResult.from_api(data)
@@ -402,6 +398,7 @@ class PoprakoClient:
         params: Optional[dict[str, Any]] = None,
         auth: bool = True,
     ) -> Any:
+        check_operation()
         url = self._url(path)
         headers: dict[str, str] = {}
         content: Optional[bytes] = None
@@ -411,15 +408,26 @@ class PoprakoClient:
         if auth and self._token:
             headers["Authorization"] = f"Bearer {self._token}"
 
+        with operation() as scope:
+            return self._send(scope, method, path, url, content, params, headers)
+
+    def _send(
+        self, scope: Operation, method: str, path: str, url: str, content: bytes | None,
+        params: dict[str, Any] | None, headers: dict[str, str],
+    ) -> Any:
         attempt = 0
         started = time.monotonic()
         while True:
+            remaining = scope.remaining()
+            connect, read = self._timeout
+            timeout = httpx.Timeout(min(read, remaining), connect=min(connect, remaining))
             try:
                 response = self._http.request(
-                    method, url, content=content, params=params, headers=headers
+                    scope, method, url, content=content, params=params, headers=headers, timeout=timeout,
                 )
                 break
             except httpx.TransportError as exc:
+                scope.remaining()
                 if attempt < self._max_retries:
                     attempt += 1
                     log.info(
@@ -428,7 +436,7 @@ class PoprakoClient:
                     )
                     if self._retry_delay:
                         # 线性退避：第 1 次等 0.6 s、第 2 次等 1.2 s
-                        time.sleep(self._retry_delay * attempt)
+                        scope.backoff(self._retry_delay * attempt)
                     continue
                 log.warning(
                     "Poprako %s %s 传输失败（%s），已重试 %d 次",
@@ -439,7 +447,9 @@ class PoprakoClient:
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
         log.info("Poprako %s %s → HTTP %d (%d ms)", method, path, response.status_code, elapsed_ms)
-        return self._decode(response, method, path)
+        data = self._decode(response, method, path)
+        scope.remaining()
+        return data
 
     def _decode(self, response: httpx.Response, method: str, path: str) -> Any:
         if response.status_code == 204:
@@ -474,6 +484,7 @@ class PoprakoClient:
         message = f"HTTP {status}" + (f"（code {code}）" if code is not None else "")
         raise PoprakoHTTPError(message, status=status, code=code)
 
+    @operation()
     def _paged(
         self,
         path: str,
@@ -492,6 +503,7 @@ class PoprakoClient:
         items: list[dict[str, Any]] = []
         offset = 0
         for _ in range(MAX_PAGES):
+            check_operation()
             query = dict(params)
             query["offset"] = offset
             query["limit"] = PAGE_LIMIT

@@ -486,6 +486,15 @@ uv run pyinstaller --clean --noconfirm packaging/main_linux.spec
 QT_QPA_PLATFORM=offscreen uv run python -m pytest tests/ -q
 ```
 
+内存有限时，可在已同步的开发环境中串行验证。以下命令默认运行整个 `tests/`，也可在末尾指定测试文件或目录。
+
+```bash
+uv run --offline --no-sync python scripts/run_tests_serial.py
+```
+
+脚本先收集用例，再依次运行轻量测试组和独立的 GUI 文件，`test_gui_smoke.py` 每 8 项一组。
+每组退出后逐项核对结果，普通失败继续汇总，崩溃、超时或漏跑时中止。慢机器可调整单项和整组时限，默认分别为 `--test-timeout 90` 和 `--timeout 600` 秒。
+
 > **对外分发时的许可义务（GPLv3 §6）**：本许可副本与第三方许可清单都会随产物分发
 > （`licenses/LICENSE`、`licenses/THIRD_PARTY_LICENSES.md`）；程序内
 > 「关于 → 许可证…／第三方许可…」展示的是**代码内置**的同一份全文，

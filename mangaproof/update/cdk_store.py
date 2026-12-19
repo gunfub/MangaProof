@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import logging
 import secrets
+from collections.abc import Callable
 from typing import Any
 
 from mangaproof.utils.platform import is_android_strict
@@ -97,6 +98,43 @@ def keyring_available() -> bool:
 
 # --- 通用存取（CDK / GitHub Token 共用） -------------------------------------
 
+def credential_rollback() -> Callable[[], bool]:
+    """记住本次更新设置提交前的两个凭据库条目，供文件写入失败时恢复。
+
+    必须直接读取凭据库。load_cdk 等会回退到文件，无法区分原来没有条目的情况。
+    """
+    module = _keyring_module()
+    if module is None:
+        return lambda: True
+    try:
+        before = {
+            key: module.get_password(KEYRING_SERVICE, key)
+            for key in (KEYRING_USERNAME, KEYRING_USERNAME_GITHUB_TOKEN)
+        }
+    except Exception:
+        # 不能可靠读取原值时，仍按既有策略尝试写入和回退明文。
+        return lambda: False
+
+    def restore() -> bool:
+        ok = True
+        for key, value in before.items():
+            try:
+                if module.get_password(KEYRING_SERVICE, key) == value:
+                    continue
+                if value is None:
+                    module.delete_password(KEYRING_SERVICE, key)
+                else:
+                    module.set_password(KEYRING_SERVICE, key, value)
+                if module.get_password(KEYRING_SERVICE, key) != value:
+                    ok = False
+            except Exception as exc:
+                log.warning("恢复更新凭据失败：%s", type(exc).__name__)
+                ok = False
+        return ok
+
+    return restore
+
+
 def _load_secret(update_settings: Any, *, attr: str, username: str) -> str:
     """读取一项凭证：keyring 优先，其次 settings.json 明文（需求 §14）。"""
     module = _keyring_module()
@@ -128,7 +166,7 @@ def _save_secret(
             except Exception:
                 pass                       # 本来就没有 / 后端不支持删除
         setattr(update_settings, attr, "")
-        log.info("%s 已清空（keyring 条目与 settings.json 明文均已删除）", label)
+        log.info("已请求清除 %s，明文字段待写入设置文件", label)
         return STORED_NOWHERE
 
     if module is not None:
@@ -148,7 +186,7 @@ def _save_secret(
                 pass
 
     setattr(update_settings, attr, value)
-    log.info("%s 已保存到 settings.json%s", label,
+    log.info("%s 将在保存 settings.json 时写入%s", label,
              "（Android：应用私有目录）" if is_android_strict() else "（明文，keyring 不可用）")
     return STORED_IN_SETTINGS
 
@@ -206,7 +244,7 @@ def migrate_plaintext_cdk(update_settings: Any) -> bool:
         return False
 
     update_settings.cdk = ""
-    log.info("CDK 已从 settings.json 迁移到系统凭据库，并删除明文")
+    log.info("CDK 已迁移到系统凭据库，待写入设置文件以删除明文")
     return True
 
 
@@ -244,6 +282,7 @@ __all__ = [
     "STORED_NOWHERE",
     "clear_cdk",
     "clear_github_token",
+    "credential_rollback",
     "keyring_available",
     "load_cdk",
     "load_github_token",

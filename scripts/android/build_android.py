@@ -32,11 +32,9 @@
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -56,7 +54,8 @@ SOURCE_INCLUDE_EXTS = "py,png,jpg,ttf,json,qml,js"
 SOURCE_EXCLUDE_DIRS = ",".join([
     ".git", ".github", ".venv", ".uv-cache", ".pytest_cache", ".benchmarks",
     "deployment", "docs", "scripts", "tests", "packaging", "logs",
-    "local_samples", "README.assets",
+    # Android 通过系统安装器更新 APK。保留主程序和 mangaproof_shared 的 .py 源文件。
+    "local_samples", "README.assets", "updater",
 ])
 
 # 依赖名（uv.lock 中的名字）→ p4a requirements token

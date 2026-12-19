@@ -23,14 +23,14 @@ Qt 官方给的绕行方式正是「不调用 `exit()`，交给 Android 系统�
 Qt/C++ 析构**，由系统回收进程。桌面平台保持 `sys.exit()` 的原有语义
 （atexit、析构、缓冲区 flush 照常）。
 
-为什么是安全的（已在代码里核实，不是假设）
-------------------------------------------
-- **数据不丢**：`MainWindow.closeEvent()` 里显式 `save_task()` + `_save_settings()`
-  （并先等各 worker 退出），这些都发生在 `QApplication.exec()` 返回**之前**；
-  退出逻辑不依赖析构或 atexit。
+退出前的保存与清理
+------------------
+- 正常关窗由 `MainWindow.closeEvent()` 保存任务和设置，任务写入失败时拒绝关闭。
+- 若宿主直接结束事件循环，`MainWindow.dispose()` 在返回宿主前尝试保存任务，
+  写入失败记入日志。此时无法再要求用户重试。
 - **日志不丢**：`logging_setup` 用的 `RotatingFileHandler` 每条记录即 flush，
   另有实时 stderr 代理。
-- 子进程/线程：`closeEvent()` 已请求取消并 `wait()` 各 worker；Android 进程由系统回收。
+- 后台线程：正常关窗可在等待超时时取消关闭。外部退出只作有限等待。
 
 补充：`QT_ANDROID_NO_EXIT_CALL=1` 对本路径**无效**——它只作用于 Qt 自己那条收尾
 （`androidjnimain.cpp`：main 返回后 `if (!qEnvironmentVariableIsSet(
@@ -48,33 +48,17 @@ import os
 import sys
 from typing import NoReturn
 
+from mangaproof.utils.platform import PlatformFacts, current_platform
+
 
 def is_android() -> bool:
-    """当前是否运行在 Android 上。
-
-    三重判定（任一命中即为 Android）——因为 p4a 编译的 CPython 3.11 并不把
-    `sys.platform` 报成 `"android"`（那是 CPython 官方 Android 构建 3.13+ 的行为）：
-
-    1. `sys.platform == "android"`：官方 Android 构建；
-    2. `ANDROID_ROOT` 环境变量：Android 框架为每个应用进程设置；
-    3. Qt 自身的判定（`QOperatingSystemVersion`，最权威，PySide6 6.11.2 已绑定）。
-    """
-    if sys.platform == "android":
-        return True
-    if os.environ.get("ANDROID_ROOT"):
-        return True
-    try:
-        from PySide6.QtCore import QOperatingSystemVersion
-
-        return (QOperatingSystemVersion.currentType()
-                == QOperatingSystemVersion.OSType.Android)  # type: ignore[attr-defined]
-    except Exception:
-        return False
+    """退出兼容策略，允许 ANDROID_ROOT。业务逻辑使用 is_android_strict。"""
+    return current_platform().android_exit
 
 
-def exit_app(code: int | None = 0) -> NoReturn:
+def exit_app(code: int | None = 0, *, facts: PlatformFacts | None = None) -> NoReturn:
     """退出进程；Android 上跳过收尾流程（见模块 docstring）。"""
     exit_code = 0 if code is None else int(code)
-    if is_android():
+    if (facts or current_platform()).android_exit:
         os._exit(exit_code)
     sys.exit(exit_code)

@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import logging
-import logging.handlers
 import sys
 from pathlib import Path
 
@@ -25,62 +24,32 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from mangaproof.utils import logging_setup as ls
 
-MAX_BYTES = ls._LOG_MAX_BYTES
-BACKUP_COUNT = ls._LOG_BACKUP_COUNT
-BASE = ls._LOG_BASE_NAME
-
-
-def _make_record(msg: str, seq: int) -> logging.LogRecord:
-    return logging.LogRecord(
-        "mangaproof.test", logging.INFO, __file__, seq, msg, (), None
-    )
+MAX_BYTES = 2 * 1024 * 1024
+BACKUP_COUNT = 3
+BASE = "mangaproof.log"
 
 
 @pytest.fixture
 def configured_logging(tmp_path):
-    """在临时目录配置日志，用后还原全局日志状态。
-
-    setup_logging 有模块级一次性开关（_logger_configured），直接调用
-    会把 handler 挂到全局 "mangaproof" logger 上，影响同进程内的其他
-    测试；这里记录旧状态，结束后关闭并移除新增 handler、还原级别。
-    """
-    logger = logging.getLogger("mangaproof")
-    old_handlers = list(logger.handlers)
-    old_level = logger.level
-    old_configured = ls._logger_configured
-    ls._logger_configured = False
-    try:
-        ls.setup_logging(tmp_path)
-        new_handlers = [h for h in logger.handlers if h not in old_handlers]
-        fh = next(
-            h for h in new_handlers
-            if isinstance(h, logging.handlers.RotatingFileHandler)
-        )
-        yield tmp_path / "logs", fh
-    finally:
-        for h in logger.handlers:
-            if h not in old_handlers:
-                h.close()
-                logger.removeHandler(h)
-        logger.setLevel(old_level)
-        ls._logger_configured = old_configured
+    with ls.use_logging(tmp_path) as logger:
+        yield tmp_path / "logs", logger
 
 
 def test_small_writes_do_not_rotate(configured_logging):
-    log_dir, fh = configured_logging
-    for i in range(100):
-        fh.emit(_make_record("y" * 1024, i))
+    log_dir, logger = configured_logging
+    for _ in range(100):
+        logger.info("y" * 1024)
     assert not (log_dir / f"{BASE}.1").exists()
     assert (log_dir / BASE).stat().st_size < MAX_BYTES
 
 
 def test_rotation_caps_backups_and_drops_oldest(configured_logging):
-    log_dir, fh = configured_logging
+    log_dir, logger = configured_logging
 
     # 每条记录都超过阈值：每次写入前都触发一次滚动
     big = "x" * (MAX_BYTES + 4096)
-    for i in range(5):
-        fh.emit(_make_record(big, 100 + i))
+    for _ in range(5):
+        logger.info(big)
 
     names = sorted(p.name for p in log_dir.glob(f"{BASE}*"))
     assert names == [BASE, f"{BASE}.1", f"{BASE}.2", f"{BASE}.3"], names
@@ -105,29 +74,69 @@ def test_sweep_removes_only_out_of_range_backups(tmp_path):
     for name in keep + stale + decoys:
         (log_dir / name).write_text("junk", encoding="utf-8")
 
-    ls._sweep_stale_rotations(log_dir)
+    with ls.use_logging(tmp_path):
+        pass
 
     remaining = sorted(p.name for p in log_dir.iterdir())
     assert remaining == sorted(keep + decoys), remaining
 
 
-def test_setup_logging_triggers_sweep(tmp_path, monkeypatch):
+def test_setup_logging_triggers_sweep(tmp_path):
     log_dir = tmp_path / "logs"
     log_dir.mkdir()
     (log_dir / f"{BASE}.9").write_text("old", encoding="utf-8")
 
-    logger = logging.getLogger("mangaproof")
-    old_handlers = list(logger.handlers)
-    old_level = logger.level
-    monkeypatch.setattr(ls, "_logger_configured", False)
-    try:
-        ls.setup_logging(tmp_path)
-    finally:
-        for h in logger.handlers:
-            if h not in old_handlers:
-                h.close()
-                logger.removeHandler(h)
-        logger.setLevel(old_level)
+    with ls.use_logging(tmp_path):
+        assert not (log_dir / f"{BASE}.9").exists()
+        assert (log_dir / BASE).exists()
 
-    assert not (log_dir / f"{BASE}.9").exists()
-    assert (log_dir / BASE).exists()
+
+def test_logging_restores_host_and_outer_directory_after_error(tmp_path, capsys):
+    logger = logging.getLogger("mangaproof")
+    original_level = logger.level
+    # 文件以 w 模式打开，关闭后不会被下条记录重新打开，能查出误关宿主输出。
+    host_path = tmp_path / "host.log"
+    host = logging.FileHandler(host_path, mode="w", encoding="utf-8")
+    logger.addHandler(host)
+    child = ls.get_logger("test")
+    first, second = tmp_path / "first", tmp_path / "second"
+    try:
+        with ls.use_logging(first):
+            child.info("before-nested")
+            with pytest.raises(RuntimeError, match="failed"):
+                with ls.use_logging(second):
+                    ls.setup_logging(second)
+                    ls.setup_logging(second)
+                    child.info("during-nested")
+                    raise RuntimeError("failed")
+            child.info("after-nested")
+        assert logger.level == original_level
+        child.warning("host-only")
+    finally:
+        logger.removeHandler(host)
+        host.close()
+
+    outer = (first / "logs" / BASE).read_text(encoding="utf-8")
+    inner = (second / "logs" / BASE).read_text(encoding="utf-8")
+    assert outer.count("before-nested") == outer.count("after-nested") == 1
+    assert "during-nested" not in outer and "host-only" not in outer
+    assert inner.count("during-nested") == 1
+    assert "before-nested" not in inner and "after-nested" not in inner
+    assert "host-only" not in inner
+    assert host_path.read_text(encoding="utf-8").splitlines() == [
+        "before-nested", "during-nested", "after-nested", "host-only",
+    ]
+    assert capsys.readouterr().err.count("during-nested") == 1
+
+
+def test_unwritable_log_file_does_not_break_console_or_next_launch(tmp_path, capsys):
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "logs").touch()
+    with ls.use_logging(bad) as logger:
+        logger.info("only-console")
+    with ls.use_logging(tmp_path) as logger:
+        logger.info("also-file")
+    assert capsys.readouterr().err.count("only-console") == 1
+    log = (tmp_path / "logs" / BASE).read_text(encoding="utf-8")
+    assert "only-console" not in log and log.count("also-file") == 1

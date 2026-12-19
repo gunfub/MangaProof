@@ -21,7 +21,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QKeySequence
@@ -49,6 +49,7 @@ from mangaproof.config.issue_schemes import (
     OFFICIAL_SCHEME_NAMES,
     OTHER_TYPE_NAME,
     IssueSchemeStore,
+    SchemeCleanupError,
     SchemeValidationError,
     SchemeWriteError,
     join_errors,
@@ -207,7 +208,7 @@ class _SchemeDraft:
 class SchemeManagerDialog(QDialog):
     """统一方案管理弹窗。
 
-    调用方（SettingsDialog）在 ``exec()`` 返回 Accepted 后读取：
+    调用方（SettingsDialog）在 ``exec()`` 返回后读取实际已提交的改动：
 
     - ``rename_map``：``{旧方案名: 新方案名}``（只含实际发生重命名的方案）；
     - ``deleted_names``：被删除的旧方案名集合；
@@ -222,6 +223,8 @@ class SchemeManagerDialog(QDialog):
         selected_name: str,
         core_keybindings: dict[str, str],
         parent: Optional[QWidget] = None,
+        *,
+        commit_active_name: Optional[Callable[[str], bool]] = None,
     ):
         super().__init__(parent)
         self.setWindowTitle("问题类型快捷键方案管理")
@@ -229,7 +232,7 @@ class SchemeManagerDialog(QDialog):
         self.setMinimumSize(700, 480)
         self._store = store
         self._active_name = active_name
-        self._selected_name = selected_name
+        self._commit_active_name = commit_active_name
         self._core_keybindings = dict(core_keybindings)
 
         #: 完成后供 SettingsDialog 使用的状态
@@ -857,6 +860,26 @@ class SchemeManagerDialog(QDialog):
             to_save.append((draft, normalized))
         return to_save
 
+    def _rename_draft(self, draft: _SchemeDraft, normalized: list[dict[str, str]]) -> bool:
+        old_name = draft.original_name
+        assert old_name is not None
+        commit = self._commit_active_name if draft.name == self._active_name else None
+        try:
+            if not self._store.rename_scheme(old_name, draft.name, normalized, commit_name=commit):
+                self.type_error_label.setText(
+                    f"当前方案仍为「{old_name}」。请点「确定」重试改名。"
+                    "其他已保存的方案不受影响。"
+                )
+                self.type_error_label.show()
+                return False
+        except SchemeCleanupError as exc:
+            QMessageBox.warning(self, "方案已改名", str(exc))
+        for original, current in self.rename_map.items():
+            if current == old_name:
+                self.rename_map[original] = draft.name
+        self.rename_map[old_name] = draft.name
+        return True
+
     def accept(self) -> None:
         try:
             to_save = self._validate_for_commit()
@@ -871,21 +894,30 @@ class SchemeManagerDialog(QDialog):
             for old_name in self._deleted_originals:
                 if self._store.get(old_name) is not None:
                     self._store.delete_scheme(old_name)
+                self.deleted_names.update(
+                    original for original, current in self.rename_map.items() if current == old_name
+                )
+            self.deleted_names.update(self._deleted_originals)
+            self._deleted_originals.clear()
             # 官方恢复
             if self._restore_official_pending:
                 self._store.restore_official()
+                self._restore_official_pending = False
+                self.restore_note.hide()
                 self.changed = True
-            # 自建方案新增/重命名/更新
+            # 当前方案改名放在最后，设置保存失败时其余文件仍按原规则立即生效。
+            to_save.sort(key=lambda item: item[0].name == self._active_name)
             for draft, normalized in to_save:
                 if draft.is_new:
                     self._store.create_scheme(draft.name, normalized)
                 elif draft.original_name != draft.name:
-                    self._store.rename_scheme(
-                        str(draft.original_name), draft.name, normalized
-                    )
-                    self.rename_map[str(draft.original_name)] = draft.name
+                    if not self._rename_draft(draft, normalized):
+                        return
                 else:
                     self._store.update_scheme(draft.name, normalized)
+                # 失败后可在原弹窗重试，避免重复新建、重命名已写入的方案。
+                draft.original_name = draft.name
+                draft.dirty = draft.needs_writeback = False
                 self.changed = True
         except (SchemeValidationError, SchemeWriteError) as exc:
             QMessageBox.warning(self, "保存方案失败", str(exc))
@@ -895,7 +927,6 @@ class SchemeManagerDialog(QDialog):
                 pass
             return
 
-        self.deleted_names = set(self._deleted_originals)
         self.active_name_after = self._active_name
         super().accept()
 

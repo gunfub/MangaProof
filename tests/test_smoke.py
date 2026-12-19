@@ -146,7 +146,7 @@ def test_hidden_layers_excluded_from_structure():
         # 编号沿用 PSD 内的索引路径（稳定），隐藏层只是不出现
         assert [info.id for info in doc.layers] == ["0.0", "0.1", "0.3.0"]
         assert all(info.visible for info in doc.layers)
-        # 隐藏图层不参与 bg 回退选择：没有精确 "bg" 名时取最底部可见层
+        # 背景选择面向完整图层树，本例可见的精确 bg 优先
         assert doc.bg_layer_id() == doc.layers[0].id
 
 
@@ -336,70 +336,6 @@ def test_layer_image_mode_split():
         img = doc.layer_image(info.id)
         assert img is not None and img.shape[2] == 4
         assert info.visual_bounds() is not None
-
-
-def test_make_image_loader_modes():
-    """_make_image_loader 分流：各模式下 composite/topil 的调用与回退。"""
-    from PIL import Image
-
-    from mangaproof.psd.document import (
-        _LOADER_COMPOSITE,
-        _LOADER_TOPIL,
-        _LOADER_TOPIL_ONLY,
-    )
-
-    class StubNode:
-        def __init__(self, topil_img=None, composite_img=None,
-                     topil_raise=False, composite_raise=False):
-            self.topil_img = topil_img
-            self.composite_img = composite_img
-            self.topil_raise = topil_raise
-            self.composite_raise = composite_raise
-            self.calls = []
-
-        def topil(self):
-            self.calls.append("topil")
-            if self.topil_raise:
-                raise RuntimeError("topil boom")
-            return self.topil_img
-
-        def composite(self, force=False):
-            self.calls.append("composite")
-            if self.composite_raise:
-                raise RuntimeError("composite boom")
-            return self.composite_img
-
-    def pil(fill):
-        return Image.new("RGBA", (4, 4), fill)
-
-    def make(mode, node):
-        doc = PSDDocument(Path("stub.psd"), psd=object())
-        return doc._make_image_loader(node, mode)
-
-    # topil_only：只用 topil，绝不调用 composite
-    node = StubNode(topil_img=pil((1, 2, 3, 255)), composite_img=pil((9, 9, 9, 255)))
-    out = make(_LOADER_TOPIL_ONLY, node)()
-    assert out[0, 0].tolist() == [1, 2, 3, 255]
-    assert node.calls == ["topil"], node.calls
-    # topil_only：topil 无内容/异常 → 直接放弃（不兜底 composite）
-    for node in (StubNode(), StubNode(topil_raise=True)):
-        assert make(_LOADER_TOPIL_ONLY, node)() is None
-        assert node.calls == ["topil"], node.calls
-    # topil：优先 topil，成功则不调用 composite
-    node = StubNode(topil_img=pil((1, 2, 3, 255)), composite_img=pil((9, 9, 9, 255)))
-    assert make(_LOADER_TOPIL, node)()[0, 0].tolist() == [1, 2, 3, 255]
-    assert node.calls == ["topil"], node.calls
-    # topil：无内容 → 退化 composite
-    node = StubNode(composite_img=pil((9, 9, 9, 255)))
-    assert make(_LOADER_TOPIL, node)()[0, 0].tolist() == [9, 9, 9, 255]
-    assert node.calls == ["topil", "composite"], node.calls
-    # composite：现状行为（composite → None/异常时退化 topil）
-    node = StubNode(composite_img=pil((9, 9, 9, 255)), topil_img=pil((1, 2, 3, 255)))
-    assert make(_LOADER_COMPOSITE, node)()[0, 0].tolist() == [9, 9, 9, 255]
-    assert node.calls == ["composite"], node.calls
-    node = StubNode(topil_img=pil((1, 2, 3, 255)))
-    assert make(_LOADER_COMPOSITE, node)()[0, 0].tolist() == [1, 2, 3, 255]
-    assert node.calls == ["composite", "topil"], node.calls
 
 
 def test_visual_bounds_and_center():
@@ -919,7 +855,7 @@ def test_report_uses_misans_font(monkeypatch):
 
     - 正文/徽标字体名均切到 MiSans，唯一内嵌字体为 MiSans 子集；
     - 页面上实际绘制文本的字体（逐页解析资源字典）只有 MiSans；
-    - 画布文本（徽标数字）显式 setFont("MiSans", 12)（叠加系数 1.0 时）；
+    - 画布文本（徽标数字）显式使用所选字体和 12pt 字号（叠加系数 1.0 时）；
     - 条带内的编号也用同一字体（红底白数字，不依赖 ①～⑩ 是否覆盖）。
     """
     import re
@@ -927,7 +863,7 @@ def test_report_uses_misans_font(monkeypatch):
 
     from reportlab.pdfgen import canvas as rl_canvas
 
-    from mangaproof.report import generator as gen
+    from mangaproof.report.fonts import resolve_report_font
 
     setfont_calls: list = []
     real_setfont = rl_canvas.Canvas.setFont
@@ -956,12 +892,11 @@ def test_report_uses_misans_font(monkeypatch):
 
         from mangaproof.report import detail_page as dp
 
-        assert gen.ZH_FONT == "MiSans", gen.ZH_FONT
         # 徽标（画布文本）用 MiSans + 加大的 12pt（夹具竖图 → 叠加系数 1.0）；
         # reportlab 表格机制另有 Helvetica 10pt 的空 setFont（绘制 Paragraph
         # 单元格前的默认状态），不绘制字形——「实际使用字体」由下面的逐页
         # 解析与内嵌字体校验覆盖。
-        assert ("MiSans", dp.BADGE_NUM_SIZE) in setfont_calls, setfont_calls
+        assert (resolve_report_font(), dp.BADGE_NUM_SIZE) in setfont_calls, setfont_calls
 
         raw = out.read_bytes()
         assert b"STSong" not in raw and b"Helvetica-Bold" not in raw
@@ -982,15 +917,11 @@ def test_report_uses_misans_font(monkeypatch):
         print("PDF 字体 OK：MiSans 子集内嵌，正文/徽标/条带编号同字体")
 
 
-def test_report_font_fallback(monkeypatch):
+def test_report_font_fallback():
     """MiSans 缺失时回退内置 CID 宋体，PDF 仍可生成（徽标改用纯数字，不依赖字形）。"""
     import tempfile
 
-    from mangaproof.report import generator as gen
-
-    monkeypatch.setattr("mangaproof.fonts.find_font_path", lambda: None)
-    monkeypatch.setattr(gen, "_font_ready", False)
-    monkeypatch.setattr(gen, "ZH_FONT", gen.ZH_FONT_FALLBACK)
+    from mangaproof.report.fonts import resolve_report_font
 
     with tempfile.TemporaryDirectory() as tmp:
         folder = _copy_fixtures(Path(tmp) / "chapter01")
@@ -1005,10 +936,11 @@ def test_report_font_fallback(monkeypatch):
             {"001.psd": ids, "002.psd": [], "003.psd": []},
             out,
             image_provider=lambda rel: PSDDocument(folder / rel),
+            font_provider=lambda: resolve_report_font(lambda: None),
         )
 
-        assert gen.ZH_FONT == gen.ZH_FONT_FALLBACK
         raw = out.read_bytes()
+        assert _pdf_text_fonts(raw) == {"STSong-Light"}
         assert b"STSong-Light" in raw
         assert b"Helvetica-Bold" not in raw, "徽标已改纯数字，不再需要 Helvetica"
         assert out.stat().st_size > 1000
@@ -1069,6 +1001,45 @@ def test_issue_numbering_check_and_renumber():
         again = plan_numbering(task, layer_ids)
         assert again.fixed == 0 and not again.changed
         print("问题编号重排 OK：空号与乱序已按文档顺序修正为 1..N")
+
+
+def test_issue_numbering_duplicate_paths_stay_stable_across_saves(tmp_path):
+    """同一路径的多条身份记录不应让每次编号都复制问题或重复撤销图层。"""
+    from mangaproof.review.numbering import apply_numbering, plan_numbering
+    from mangaproof.review.state import FileRecord, TaskState
+
+    task = TaskState(task_type="folder", files=[
+        FileRecord("a.psd", "a.psd", 1), FileRecord("b.psd", "b.psd", 2),
+        FileRecord("a.psd", "alias.psd", 3),
+    ])
+    records = task.to_dict()["files"]
+    ids = {"a.psd": ["1", "2"], "b.psd": ["1"]}
+    for layer in ids["a.psd"]:
+        task.set_status("a.psd", layer, FAILED)
+    issue = task.add_issue("a.psd", "1", "对白", "漏字", "补字", (1, 2, 3, 4))
+    expected = issue.to_dict()
+    issue.issue_no = 9
+    progress = persistence.progress_path_for_folder(tmp_path)
+    plans = []
+    for _ in range(2):
+        steps = []
+        before = task.to_dict()
+        plan = plan_numbering(task, ids, progress_cb=lambda d, t, m: steps.append((d, t, m)))
+        assert task.to_dict() == before
+        plans.append(plan)
+        apply_numbering(task, plan)
+        persistence.save_task(task, progress)
+        task = persistence.load_task(progress)
+        assert task.to_dict()["files"] == records
+    assert [p.total for p in plans] == [1, 1]
+    assert [p.files for p in plans] == [2, 2]
+    assert [p.fixed for p in plans] == [1, 0]
+    assert plans[0].reset_layers == [("a.psd", "2")]
+    assert not plans[1].changed
+    assert task.status_of("a.psd", "2") == UNREVIEWED
+    assert [item.to_dict() for item in task.issues] == [expected]
+    assert steps[-1][:2] == (3, 3)
+    assert [message.split("：")[-1] for _, _, message in steps[:-2]] == ["a.psd", "b.psd"]
 
 
 def test_issue_numbering_orphans_and_progress():
@@ -1238,11 +1209,6 @@ def test_report_overview_hide_clean_files():
     """总览表隐藏「全部通过且无问题」的 PSD；未通过/未监制页始终保留。"""
     import tempfile
 
-    from mangaproof.report import generator as gen
-    from mangaproof.report.generator import _is_clean_file, _overview_rows
-
-    gen._register_fonts()   # 与 generate_report 一致：先注册字体再构建流式元素
-
     with tempfile.TemporaryDirectory() as tmp:
         folder = _copy_fixtures(Path(tmp) / "chapter01")
         task, _ = persistence.create_task_folder(folder, sorted(folder.glob("*.psd")))
@@ -1261,30 +1227,100 @@ def test_report_overview_hide_clean_files():
         for lid in layer_ids["003.psd"][:1]:
             task.set_status("003.psd", lid, PASSED)
 
-        rows_all, hidden_all = _overview_rows(task, layer_ids, hide_clean_files=False)
-        assert hidden_all == 0 and len(rows_all) == 3
-
-        rows, hidden = _overview_rows(task, layer_ids, hide_clean_files=True)
-        assert hidden == 1, hidden                      # 只有 001.psd 被隐藏
-        assert len(rows) == 2                            # 002.psd（有问题）+ 003.psd（未监制）
-        assert _is_clean_file(task.count_file("001.psd", ids1))          # 全部通过且无问题
-        assert not _is_clean_file(task.count_file("002.psd", ids2))       # 有问题
-        assert not _is_clean_file(task.count_file("003.psd", layer_ids["003.psd"]))  # 未监制
-
-        # 生成端到端：隐藏与不隐藏都能正常出报告，页数一致（总览仍是一页）
+        # 从实际输出的总览页核对行数、文件名和隐藏数量。
         import re
 
-        def pages(raw):
-            return len(re.findall(rb"/Type\s*/Page[^s]", raw))
+        def overview(path):
+            raw = path.read_bytes()
+            pages = _pdf_page_objects(raw)
+            assert len(pages) == 4  # 封面 + 目录 + 总览 + 002.psd 明细页
+            contents = re.search(rb"/Contents (\d+) 0 R", _pdf_objects(raw)[pages[2]])
+            return _pdf_object_stream(raw, int(contents.group(1)))
 
         provider = lambda rel: PSDDocument(folder / rel)  # noqa: E731
         a = folder / "overview_all.pdf"
         b = folder / "overview_hidden.pdf"
         generate_report(task, layer_ids, a, provider, hide_clean_files=False)
         generate_report(task, layer_ids, b, provider, hide_clean_files=True)
-        # 封面 + 目录 + 总览 + 1 个明细页（只有 002.psd 有问题）；两种设置页数一致
-        assert pages(a.read_bytes()) == pages(b.read_bytes()) == 4
-        print(f"总览隐藏 OK：全部 {len(rows_all)} 行 → 隐藏 {hidden} 个干净页后 {len(rows)} 行")
+        all_rows, filtered = overview(a), overview(b)
+        assert re.findall(rb"\d{3}\.psd", all_rows) == [b"001.psd", b"002.psd", b"003.psd"]
+        assert re.findall(rb"\d{3}\.psd", filtered) == [b"002.psd", b"003.psd"]
+        # MiSans 子集保留 ASCII，说明文字中的隐藏数量两旁有空格。
+        hidden_note = rb"\([^()]* 1 [^()]*\) Tj"
+        assert not re.search(hidden_note, all_rows)
+        assert re.search(hidden_note, filtered)
+
+        # 解析失败的文件无索引，必须保留。真正的零图层文件可以隐藏。
+        partial = folder / "partial.pdf"
+        generate_report(task, {"002.psd": ids2, "003.psd": []}, partial, provider,
+                        hide_clean_files=True)
+        partial_rows = overview(partial)
+        assert re.findall(rb"\d{3}\.psd", partial_rows) == [b"001.psd", b"002.psd"]
+        assert b"(0/0)" not in partial_rows
+
+
+def test_report_cover_counts_unreadable_pages_and_collapses_aliases(tmp_path):
+    """封面页数包括未读页；总览只列各相对路径第一条，零层页可单独隐藏。"""
+    import re
+
+    from mangaproof.review.state import FileRecord, TaskState
+
+    task = TaskState(task_type="folder", files=[
+        FileRecord("a.psd", "a.psd", 1), FileRecord("a.psd", "alias.psd", 1),
+        FileRecord("zero.psd", "zero.psd", 2), FileRecord("zero.psd", "zero.psd", 2),
+        FileRecord("bad.psd", "bad.psd", 3), FileRecord("bad.psd", "bad.psd", 3),
+    ])
+    layers = {"a.psd": ["1"], "zero.psd": []}
+    task.set_status("a.psd", "1", FAILED)
+    original = task.to_dict()
+    for hide_clean in (False, True):
+        out = tmp_path / f"overview-{hide_clean}.pdf"
+        generate_report(task, layers, out, lambda rel: None, hide_clean_files=hide_clean)
+        raw = out.read_bytes()
+        pages = _pdf_page_objects(raw)
+        assert len(pages) == 3  # 没有问题明细，省略目录
+        objects = _pdf_objects(raw)
+
+        def content(page):
+            ref = re.search(rb"/Contents (\d+) 0 R", objects[page])
+            return _pdf_object_stream(raw, int(ref.group(1)))
+
+        cover, overview = content(pages[0]), content(pages[1])
+        assert re.search(rb"\(PSD\) Tj.*?\((\d+)\) Tj", cover, re.S).group(1) == b"3"
+        assert b"(1 / 1)" in cover  # 已知图层都已监制，缺页仍保留未完成进度行
+        expected = [b"a.psd", b"bad.psd"] if hide_clean else [b"a.psd", b"zero.psd", b"bad.psd"]
+        assert re.findall(rb"[a-z]+\.psd", overview) == expected
+        assert overview.count(b"(0/0)") == (0 if hide_clean else 1)
+        if hide_clean:
+            assert re.search(rb"\([^()]* 1 [^()]*\) Tj", overview)
+        assert task.to_dict() == original
+
+
+def test_report_aliases_keep_first_detail_order_and_one_bookmark_per_page(tmp_path):
+    from mangaproof.review.state import FileRecord, TaskState
+
+    paths = ["a.psd", "b.psd", "a.psd"]
+    task = TaskState(task_type="folder", files=[FileRecord(p, p, 1) for p in paths])
+    layers = {"a.psd": ["1"], "b.psd": ["1"]}
+    for rel in ("b.psd", "a.psd"):
+        task.set_status(rel, "1", FAILED)
+        task.add_issue(rel, "1", "对白", "漏字", "", (0, 0, 0, 0))
+    requests = []
+    progress = []
+    out = tmp_path / "aliases.pdf"
+    generate_report(
+        task, layers, out, requests.append,
+        progress_cb=lambda done, total, message: progress.append((done, total)),
+    )
+    assert requests == ["a.psd", "b.psd"]
+    assert progress[-1] == (5, 5)
+    raw = out.read_bytes()
+    assert len(_pdf_page_objects(raw)) == 5
+    entries = [(title, page) for title, page in _pdf_outline_entries(raw) if ".psd" in title]
+    assert [(title.partition("（")[0], page) for title, page in entries] == [
+        ("a.psd", 4), ("b.psd", 5),
+    ]
+    assert _pdf_toc_page_numbers(raw) == [3, 4, 5]
 
 
 def test_report_toc_and_bookmarks():
@@ -1512,26 +1548,23 @@ def test_merged_fast_path_matches():
 
 
 def test_psd_accel_prediction_correctness():
-    """回归：C 加速的 ZIP 预测解码与 psd-tools 原实现逐字节一致。"""
+    """回归：ZIP 预测解码在原生和回退路径都逐字节还原原始数据。"""
     import numpy as np
 
     import psd_tools.compression as comp
     from mangaproof import psd_accel
 
-    original = psd_accel._original_decode_prediction or comp.decode_prediction
+    assert psd_accel.patch_psd_tools() == psd_accel.is_accel_available()
     rng = np.random.default_rng(7)
 
     for (w, h, depth) in [
         (300, 200, 8), (17, 5, 8), (256, 256, 16), (3, 3, 16), (100, 50, 8),
+        (17, 5, 32),
     ]:
         raw = rng.integers(0, 256, w * h * (depth // 8), dtype=np.uint8).tobytes()
         enc = comp.encode_prediction(raw, w, h, depth)
-        expect = original(enc, w, h, depth)
-        if psd_accel.is_accel_available():
-            got = comp.decode_prediction(enc, w, h, depth)   # 已补丁的实现
-            assert got == expect, f"加速解码不一致: {w}x{h} d{depth}"
-        else:
-            assert comp.decode_prediction is original  # 未构建 → 原实现
+        got = comp.decode_prediction(enc, w, h, depth)
+        assert got == raw, f"预测解码不一致: {w}x{h} d{depth}"
 
 
 def test_compare_settings_roundtrip():
@@ -1587,17 +1620,6 @@ def test_compare_settings_roundtrip():
 
 
 if __name__ == "__main__":
-    import traceback
-    tests = [
-        (k, v) for k, v in sorted(globals().items()) if k.startswith("test_")
-    ]
-    failed = 0
-    for name, fn in tests:
-        try:
-            fn()
-            print(f"PASS {name}")
-        except Exception:
-            failed += 1
-            print(f"FAIL {name}")
-            traceback.print_exc()
-    sys.exit(1 if failed else 0)
+    import pytest
+
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))

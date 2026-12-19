@@ -27,6 +27,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -38,7 +39,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog  # noqa: E402
 
 import mangaproof.config.settings as settings_mod  # noqa: E402
 from mangaproof.camera.centering import (  # noqa: E402
@@ -60,6 +61,8 @@ from mangaproof.psd.layer_model import LayerInfo  # noqa: E402
 from mangaproof.ui.main_window import MainWindow  # noqa: E402
 from mangaproof.ui.settings_dialog import SettingsDialog  # noqa: E402
 from mangaproof.ui.viewer_widget import ViewerWidget  # noqa: E402
+from mangaproof.ui.preloader import PreloadDriver, PreloadWorker
+from tests.task_ui import StubDocument, open_stub
 
 DATA_DIR = Path(__file__).parent / "data" / "chapter01"
 
@@ -105,28 +108,6 @@ def make_layer(
     else:
         info.visual_bounds = lambda alpha_threshold=0.0, image=None: None  # type: ignore[assignment]
     return info
-
-
-class _StubDoc:
-    """只实现主窗口定位/预加载判定用到的接口。"""
-
-    def __init__(self, layers, *, has_bg: bool = True):
-        self.layers = layers
-        self.path = Path("/tmp/stub.psd")
-        self.all_layers_warmed = False
-        self._has_bg = has_bg
-
-    def has_bg(self) -> bool:
-        return self._has_bg
-
-    def has_merged(self) -> bool:
-        return True
-
-    def bg_layer_id(self):
-        return None
-
-    def bg_copy_layer_id(self):
-        return None
 
 
 @pytest.fixture()
@@ -197,7 +178,7 @@ def test_fast_mode_never_touches_pixels():
 def test_viewer_recenter_fast_centers_on_bounds():
     viewer = ViewerWidget()
     viewer.resize(1000, 800)
-    viewer._doc = _StubDoc([])          # recenter 只要求有文档
+    viewer.set_document(StubDocument([]))          # recenter 只要求有文档
     info = make_layer(bounds=(100, 200, 500, 700), tripwire=True)   # 400×500
     viewer.recenter_on_layer(info, 0.4, POSITION_FAST)
     assert (viewer.camera.center_x, viewer.camera.center_y) == (300.0, 450.0)
@@ -209,7 +190,7 @@ def test_viewer_recenter_fast_centers_on_bounds():
 def test_viewer_recenter_invalid_rect_keeps_camera():
     viewer = ViewerWidget()
     viewer.resize(1000, 800)
-    viewer._doc = _StubDoc([])
+    viewer.set_document(StubDocument([]))
     viewer.recenter_on_layer(make_layer(bounds=(0, 0, 0, 0), tripwire=True), 0.4, POSITION_FAST)
     assert (viewer.camera.center_x, viewer.camera.center_y) == (0.0, 0.0), "退化矩形不得把相机拖到 (0,0)"
     assert viewer.camera.zoom == 1.0
@@ -221,14 +202,8 @@ def test_viewer_recenter_invalid_rect_keeps_camera():
 # --------------------------------------------------------------------------- #
 
 
-def _bind_stub(window: MainWindow, layers, *, has_bg: bool = True) -> _StubDoc:
-    doc = _StubDoc(layers, has_bg=has_bg)
-    window._docs["p01.psd"] = doc
-    window._current_file = "p01.psd"
-    window._current_index = -1
-    window.viewer.set_document(doc)      # recenter 只认 viewer 自己持有的文档
-    app.processEvents()
-    return doc
+def _bind_stub(window: MainWindow, layers):
+    open_stub(window, StubDocument(layers))
 
 
 def test_selection_fast_uses_bounds_for_camera_and_outline(window):
@@ -238,7 +213,7 @@ def test_selection_fast_uses_bounds_for_camera_and_outline(window):
         make_layer(bounds=(600, 100, 900, 400), visual=(0, 0, 10, 10), tripwire=True, id="b"),
     ]
     _bind_stub(window, layers)
-    window._select_layer_internal(1)
+    window.next_layer()
 
     info = layers[1]
     assert window.viewer.layer_outline == info.bounds
@@ -252,7 +227,6 @@ def test_selection_visual_mode_outline_is_visual_bounds(window):
     window.settings.position_mode = POSITION_VISUAL
     info = make_layer(bounds=(100, 200, 500, 700), visual=(10, 20, 60, 90), id="a")
     _bind_stub(window, [info])
-    window._select_layer_internal(0)
     assert window.viewer.layer_outline == (110, 220, 160, 290)
 
 
@@ -264,15 +238,11 @@ def test_fast_layer_switch_is_synchronous(window):
         make_layer(bounds=(50, 50, 150, 150), tripwire=True, id="b"),
     ]
     _bind_stub(window, layers)
-    window._current_index = 0
-    with patch.object(window._preload, "submit_open") as submit, patch.object(
-        window, "_show_open_progress"
-    ) as progress, patch.object(window, "_mark_dirty"):
-        window._request_layer_switch(1)
+    with patch.object(PreloadDriver, "submit") as submit:
+        window.next_layer()
     submit.assert_not_called()
-    progress.assert_not_called()
-    assert window._pending_open is None
-    assert window._current_index == 1
+    assert not any(d.isVisible() for d in window.findChildren(QProgressDialog))
+    assert window.position.index == 1
 
 
 def test_visual_layer_switch_without_warm_goes_async(window):
@@ -282,61 +252,121 @@ def test_visual_layer_switch_without_warm_goes_async(window):
         make_layer(bounds=(0, 0, 100, 100), id="a"),   # visual_bounds → None
     ]
     _bind_stub(window, layers)
-    window._current_index = 0
-    with patch.object(window._preload, "submit_open") as submit, patch.object(
-        window, "_show_open_progress"
-    ):
-        window._request_layer_switch(0)
+    with patch.object(PreloadDriver, "submit") as submit:
+        window.layer_panel.layer_activated.emit(0)
     submit.assert_called_once()
 
 
-def test_extra_warm_spec_skips_layers_in_fast_mode(window):
-    window.settings.position_mode = POSITION_FAST
-    cold = [make_layer(bounds=(0, 0, 10, 10), id="a")]
-    assert window._layers_need_warm() is False
-    # 背景图未准备 → 只排"背景图"任务（layer_id 空串 → 预加载线程早退）
-    assert window._extra_warm_spec(_StubDoc(cold, has_bg=False)) == ""
-    # 背景图已就绪 → 无需再排（不会像"图层未预热"那样反复入队）
-    assert window._extra_warm_spec(_StubDoc(cold, has_bg=True)) is None
-
-
-def test_extra_warm_spec_keeps_layers_in_visual_mode(window):
+def test_ready_layer_supersedes_pending_selection(window):
+    """预热期间保留原位置。已切到就绪层后，旧结果不能覆盖新的位置。"""
     window.settings.position_mode = POSITION_VISUAL
-    cold = [make_layer(bounds=(0, 0, 10, 10), id="a")]
-    warm = [make_layer(bounds=(0, 0, 10, 10), id="b")]
-    warm[0].visual_bounds = lambda alpha_threshold=0.0, image=None: (0, 0, 10, 10)  # type: ignore[assignment]
-    warm[0]._visual_bounds_computed = True    # 模拟"已经预热过"
-    from mangaproof.ui.preloader import WARM_ALL
+    layers = [make_layer(id=lid) for lid in ("a", "b", "c")]
+    layers[0].has_visual_bounds = layers[2].has_visual_bounds = lambda: True
+    _bind_stub(window, layers)
+    worker = window.findChild(PreloadWorker)
+    with patch.object(PreloadDriver, "submit") as submit:
+        window.next_layer()
+        submit.assert_called_once()
+        job = submit.call_args.args[0].job
+        assert (job.file, job.layer_id) == (window.position.file, "b")
+        assert window.position.index == 0 and window.task.current_layer == "a"
+        window.layer_panel.set_current_row(2)
+        assert window.position.index == 2 and window.task.current_layer == "c"
+        worker.task_done.emit(job, True, None)
+        app.processEvents()
+    assert window.position.index == window.layer_panel.list_widget.currentRow() == 2
+    assert window.task.current_layer == "c"
+    assert not any(d.isVisible() for d in window.findChildren(QProgressDialog))
 
-    assert window._extra_warm_spec(_StubDoc(cold, has_bg=True)) == WARM_ALL
-    assert window._extra_warm_spec(_StubDoc(warm, has_bg=True)) is None
+
+def _set_mode(window, mode):
+    def choose(dialog):
+        combo = dialog.pages["display"].position_combo
+        combo.setCurrentIndex(combo.findData(mode))
+        dialog.accept()
+        return dialog.result()
+
+    with patch.object(SettingsDialog, "exec", choose), patch(
+        "mangaproof.console.apply_console_visibility"
+    ):
+        window.open_settings_dialog()
+    assert window.settings.position_mode == mode
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_mode_round_trip_keeps_split_background_result(window, failed):
+    """阻塞真实线程中的背景提取，撤销排队的视觉边界预热后再发布结果。"""
+    from PySide6.QtTest import QTest
+
+    started = threading.Event()
+    release = threading.Event()
+
+    class DelayedBackground(StubDocument):
+        all_layers_warmed = False
+        background = None
+
+        def has_bg(self):
+            return started.is_set()
+
+        def prepare_bg(self):
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError("未放行背景提取")
+            if failed:
+                self.bg_error = "解码失败"
+            else:
+                self.background = (0, 0, self.merged_np())
+
+        def bg_image(self):
+            return self.background
+
+    first = make_layer(id="a")
+    first.has_visual_bounds = lambda: True
+    doc = DelayedBackground([first, make_layer(id="b")])
+    window.settings.position_mode = POSITION_FAST
+    window.settings.compare_form = "split"
+    with patch.object(window.viewer, "inject_qimage", wraps=window.viewer.inject_qimage) as inject:
+        try:
+            open_stub(window, doc)
+            assert started.wait(5)
+            _set_mode(window, POSITION_VISUAL)
+            _set_mode(window, POSITION_FAST)
+            assert window.viewer.split_mode
+        finally:
+            release.set()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            QTest.qWait(10)
+            if inject.called or "解码失败" in window.warmup_label.text():
+                break
+        if failed:
+            assert "背景图层解码失败" in window.warmup_label.text()
+            inject.assert_not_called()
+        else:
+            inject.assert_called_once()
+            assert inject.call_args.args[:2] == (doc, "bg")
+            assert "背景图就绪" in window.warmup_label.text()
 
 
 def test_switch_back_to_visual_requests_warm_instead_of_freezing(window):
-    window.settings.position_mode = POSITION_VISUAL
-    info = make_layer(bounds=(0, 0, 100, 100), id="a")     # visual_bounds → None（未预热）
-    _bind_stub(window, [info])
-    window._current_index = 0
-    with patch.object(window, "_request_layer_switch") as request, patch.object(
-        window, "_schedule_preloads"
-    ), patch.object(window, "_refresh_position_mode_ui"):
-        window._on_position_mode_changed(POSITION_FAST)
-    request.assert_called_once_with(0)
+    window.settings.position_mode = POSITION_FAST
+    _bind_stub(window, [make_layer(id="a")])
+    with patch.object(PreloadDriver, "submit") as submit:
+        _set_mode(window, POSITION_VISUAL)
+    submit.assert_called_once()
+    assert submit.call_args.args[0].job.layer_id == "a"
+    assert any(d.isVisible() for d in window.findChildren(QProgressDialog))
 
 
 def test_mode_change_does_not_touch_status_bar_message(window):
-    """2026-10-21 需求方：改设置不弹底栏消息——底栏左侧是常驻提示区，
-    这条消息会把正在显示的内容盖掉，而当前依据已在按钮 tooltip / 阶段 B 文案里。"""
-    window.settings.position_mode = POSITION_FAST
-    _bind_stub(window, [make_layer(bounds=(0, 0, 100, 100), tripwire=True, id="a")])
-    window._current_index = 0
+    """改设置时底栏常驻提示不能被盖掉。"""
+    window.settings.position_mode = POSITION_VISUAL
+    layer = make_layer(id="a")
+    layer.has_visual_bounds = lambda: True
+    _bind_stub(window, [layer])
     window.statusBar().clearMessage()
-    with patch.object(window, "_schedule_preloads"), patch.object(
-        window, "_request_layer_switch"
-    ):
-        window._on_position_mode_changed(POSITION_VISUAL)
-        assert window.statusBar().currentMessage() == ""
-        window._on_position_mode_changed(POSITION_FAST)
+    for mode in (POSITION_FAST, POSITION_VISUAL):
+        _set_mode(window, mode)
         assert window.statusBar().currentMessage() == ""
 
 
@@ -352,14 +382,14 @@ def test_fast_mode_never_warms_layers_end_to_end(tmp_path):
         with patch.object(QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok):
             w.open_folder(folder)
             deadline = time.time() + 30
-            while w.task is None or w._current_file == "":
+            while w.task is None or w.position.file == "":
                 app.processEvents()
                 if time.time() > deadline:
                     pytest.fail("打开任务超时")
         doc = w.current_doc
         assert doc is not None and doc.layers
         assert not any(i.has_visual_bounds() for i in doc.layers), "快速模式不得预热图层"
-        current = doc.layers[w._current_index]
+        current = doc.layers[w.position.index]
         assert w.viewer.layer_outline == current.bounds
         # 状态栏不再宣称"图层预热完成"
         assert "图层预热" not in w.warmup_label.text() or "不预热" in w.warmup_label.text()
@@ -425,11 +455,12 @@ def test_fresh_settings_object_defaults_to_visual():
 
 def test_settings_dialog_position_combo():
     dlg = SettingsDialog(Settings())
+    display = dlg.pages["display"]
     try:
-        items = [dlg.position_combo.itemData(i) for i in range(dlg.position_combo.count())]
+        items = [display.position_combo.itemData(i) for i in range(display.position_combo.count())]
         assert items == [POSITION_VISUAL, POSITION_FAST]
-        assert dlg.position_combo.currentData() == POSITION_VISUAL
-        dlg.position_combo.setCurrentIndex(dlg.position_combo.findData(POSITION_FAST))
+        assert display.position_combo.currentData() == POSITION_VISUAL
+        display.position_combo.setCurrentIndex(display.position_combo.findData(POSITION_FAST))
         out = Settings()
         dlg.apply_to(out)
         assert out.position_mode == POSITION_FAST
@@ -441,7 +472,7 @@ def test_position_tooltip_is_user_facing_only():
     """tooltip 只讲"怎么选、差在哪"；"以后精度改进只做 visual"这类约定留在注释里。"""
     dlg = SettingsDialog(Settings())
     try:
-        tip = dlg.position_combo.toolTip()
+        tip = dlg.pages["display"].position_combo.toolTip()
         assert "自动框选也直接用原始框" in tip
         assert "后续" not in tip
         assert "改进只做" not in tip
@@ -455,18 +486,16 @@ def test_settings_dialog_reset_uses_platform_default(monkeypatch):
     settings.position_mode = POSITION_VISUAL
     dlg = SettingsDialog(settings)
     try:
-        dlg._reset_defaults()
-        assert dlg.position_combo.currentData() == POSITION_FAST
+        dlg.reset_btn.click()
+        assert dlg.pages["display"].position_combo.currentData() == POSITION_FAST
     finally:
         dlg.deleteLater()
 
 
 def test_position_mode_ui_reflects_mode(window):
-    window.settings.position_mode = POSITION_FAST
-    window._refresh_position_mode_ui()
+    _set_mode(window, POSITION_FAST)
     assert "PSD 图层原始框" in window.action_recenter.toolTip()
-    window.settings.position_mode = POSITION_VISUAL
-    window._refresh_position_mode_ui()
+    _set_mode(window, POSITION_VISUAL)
     assert "视觉内容边界" in window.action_recenter.toolTip()
 
 

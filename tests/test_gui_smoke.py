@@ -20,6 +20,7 @@ import shutil
 import sys
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -30,11 +31,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
-from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QWheelEvent
+from PySide6.QtGui import QColor, QFont, QKeyEvent, QKeySequence, QMouseEvent, QShortcut, QWheelEvent
+from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import (
     QApplication,
     QMessageBox,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QSizePolicy,
     QWidget,
@@ -45,13 +48,15 @@ from mangaproof.camera.centering import layer_visual_bounds, layer_visual_center
 from mangaproof.camera.zoom import fit_zoom
 from mangaproof.config.settings import SettingsManager
 from mangaproof.psd.document import PSDDocument
+from mangaproof.report.generator import ReportCancelled
 from mangaproof.review import persistence
 from mangaproof.review.state import FAILED, PARTIAL, PASSED, UNREVIEWED, TaskState
 from mangaproof.storage import picker
-from mangaproof.ui.dialogs import IssueDialog
+from mangaproof.ui.dialogs import IssueDialog, ReportDialog
 from mangaproof.ui.main_window import MainWindow
 from mangaproof.ui.task_loader import TaskLoadWorker
 from mangaproof.ui.theme import COLOR_FAIL, COLOR_PASS, COLOR_UNREVIEWED, COLOR_WARN
+from tests.settings_ui import binding_editor, choose, save_settings, save_shortcuts
 
 DATA_DIR = Path(__file__).parent / "data" / "chapter01"
 
@@ -68,32 +73,36 @@ def _copy_fixtures(dst: Path) -> Path:
 def _wait_for_task(window: MainWindow, timeout_s: float = 30.0) -> None:
     """打开为后台异步流程：轮询事件循环直到任务绑定且首文件打开完成。"""
     deadline = time.time() + timeout_s
-    while (window.task is None or window._current_file == "") and time.time() < deadline:
+    while (window.task is None or window.position.file == "") and time.time() < deadline:
         app.processEvents()
         time.sleep(0.02)
     assert window.task is not None, "任务加载超时（后台 worker 未完成）"
-    assert window._current_file != "", "首文件异步打开超时"
+    assert window.position.file != "", "首文件异步打开超时"
 
 
 def _wait_for_file(window: MainWindow, rel: str, timeout_s: float = 30.0) -> None:
     """文件切换为异步流程（未命中预加载时经后台线程 + 进度框）。"""
     deadline = time.time() + timeout_s
-    while window._current_file != rel and time.time() < deadline:
+    while window.position.file != rel and time.time() < deadline:
         app.processEvents()
         time.sleep(0.02)
-    assert window._current_file == rel, (
-        f"切换文件超时：期望 {rel}，实际 {window._current_file}"
+    assert window.position.file == rel, (
+        f"切换文件超时：期望 {rel}，实际 {window.position.file}"
+    )
+
+
+def _visible_progress(window: MainWindow, title: str) -> QProgressDialog | None:
+    return next(
+        (d for d in window.findChildren(QProgressDialog)
+         if d.isVisible() and d.windowTitle() == title),
+        None,
     )
 
 
 def _wait_for_report(window: MainWindow, timeout_s: float = 60.0) -> None:
-    """返修单生成为后台流程（进度框 + 防 GUI 卡死）。"""
-    deadline = time.time() + timeout_s
-    while window._report_worker is not None and time.time() < deadline:
-        app.processEvents()
-        time.sleep(0.02)
-    assert window._report_worker is None, "返修单生成超时（后台 worker 未完成）"
-    assert window._report_dialog is None, "返修单进度框未关闭"
+    """取消会先隐藏进度框，按钮恢复后才可以再次生成。"""
+    assert _pump_until(window.action_report.isEnabled, timeout_s), "返修单生成超时"
+    assert _visible_progress(window, "生成返修单") is None, "返修单进度框未关闭"
 
 
 def _wait_layer_settled(window: MainWindow, timeout_s: float = 30.0) -> None:
@@ -102,23 +111,20 @@ def _wait_layer_settled(window: MainWindow, timeout_s: float = 30.0) -> None:
     图层切换在未预热时走后台线程 + 进度框；进度框存在期间窗口失去激活态，
     WindowShortcut 类快捷键不会触发，所以按键体检必须逐个等落定。
     """
-    deadline = time.time() + timeout_s
-    while (
-        window._pending_open is not None or window._open_dialog is not None
-    ) and time.time() < deadline:
-        app.processEvents()
-        time.sleep(0.02)
+    assert _pump_until(lambda: _visible_progress(window, "切换 PSD") is None, timeout_s)
     app.processEvents()
 
 
-def _close_window(window: MainWindow) -> None:
-    """关窗前先关任务，释放文档 / 图层像素 / 预生成 QImage。
+def _select_layer(window: MainWindow, index: int) -> None:
+    """像点击列表一样选层，等待画布、任务和列表一致后再继续。"""
+    window.layer_panel.set_current_row(index)
+    assert _pump_until(lambda: window.position.index == index)
+    assert window.task.current_layer == window.current_doc.layers[index].id
+    assert window.layer_panel.list_widget.currentRow() == index
 
-    为什么不能只调 window.close()：closeEvent 只负责停线程与存盘，
-    真正的重载荷释放走 close_task()。本套件会创建 20+ 个 MainWindow，
-    若都只 close()，真实尺寸夹具下每个窗口会残留上百 MB，
-    整个会话累积后直接把进程撑爆（曾导致测试跑到一半卡死）。
-    """
+
+def _close_window(window: MainWindow) -> None:
+    """先走关任务路径，再关闭窗口。"""
     with patch.object(
         QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
     ):
@@ -128,98 +134,65 @@ def _close_window(window: MainWindow) -> None:
 
 
 def test_preload_worker() -> None:
-    """预加载线程：open 请求缓存 merged/背景/目标图层；队列可整体替换。"""
-    from mangaproof.psd.document import PSDDocument
-    from mangaproof.ui.preloader import KIND_OPEN, PreloadWorker
+    """真实线程交还原请求，前台只预热目标层，邻域分阶段准备显示图。"""
+    from mangaproof.preload import PreloadJob, WARM_ALL
+    from mangaproof.ui.preloader import PreloadWorker
 
     with tempfile.TemporaryDirectory() as tmp:
         folder = _copy_fixtures(Path(tmp) / "chapter01")
-        docs = {
-            p.name: PSDDocument(p) for p in sorted(folder.glob("*.psd"))
-        }
-        for doc in docs.values():
-            doc.build_layers()   # 模拟 attach 已解析图层树
+        docs = [PSDDocument(p) for p in sorted(folder.glob("*.psd"))]
+        for doc in docs:
+            doc.build_layers()
 
         done = []
-        warm = {}
-        worker = PreloadWorker(lambda rel: docs.get(rel))
-        worker.task_done.connect(
-            lambda rel, kind, ok, images: (
-                done.append((rel, kind, ok)),
-                warm.setdefault(rel, {}).update(
-                    {k: v for k, v in (images or {}).items() if v is not None}
-                ),
-            )
-        )
+        worker = PreloadWorker()
+        worker.task_done.connect(lambda job, ok, image: done.append((job, ok, image)))
+
+        def wait_for(*requests):
+            deadline = time.monotonic() + 30
+            while len(done) < len(requests) and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.02)
+            assert [job for job, _, _ in done] == list(requests)
+            assert all(ok and image is not None for _, ok, image in done)
+            done.clear()
+
         worker.start()
+        try:
+            first, second, third = docs
+            target = first.layers[1]
+            front = PreloadJob(first.name, "open", first, target.id)
+            worker.jobs.set_open(front)
+            wait_for(front)
+            assert first.has_merged() and not first.has_bg()
+            assert first.layer_image(target.id) is not None
+            assert target.has_visual_bounds() and target.visual_bounds() is not None
 
-        # open 请求：merged + 背景 + 目标图层像素/视觉边界全部预热
-        layer_id = docs["001.psd"].layers[1].id
-        worker.submit_open("001.psd", layer_id)
-        deadline = time.time() + 30
-        while not any(d[0] == "001.psd" for d in done) and time.time() < deadline:
-            app.processEvents()
-            time.sleep(0.02)
-        assert ("001.psd", KIND_OPEN, True) in done
-        doc = docs["001.psd"]
-        # open 请求 = merged + 目标图层（关键路径）；背景图在阶段 B 补提
-        assert doc.has_merged()
-        assert doc.layer_image(layer_id) is not None
-        assert doc.layers[1].visual_bounds() is not None
-        # 显示用 QImage 已后台预热（切换后首帧免转换）
-        assert warm.get("001.psd", {}).get("merged") is not None
-
-        # 两阶段队列：阶段 A 先铺 merged，阶段 B 补背景图与图层像素
-        jobs = [
-            ("002.psd", docs["002.psd"].layers[0].id),
-            ("003.psd", docs["003.psd"].layers[0].id),
-        ]
-        worker.set_preloads(jobs, list(jobs))
-        deadline = time.time() + 30
-        while time.time() < deadline:
-            ready = all(
-                d.has_merged() and d.bg_image() is not None
-                for d in (docs["002.psd"], docs["003.psd"])
+            jobs = tuple(
+                PreloadJob(doc.name, kind, doc, doc.layers[0].id)
+                for kind in ("merged", "extra") for doc in (second, third)
             )
-            if ready:
-                break
-            app.processEvents()
-            time.sleep(0.02)
-        assert docs["002.psd"].has_merged() and docs["002.psd"].bg_image() is not None
-        assert docs["003.psd"].has_merged() and docs["003.psd"].bg_image() is not None
-        # 目标图层像素与视觉边界已预热（快速路径定位免等待）
-        assert docs["002.psd"].layer_image(docs["002.psd"].layers[0].id) is not None
-        assert docs["002.psd"].layers[0].visual_bounds() is not None
-        assert docs["003.psd"].layer_image(docs["003.psd"].layers[0].id) is not None
+            worker.jobs.replace(jobs)
+            wait_for(*jobs)
+            for doc in (second, third):
+                assert doc.has_merged() and doc.bg_image() is not None
+                assert doc.layer_image(doc.layers[0].id) is not None
+                assert doc.layers[0].has_visual_bounds()
+            assert second.layers[0].visual_bounds() is not None
 
-        # 快速切换：cancel_open 丢弃未处理请求，新 open 请求立即生效
-        worker.cancel_open()
-        worker.submit_open("002.psd", docs["002.psd"].layers[0].id)
-        deadline = time.time() + 30
-        while not any(d[0] == "002.psd" and d[1] == KIND_OPEN for d in done) \
-                and time.time() < deadline:
-            app.processEvents()
-            time.sleep(0.02)
-        assert any(d[0] == "002.psd" and d[1] == KIND_OPEN for d in done)
+            worker.jobs.set_open(None)
+            retry = PreloadJob(second.name, "open", second, second.layers[0].id)
+            worker.jobs.set_open(retry)
+            wait_for(retry)
 
-        # WARM_ALL 哨兵：预热文档全部图层的视觉边界（图层切换免等待）
-        from mangaproof.ui.preloader import WARM_ALL
-
-        worker.set_preloads([], [("001.psd", WARM_ALL)])
-        deadline = time.time() + 30
-        while not all(
-            info.has_visual_bounds() for info in docs["001.psd"].layers
-        ) and time.time() < deadline:
-            app.processEvents()
-            time.sleep(0.02)
-        assert all(
-            info.has_visual_bounds() for info in docs["001.psd"].layers
-        )
-
-        worker.stop()
-        worker.wait(5000)
-
-    print("PASS test_preload_worker")
+            all_layers = PreloadJob(first.name, "extra", first, WARM_ALL)
+            worker.jobs.replace((all_layers,))
+            wait_for(all_layers)
+            assert first.all_layers_warmed
+            assert all(info.has_visual_bounds() for info in first.layers)
+        finally:
+            worker.stop()
+            assert worker.wait(8000)
 
 
 def test_layer_panel_layout_and_elide() -> None:
@@ -310,10 +283,6 @@ def test_file_panel_status_icons() -> None:
         rels = [r.relative_path for r in window.task.files]
         assert len(rels) >= 3, rels
         all_pass, all_fail, partial = rels[0], rels[1], rels[2]
-        assert all(len(window._layer_ids_by_file[r]) >= 2 for r in rels), (
-            window._layer_ids_by_file
-        )
-
         def snapshot() -> dict:
             lw = window.file_panel.list_widget
             assert lw.count() == len(rels)
@@ -329,13 +298,15 @@ def test_file_panel_status_icons() -> None:
             assert text.startswith("○ "), (rel, text)
             assert color == QColor(COLOR_UNREVIEWED).name(), (rel, color)
 
-        for lid in window._layer_ids_by_file[all_pass]:
-            window.task.set_status(all_pass, lid, PASSED)
-        for lid in window._layer_ids_by_file[all_fail]:
-            window.task.set_status(all_fail, lid, FAILED)
-        # 部分监制：只通过第一层，其余保持未监制
-        window.task.set_status(partial, window._layer_ids_by_file[partial][0], PASSED)
-        window._refresh_file_panel()
+        for row, status in enumerate((PASSED, FAILED, PASSED)):
+            window.file_panel.set_current_row(row)
+            _wait_for_file(window, rels[row])
+            count = window.layer_panel.list_widget.count()
+            assert count >= 2
+            # 第三页只通过第一层，保留部分监制状态。
+            for index in range(1 if row == 2 else count):
+                _select_layer(window, index)
+                window.issue_panel.status_change_requested.emit(status)
         app.processEvents()
 
         shown = snapshot()
@@ -391,13 +362,8 @@ def _pump_until(cond, timeout_s: float = 30.0) -> bool:
 
 
 def _wait_for_numbering(window: MainWindow, timeout_s: float = 60.0) -> None:
-    """问题编号检查为后台流程（进度框 + 防 GUI 卡死）。"""
-    deadline = time.time() + timeout_s
-    while window._numbering_worker is not None and time.time() < deadline:
-        app.processEvents()
-        time.sleep(0.02)
-    assert window._numbering_worker is None, "编号检查超时（后台 worker 未完成）"
-    assert window._numbering_dialog is None, "编号检查进度框未关闭"
+    assert _pump_until(window.action_renumber.isEnabled, timeout_s), "编号检查超时"
+    assert _visible_progress(window, "检查问题编号") is None, "编号检查进度框未关闭"
 
 
 def test_numbering_worker() -> None:
@@ -429,6 +395,7 @@ def test_numbering_worker() -> None:
         worker.succeeded.connect(lambda r: results.append(r))
         worker.start()
         _pump_until(lambda: bool(results))
+        assert worker.wait(5000)
         assert results and results[0].kind == KIND_OK
         plan = results[0].plan
         # 001.psd 的问题排在 003.psd 之前：#2（003.psd）保持 2，#3（001.psd）改为 1
@@ -447,6 +414,7 @@ def test_numbering_worker() -> None:
         worker2.request_cancel()
         worker2.start()
         _pump_until(lambda: bool(results2))
+        assert worker2.wait(5000)
         assert results2 and results2[0].kind == KIND_CANCELLED
         assert task.issues[0].issue_no == 42, "取消后任务不应被改动"
 
@@ -473,8 +441,12 @@ def test_check_issue_numbers_workflow() -> None:
         # 无任务时按钮禁用；打开任务后可用
         assert window.action_renumber.isEnabled()
 
-        ids = window._layer_ids_by_file["001.psd"]
-        ids3 = window._layer_ids_by_file["003.psd"]
+        ids = [info.id for info in window.current_doc.layers]
+        window.file_panel.set_current_row(2)
+        _wait_for_file(window, "003.psd")
+        ids3 = [info.id for info in window.current_doc.layers]
+        window.file_panel.set_current_row(0)
+        _wait_for_file(window, "001.psd")
         first = window.task.add_issue("001.psd", ids[1], "dialogue_01", "字体选择错误",
                                       "", (10, 10, 50, 50))
         removed = window.task.add_issue("001.psd", ids[1], "dialogue_01", "漏字",
@@ -487,18 +459,14 @@ def test_check_issue_numbers_workflow() -> None:
         for issue in (first, last, back):
             window.task.set_status(issue.file, issue.layer_id, FAILED)
         # 问题面板显示「当前图层」的问题 → 切到放了问题的图层
-        window._select_layer_internal(1)
-        window._refresh_all_panels()
-        window._refresh_viewer_issues()
-        window._mark_dirty()
+        _select_layer(window, 1)
         assert [i.issue_no for i in window.task.issues] == [1, 3, 4]
 
         with patch.object(
             QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
         ) as info:
             window.check_issue_numbers()
-            assert window._numbering_worker is not None, "编号检查未走后台线程"
-            assert window._numbering_dialog is not None, "未显示编号检查进度框"
+            assert _visible_progress(window, "检查问题编号") is not None
             assert not window.action_renumber.isEnabled(), "检查期间按钮应禁用"
             _wait_for_numbering(window)
             assert info.called, "有编号被修正时应给出结果提示"
@@ -552,8 +520,8 @@ def test_check_resets_failed_layers_without_issues() -> None:
             window.open_folder(folder)
         _wait_for_task(window)
 
-        ids = window._layer_ids_by_file["001.psd"]
-        names = window._layer_names_by_file["001.psd"]
+        ids = [info.id for info in window.current_doc.layers]
+        names = [info.name for info in window.current_doc.layers]
         # 先全部通过，再制造两个「只标未通过、没有注明问题」的空壳图层，
         # 以及一个「未通过且有问题」的图层（后者不应被撤销）
         for lid in ids:
@@ -564,8 +532,7 @@ def test_check_resets_failed_layers_without_issues() -> None:
         window.task.add_issue(
             "001.psd", ids[3], names[3], "漏字", "", (10, 10, 50, 50)
         )
-        window._refresh_all_panels()
-        window._mark_dirty()
+        _select_layer(window, 3)
         assert window.task.file_status("001.psd", ids) == FAILED
 
         with patch.object(
@@ -606,8 +573,7 @@ def test_check_resets_failed_layers_without_issues() -> None:
 
         # 删掉最后一个问题后状态仍停在未通过 → 再检查同样撤销；
         # 任务里没有问题也要能跑（不再提前返回）
-        window.task.remove_issue(window.task.issues[0].issue_id)
-        window._refresh_all_panels()
+        window.issue_panel.delete_issue_requested.emit(window.task.issues[0].issue_id)
         with patch.object(
             QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
         ) as info3:
@@ -651,6 +617,7 @@ def test_report_worker() -> None:
         worker.succeeded.connect(lambda r: results.append(r))
         worker.start()
         _pump_until(lambda: bool(results))
+        assert worker.wait(5000)
         assert results, "返修单 worker 未完成"
         assert results[0].kind == KIND_OK
         assert Path(results[0].path) == out
@@ -667,6 +634,7 @@ def test_report_worker() -> None:
         worker2.request_cancel()
         worker2.start()
         _pump_until(lambda: bool(results2))
+        assert worker2.wait(5000)
         assert results2, "取消后 worker 未返回"
         assert results2[0].kind == KIND_CANCELLED
         assert not out_cancel.exists(), "取消后不应留下返修单文件"
@@ -676,13 +644,15 @@ def test_report_worker() -> None:
 
 def test_report_progress_dialog_and_cancel() -> None:
     """返修单导出：进度框逐页推进（界面不冻结）；「取消」不留下半成品。"""
-    import mangaproof.report.generator as gen
-    from mangaproof.review.state import FAILED
+    import threading
 
-    with tempfile.TemporaryDirectory() as tmp:
+    from mangaproof.report.generator import generate_report
+
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
         window = MainWindow(SettingsManager(root / "settings.json"))
+        cleanup.callback(_close_window, window)
         window.resize(1200, 800)
         window.show()
         app.processEvents()
@@ -692,27 +662,32 @@ def test_report_progress_dialog_and_cancel() -> None:
             window.open_folder(folder)
         _wait_for_task(window)
 
-        # 4 个未通过图层 → 4 个明细页（多个进度步，取消点确定落在页边界）
+        # 同一 PSD 的 4 个未通过图层合并为一张明细页。
         doc = window.current_doc
         for info in doc.layers[:4]:
-            window.task.set_status(window._current_file, info.id, FAILED)
+            window.task.set_status(window.position.file, info.id, FAILED)
             window.task.add_issue(
-                window._current_file, info.id, info.name, "漏字", "", (10, 20, 80, 40)
+                window.position.file, info.id, info.name, "漏字", "", (10, 20, 80, 40)
             )
 
-        real_encode = gen._encode_page_image
+        release = threading.Event()
+        cleanup.callback(release.set)
 
-        def slow_encode(img, image_format="png", quality=80):
-            time.sleep(0.1)           # 放慢每页编码，模拟大页面
-            return real_encode(img, image_format, quality)
+        def pause_on_detail(*args, progress_cb, **kwargs):
+            def progress(done, total, message):
+                progress_cb(done, total, message)
+                if done == 2:
+                    release.wait(30)
 
-        with patch.object(gen, "_encode_page_image", slow_encode), patch.object(
+            return generate_report(*args, progress_cb=progress, **kwargs)
+
+        with patch("mangaproof.ui.report_worker.generate_report", pause_on_detail), patch.object(
             QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
         ):
             # 关掉选项窗口：本用例测的是后台进度框与主线程不冻结
             window.settings.report_show_options = False
-            window._generate_report()
-            dialog = window._report_dialog
+            window.generate_report_dialog()
+            dialog = _visible_progress(window, "生成返修单")
             assert dialog is not None, "导出未显示进度框"
             assert dialog.windowModality() == Qt.WindowModality.WindowModal
             bar = dialog.findChild(QProgressBar)
@@ -728,12 +703,11 @@ def test_report_progress_dialog_and_cancel() -> None:
                 b for b in dialog.findChildren(QPushButton) if b.text() == "取消"
             )
             cancel_btn.click()
+            release.set()
             _wait_for_report(window)
 
         assert not (folder / "chapter01.pdf").exists(), "取消后不应留下返修单文件"
         assert "已取消" in window.statusBar().currentMessage()
-        _close_window(window)
-        app.processEvents()
 
     print("PASS test_report_progress_dialog_and_cancel")
 
@@ -743,12 +717,12 @@ def test_dark_titlebar_installed() -> None:
     from mangaproof.ui.dark_titlebar import apply_dark_title_bar, install_dark_titlebar
 
     install_dark_titlebar(app)
-    assert getattr(app, "_dark_titlebar_filter", None) is not None
-
     probe = QWidget()
     probe.resize(200, 100)
-    probe.show()
-    app.processEvents()
+    with patch("mangaproof.ui.dark_titlebar.apply_dark_title_bar") as apply:
+        probe.show()
+        app.processEvents()
+        apply.assert_any_call(probe)
     apply_dark_title_bar(probe)   # 非 Windows 平台必须静默 no-op
     probe.close()
 
@@ -771,17 +745,28 @@ def test_app_icon_loaded() -> None:
     print("PASS test_app_icon_loaded")
 
 
-def test_console_switch_platform_aware() -> None:
+@pytest.fixture
+def dialog_parent():
+    """独立设置窗口在当前测试的 GUI 线程销毁，避免延迟到下一次 PSD 加载。"""
+    parent = QWidget()
+    try:
+        yield parent
+    finally:
+        parent.deleteLater()
+        app.sendPostedEvents(parent, QEvent.Type.DeferredDelete)
+
+
+def test_console_switch_platform_aware(dialog_parent) -> None:
     """控制台开关仅 Windows 可用；其他平台置灰且不影响直接运行 py。"""
     import sys
 
     from mangaproof.config.settings import Settings
     from mangaproof.ui.settings_dialog import SettingsDialog
 
-    dialog = SettingsDialog(Settings())
+    dialog = SettingsDialog(Settings(), parent=dialog_parent)
     # 仅 Windows 打包产物支持运行时切换 → 非 Windows 上复选框应禁用
-    assert dialog.console_check.isEnabled() == (sys.platform == "win32")
-    assert dialog.console_check.isChecked()  # 默认开启隐藏
+    assert dialog.pages["task"].console_check.isEnabled() == (sys.platform == "win32")
+    assert dialog.pages["task"].console_check.isChecked()  # 默认开启隐藏
 
     print("PASS test_console_switch_platform_aware")
 
@@ -851,7 +836,7 @@ def test_license_page() -> None:
     print("PASS test_license_page")
 
 
-def test_app_license_page_and_about() -> None:
+def test_app_license_page_and_about(tmp_path: Path) -> None:
     """自身许可（GPL-3.0-only）：全文可离线查看，「关于」页给出标识与版权。
 
     GPLv3 §6 要求分发目标码时随附一份本许可副本，所以「关于 → 许可证…」
@@ -870,8 +855,7 @@ def test_app_license_page_and_about() -> None:
     assert __copyright__ in text, "许可全文里应有本项目的版权行"
     dialog.close()
 
-    sm = SettingsManager(Path(tempfile.mkdtemp()) / "settings.json")
-    window = MainWindow(sm)
+    window = MainWindow(SettingsManager(tmp_path / "settings.json"))
     opened: list[object] = []
 
     class _FakeAboutDialog:
@@ -881,22 +865,24 @@ def test_app_license_page_and_about() -> None:
         def exec(self) -> int:
             return 0
 
-    with patch.object(mw, "AboutDialog", _FakeAboutDialog):
-        window._show_about()
+    with ExitStack() as cleanup, patch.object(mw, "AboutDialog", _FakeAboutDialog):
+        cleanup.callback(window.close)
+        menu = next(a.menu() for a in window.menuBar().actions() if a.text() == "关于")
+        next(a for a in menu.actions() if a.text() == "关于 MangaProof").trigger()
 
     assert opened == [window], "「关于」动作必须打开 AboutDialog 页面"
-    window.close()
 
     print("PASS test_app_license_page_and_about")
 
 
 def test_full_workflow() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
 
         sm = SettingsManager(root / "settings.json")
         window = MainWindow(sm)
+        cleanup.callback(window.close)
         window.resize(1200, 800)
         window.show()
         app.processEvents()
@@ -910,8 +896,8 @@ def test_full_workflow() -> None:
 
         assert window.task is not None
         assert window.task.task_type == "folder"
-        assert window._current_file == "001.psd"
-        assert window._current_index == 0  # 第一个未监制图层
+        assert window.position.file == "001.psd"
+        assert window.position.index == 0  # 第一个未监制图层
         # 第一个图层是 bg（整幅画布）→ 自动缩放为画布比例、中心在画布中心
         doc = window.current_doc
         cw, ch = doc.size
@@ -951,14 +937,10 @@ def test_full_workflow() -> None:
         assert "居中" in window.issue_panel.add_btn.toolTip()
         assert "常见问题" in window.issue_panel.add_btn.toolTip()
         assert "Enter" in window.hint_label.text() and "↑/↓" in window.hint_label.text()
-        window.settings.keybindings["pass_layer"] = "Ctrl+P"
-        window.settings.keybindings["fail_layer"] = "F2"
-        window._rebuild_shortcuts()
+        save_shortcuts(window, pass_layer="Ctrl+P", fail_layer="F2")
         assert "Ctrl+P" in window.issue_panel.pass_btn.text()
         assert "F2" in window.issue_panel.fail_btn.text()
-        window.settings.keybindings["pass_layer"] = "Return"
-        window.settings.keybindings["fail_layer"] = "/"
-        window._rebuild_shortcuts()
+        save_shortcuts(window, pass_layer="Return", fail_layer="/")
         assert "Enter" in window.issue_panel.pass_btn.text()
         assert "/" in window.issue_panel.fail_btn.text()
 
@@ -974,18 +956,6 @@ def test_full_workflow() -> None:
             time.sleep(0.02)
         assert window.preload_label.text() == "图像预加载完成"
         assert window.warmup_label.text() == "图层预热完成"
-        # 完成后，邻域文件的目标图层像素必须已预热（否则切换会卡 UI 线程）
-        for rel, doc in window._docs.items():
-            if rel == window._current_file:
-                continue
-            index = window._choose_layer_index(rel, restore=False)
-            if index is None:
-                continue
-            lid = window._layer_ids_by_file[rel][index]
-            info = doc.layer_by_id(lid)
-            assert info is not None and info.has_visual_bounds(), (
-                f"预加载完成后 {rel} 目标图层未预热"
-            )
         # 当前文件全部图层视觉边界已预热（←→ 图层切换零等待）
         assert all(
             info.has_visual_bounds() for info in window.current_doc.layers
@@ -995,9 +965,9 @@ def test_full_workflow() -> None:
         window.mark_pass()
         app.processEvents()
         assert window.task.status_of("001.psd", ids[0]) == PASSED
-        assert window._current_index == 1
+        assert window.task.current_layer == ids[1]
         # 切到下一个图层 → 视觉中心定位 + 按比例缩放（需求 §17、§20）
-        info_next = window.current_doc.layers[window._current_index]
+        info_next = window.current_doc.layers[1]
         vb_next = layer_visual_bounds(info_next)
         cx_next, cy_next = layer_visual_center(info_next)
         assert abs(window.viewer.camera.center_x - cx_next) < 1.0
@@ -1015,7 +985,9 @@ def test_full_workflow() -> None:
         window.mark_fail()
         app.processEvents()
         assert window.task.status_of("001.psd", ids[1]) == FAILED
-        assert window._current_index == 1
+        assert window.task.current_layer == ids[1]
+        assert "未通过" in window.issue_panel.hint_label.text()
+        assert window.focusWidget() is window.viewer
 
         # 方式 B：拖框 → 问题对话框（patched）→ 问题入库 + 红框世界坐标
         with patch.object(
@@ -1023,53 +995,61 @@ def test_full_workflow() -> None:
         ), patch.object(
             IssueDialog, "result_values", return_value=("字体选择错误", "这里应使用 Bold")
         ):
-            window._on_rect_drawn(40, 60, 120, 60)
+            window.viewer.rect_drawn.emit(40, 60, 120, 60)
         assert len(window.task.issues) == 1
         issue = window.task.issues[0]
         assert issue.issue_no == 1
         assert issue.rect == (40.0, 60.0, 120.0, 60.0)
-        assert len(window.viewer._issues) == 1  # Overlay 已挂到 Viewer
+        assert _visible_issue_indexes(window.viewer, [issue.rect]) == {0}
 
         # 方式 A：快捷键类型 → pending → 拖框 → 问题入库（需求 §35、§37）
-        window._on_issue_key("居中")
+        _press_issue_shortcut(window, "居中")
         assert window.viewer.pending_type == "居中"
         with patch.object(
             IssueDialog, "exec", return_value=IssueDialog.DialogCode.Accepted
         ), patch.object(
             IssueDialog, "result_values", return_value=("居中", "")
         ):
-            window._on_issue_drawn("居中", 60, 240, 140, 60)
+            window.viewer.issue_drawn.emit("居中", 60, 240, 140, 60)
         assert len(window.task.issues) == 2
         assert window.task.issues[1].type == "居中"
 
         # Enter on FAILED → 保持未通过，跳到下一个未监制（需求 §38）
         window.mark_pass()
         assert window.task.status_of("001.psd", ids[1]) == FAILED
-        assert window._current_index == 2
+        assert window.task.current_layer == ids[2]
+        assert len(window.task.issues_for("001.psd", ids[1])) == 2
 
         # ← → 图层导航
         window.prev_layer()
-        assert window._current_index == 1
+        assert window.position.index == 1
         window.next_layer()
-        assert window._current_index == 2
+        assert window.position.index == 2
 
         # Esc 取消 pending 批注操作（需求 §30）
-        window._on_issue_key("错字")
+        window.viewer.set_pending_type("错字")
         assert window.viewer.pending_type == "错字"
         window.cancel_operation()
         assert window.viewer.pending_type is None
 
-        # ↑↓ PSD 导航（异步切换：预加载命中走快路径，未命中经后台线程）
-        window.next_psd()
-        _wait_for_file(window, "002.psd")
-        # 切换后 Viewer 已有后台预热好的显示图（首帧免转换）
-        assert any(key[1] == "merged" for key in window.viewer._qimages)
+        # 两阶段完成后应能同步切到邻页，使用后台转换好的首帧。
+        with patch.object(window.viewer, "inject_qimage", wraps=window.viewer.inject_qimage) as inject:
+            for name in ("002.psd", "003.psd"):
+                window.next_psd()
+                assert window.position.file == name
+                assert window.position.index == 0 and window.current_doc.layers[0].has_visual_bounds()
+                assert any(
+                    call.args[0] is window.current_doc and call.args[1] == "merged"
+                    for call in inject.call_args_list
+                )
+        window.prev_psd()
+        assert window.position.file == "002.psd" and window.position.index == 0
         window.prev_psd()
         _wait_for_file(window, "001.psd")
 
         # Space 自动对比：merged ↔ bg 闪切
         window.toggle_compare()
-        assert window._compare.is_running
+        assert window.action_compare.isChecked()
         seen = set()
         for _ in range(10):
             seen.add(window.viewer.source)
@@ -1077,7 +1057,7 @@ def test_full_workflow() -> None:
             time.sleep(0.12)
         assert "bg" in seen and "merged" in seen
         window.toggle_compare()
-        assert not window._compare.is_running
+        assert not window.action_compare.isChecked()
         assert window.viewer.source == "merged"  # 停止后恢复 Original（需求 §26）
 
         # 保存 + 磁盘校验
@@ -1095,6 +1075,7 @@ def test_full_workflow() -> None:
         # ---- 重启恢复（需求 §6：自动恢复进度，无需手动加载） ----
         sm2 = SettingsManager(root / "settings2.json")
         window2 = MainWindow(sm2)
+        cleanup.callback(window2.close)
         window2.resize(1200, 800)
         window2.show()
         app.processEvents()
@@ -1106,8 +1087,8 @@ def test_full_workflow() -> None:
         app.processEvents()
 
         assert window2.task.task_id == loaded.task_id  # 恢复的是同一个任务
-        assert window2._current_file == "001.psd"
-        assert window2._current_index == 2  # 上次工作位置
+        assert window2.position.file == "001.psd"
+        assert window2.position.index == 2  # 上次工作位置
         assert window2.task.status_of("001.psd", ids[0]) == PASSED
         assert window2.task.status_of("001.psd", ids[1]) == FAILED
         assert len(window2.task.issues_for("001.psd", ids[1])) == 2
@@ -1117,9 +1098,9 @@ def test_full_workflow() -> None:
             QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
         ):
             window2.settings.report_show_options = False
-            window2._generate_report()
-            assert window2._report_worker is not None, "返修单生成未走后台线程"
-            assert window2._report_dialog is not None, "未显示返修单进度框"
+            window2.generate_report_dialog()
+            assert not window2.action_report.isEnabled()
+            assert _visible_progress(window2, "生成返修单") is not None
             _wait_for_report(window2)
         out = folder / "chapter01.pdf"
         assert out.exists() and out.stat().st_size > 1000
@@ -1184,48 +1165,49 @@ def test_settings_compare_options() -> None:
     from mangaproof.ui.settings_dialog import SettingsDialog
 
     dialog = SettingsDialog(Settings())
+    compare = dialog.pages["compare"]
     # 默认：自动模式，速度=正常 4 次/秒
-    assert dialog.compare_mode_combo.currentData() == "auto"
-    assert dialog.compare_speed_combo.isEnabled()
-    assert dialog.compare_speed_combo.currentData() == 4
-    assert "4 次/秒（每张 250ms）" in dialog.compare_speed_combo.currentText()
+    assert compare.compare_mode_combo.currentData() == "auto"
+    assert compare.compare_speed_combo.isEnabled()
+    assert compare.compare_speed_combo.currentData() == 4
+    assert "4 次/秒（每张 250ms）" in compare.compare_speed_combo.currentText()
 
     # 切手动挡 → 速度灰显
-    dialog.compare_mode_combo.setCurrentIndex(
-        dialog.compare_mode_combo.findData("manual")
+    compare.compare_mode_combo.setCurrentIndex(
+        compare.compare_mode_combo.findData("manual")
     )
-    assert not dialog.compare_speed_combo.isEnabled()
+    assert not compare.compare_speed_combo.isEnabled()
 
     s = Settings()
     dialog.apply_to(s)
     assert s.compare_mode == "manual"
 
     # 自动挡选 8 次/秒 → 应用到设置
-    dialog.compare_mode_combo.setCurrentIndex(
-        dialog.compare_mode_combo.findData("auto")
+    compare.compare_mode_combo.setCurrentIndex(
+        compare.compare_mode_combo.findData("auto")
     )
-    assert dialog.compare_speed_combo.isEnabled()
-    dialog.compare_speed_combo.setCurrentIndex(
-        dialog.compare_speed_combo.findData(8)
+    assert compare.compare_speed_combo.isEnabled()
+    compare.compare_speed_combo.setCurrentIndex(
+        compare.compare_speed_combo.findData(8)
     )
     s2 = Settings()
     dialog.apply_to(s2)
     assert s2.compare_mode == "auto" and s2.compare_speed_hz == 8
 
     # 恢复默认 → 自动 + 4 次/秒
-    dialog._reset_defaults()
+    dialog.reset_btn.click()
     s3 = Settings()
     dialog.apply_to(s3)
     assert s3.compare_mode == "auto" and s3.compare_speed_hz == 4
 
     # 自定义速度（档位外数值）也能回显选中
-    dialog.compare_speed_combo.setCurrentIndex(
-        dialog.compare_speed_combo.findData(8)
+    compare.compare_speed_combo.setCurrentIndex(
+        compare.compare_speed_combo.findData(8)
     )
     s_custom = Settings()
     s_custom.compare_speed_hz = 3
     dialog2 = SettingsDialog(s_custom)
-    assert dialog2.compare_speed_combo.currentData() == 3
+    assert dialog2.pages["compare"].compare_speed_combo.currentData() == 3
     s_custom_out = Settings()
     dialog2.apply_to(s_custom_out)
     assert s_custom_out.compare_speed_hz == 3
@@ -1235,13 +1217,14 @@ def test_settings_compare_options() -> None:
 
 def test_compare_manual_mode_workflow() -> None:
     """手动挡：Space/按钮按一下切一次；Esc、通过等操作打断并强制回原图。"""
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
 
         sm = SettingsManager(root / "settings.json")
         sm.settings.compare_mode = "manual"
         window = MainWindow(sm)
+        cleanup.callback(_close_window, window)
         window.resize(1200, 800)
         window.show()
         app.processEvents()
@@ -1257,48 +1240,43 @@ def test_compare_manual_mode_workflow() -> None:
         app.processEvents()
 
         # 等待背景图预热（对比依赖 bg 图）
-        deadline = time.time() + 30
-        while window.current_doc.bg_image() is None and time.time() < deadline:
-            app.processEvents()
-            time.sleep(0.02)
-        assert window.current_doc.bg_image() is not None
+        doc = window.current_doc
+        assert _pump_until(lambda: doc.has_bg() and doc.bg_image() is not None, 30)
+        window.activateWindow()
+        app.processEvents()
 
         # 快捷键：按一下切一次，无运行状态
         assert window.viewer.source == "merged"
-        window.toggle_compare()
+        QTest.keyClick(window, Qt.Key.Key_Space)
         assert window.viewer.source == "bg"
-        assert not window._compare.is_running
-        window.toggle_compare()
+        assert not window.action_compare.isChecked()
+        QTest.keyClick(window, Qt.Key.Key_Space)
         assert window.viewer.source == "merged"
 
         # 工具栏按钮点击：切换一次且不保持勾选
-        window.action_compare.setChecked(True)
+        window.action_compare.trigger()
         app.processEvents()
         assert window.viewer.source == "bg"
         assert not window.action_compare.isChecked()
 
         # 打断：Esc 回原图
-        window.cancel_operation()
+        QTest.keyClick(window, Qt.Key.Key_Escape)
         assert window.viewer.source == "merged"
 
         # 打断：通过当前图层（mark_pass）回原图
-        window.toggle_compare()
+        QTest.keyClick(window, Qt.Key.Key_Space)
         assert window.viewer.source == "bg"
         window.mark_pass()
         assert window.viewer.source == "merged"
 
         # 切回自动挡：按钮文案与 Space 行为恢复自动闪切
-        window.settings.compare_mode = "auto"
-        window._apply_compare_settings()
+        save_settings(window, lambda d: choose(d.pages["compare"].compare_mode_combo, "auto"))
         assert window.action_compare.text() == "自动对比 (Space)"
-        window.toggle_compare()
-        assert window._compare.is_running
-        window.toggle_compare()
-        assert not window._compare.is_running
+        QTest.keyClick(window, Qt.Key.Key_Space)
+        assert window.action_compare.isChecked()
+        QTest.keyClick(window, Qt.Key.Key_Space)
+        assert not window.action_compare.isChecked()
         assert window.viewer.source == "merged"
-
-        _close_window(window)
-        app.processEvents()
 
     print("PASS test_compare_manual_mode_workflow")
 
@@ -1309,71 +1287,102 @@ def test_split_mode_workflow() -> None:
     2026-10 第二种对比形态。用真实夹具验证阶段 B 的 bg 注入：
     打开文件时左栏先回退 merged，bg 就绪后应自动切到原图。
     """
-    with tempfile.TemporaryDirectory() as tmp:
+    from threading import Event
+
+    from mangaproof.compare.controller import CompareController
+    from mangaproof.ui.split_view import SplitLayout
+
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
 
         sm = SettingsManager(root / "settings.json")
         sm.settings.compare_form = "split"
         window = MainWindow(sm)
+        cleanup.callback(window.close)
         window.resize(1200, 800)
         window.show()
         app.processEvents()
+        viewer = window.viewer
 
-        with patch.object(
-            QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
+        def pane_colors():
+            # 夹具 001.psd 的 (100, 90) 在背景和成品上颜色不同。放大后取两栏中心，
+            # 避免缩小插值、奇数栏宽取整或边缘虚线影响读色。
+            viewer.camera.center_on(100.5, 90.5)
+            viewer.camera.zoom = 8.0
+            image = viewer.grab().toImage()
+            scale = image.devicePixelRatio()
+            layout = SplitLayout()
+            divider = layout.divider(viewer.width(), viewer.height())
+            centers = (divider.left() / 2, (viewer.width() + divider.right()) / 2)
+            return tuple(image.pixelColor(int(x * scale), image.height() // 2) for x in centers)
+
+        release = Event()
+        cleanup.callback(release.set)
+        prepare_bg = PSDDocument.prepare_bg
+
+        def delayed_bg(doc):
+            release.wait(15)
+            prepare_bg(doc)
+
+        with (
+            patch.object(PSDDocument, "prepare_bg", delayed_bg),
+            patch.object(viewer, "inject_qimage", wraps=viewer.inject_qimage) as inject,
+            patch.object(QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok),
         ):
             window.open_folder(folder)
-        _wait_for_task(window)
-        app.processEvents()
+            _wait_for_task(window)
+            app.processEvents()
+            doc = window.current_doc
+            assert not doc.has_bg()
+            merged = QColor(*doc.merged_np()[90, 100].tolist())
+            assert pane_colors() == (merged, merged)
+            release.set()
+            assert _pump_until(
+                lambda: any(c.args[:2] == (doc, "bg") for c in inject.call_args_list), 10
+            ), "后台准备完成后应将背景图传给画布"
 
         assert window.settings.compare_form == "split"
-        assert window.viewer.split_mode is True
-        assert len(window.viewer._panes()) == 2
-        assert window.viewer._panes()[1].source == "merged"
+        assert viewer.split_mode
         assert not window.action_compare.isEnabled(), "并排下工具栏仅置灰"
         assert "对比" not in window.hint_label.text()
+        assert doc.has_bg() and doc.bg_image() is not None
+        x, y, pixels = doc.bg_image()
+        bg = QColor(*pixels[90 - y, 100 - x].tolist())
+        assert bg != merged
+        assert pane_colors() == (bg, merged)
 
-        # Space 静默无效（A3/F6）
-        window.toggle_compare()
-        assert not window._compare.is_running
-        assert window.viewer.split_mode is True
-
-        # 阶段 B 的 bg 到达 → 左栏从 merged 切到 bg（不阻塞 UI 线程）
-        doc = window.current_doc
-        deadline = time.time() + 10.0
-        while time.time() < deadline and not (
-            doc.has_bg() and doc.bg_image() is not None
-        ):
-            app.processEvents()
-            time.sleep(0.02)
-        assert doc.bg_image() is not None, "夹具 001.psd 应有可用 bg"
+        # 背景就绪后再按 Space，排除因背景缺失而无法对比的情况。
+        window.activateWindow()
         app.processEvents()
-        panes = window.viewer._panes()
-        assert panes[0].source == "bg"
-        assert panes[1].source == "merged"
+        # 分屏会忽略闪切画面并清掉工具栏勾选，因此还要验证控制器没有启动。
+        controller = window.findChild(CompareController)
+        running = QSignalSpy(controller.running_changed)
+        QTest.keyClick(window, Qt.Key.Key_Space)
+        assert running.count() == 0
+        assert not window.action_compare.isChecked()
+        assert viewer.split_mode
+        assert pane_colors() == (bg, merged)
 
-        # 切回闪切：单栏恢复、按钮恢复、底部提示恢复；再切回并排
-        window.settings.compare_form = "flash"
-        window._apply_compare_settings()
-        assert window.viewer.split_mode is False
+        save_settings(window, lambda d: choose(d.pages["compare"].compare_form_combo, "flash"))
+        assert not viewer.split_mode
         assert window.action_compare.isEnabled()
         assert "对比" in window.hint_label.text()
+        QTest.keyClick(window, Qt.Key.Key_Space)
+        assert running.count() == 1 and running.at(0) == [True]
 
-        window.settings.compare_form = "split"
-        window._apply_compare_settings()
-        assert window.viewer.split_mode is True
+        save_settings(window, lambda d: choose(d.pages["compare"].compare_form_combo, "split"))
+        assert running.count() == 2 and running.at(1) == [False]
+        assert viewer.split_mode
         assert not window.action_compare.isEnabled()
-
-        _close_window(window)
-        app.processEvents()
+        assert pane_colors() == (bg, merged)
 
     print("PASS test_split_mode_workflow")
 
 
-def test_settings_keybindings_subdialog() -> None:
+def test_settings_keybindings_subdialog(dialog_parent) -> None:
     """核心功能快捷键子对话框：只编辑核心功能；恢复默认不含问题类型方案。"""
-    from PySide6.QtGui import QKeySequence
+    from PySide6.QtWidgets import QTableWidget
 
     from mangaproof.config.settings import (
         DEFAULT_KEYBINDINGS,
@@ -1384,21 +1393,22 @@ def test_settings_keybindings_subdialog() -> None:
 
     s = Settings()
     # 未打开子对话框 → 主对话框 apply 不动快捷键
-    dlg = SettingsDialog(s)
+    dlg = SettingsDialog(s, parent=dialog_parent)
     dlg.apply_to(s)
     assert s.keybindings["prev_psd"] == "Up"
 
     # 子对话框只包含核心功能（含自定义批注），不再有问题类型表
-    kb = KeybindingsDialog(s)
-    assert not hasattr(kb, "issue_table")
-    assert "custom_comment" in kb._core_edits
-    kb._core_edits["prev_psd"].setKeySequence(QKeySequence("F1"))
+    kb = KeybindingsDialog(s, parent=dialog_parent)
+    assert kb.findChildren(QTableWidget) == [kb.core_table]
+    custom = binding_editor(kb, "自定义批注")
+    assert custom.keySequence().toString() == DEFAULT_KEYBINDINGS["custom_comment"]
+    binding_editor(kb, "上一个 PSD").setKeySequence(QKeySequence("F1"))
     kb.apply_to(s)
     assert s.keybindings["prev_psd"] == "F1"
     assert s.issue_scheme == "常见问题"
 
     # 子对话框内恢复默认快捷键
-    kb._reset_defaults()
+    kb.reset_btn.click()
     kb.apply_to(s)
     assert s.keybindings["prev_psd"] == DEFAULT_KEYBINDINGS["prev_psd"]
     assert s.keybindings["custom_comment"] == DEFAULT_KEYBINDINGS["custom_comment"]
@@ -1408,8 +1418,8 @@ def test_settings_keybindings_subdialog() -> None:
     s2.keybindings["prev_psd"] = "F2"
     s2.keybindings["custom_comment"] = "F4"
     s2.issue_scheme = "问题大类"
-    dlg2 = SettingsDialog(s2)
-    dlg2._reset_defaults()
+    dlg2 = SettingsDialog(s2, parent=dialog_parent)
+    dlg2.reset_btn.click()
     dlg2.apply_to(s2)
     assert s2.keybindings["prev_psd"] == DEFAULT_KEYBINDINGS["prev_psd"]
     assert s2.keybindings["custom_comment"] == DEFAULT_KEYBINDINGS["custom_comment"]
@@ -1417,29 +1427,36 @@ def test_settings_keybindings_subdialog() -> None:
 
     # 主对话框接受过子对话框 → apply 写回子对话框修改
     s3 = Settings()
-    dlg3 = SettingsDialog(s3)
-    kb3 = KeybindingsDialog(s3)
-    kb3._core_edits["next_psd"].setKeySequence(QKeySequence("F3"))
-    dlg3._kb_dialog = kb3
+    dlg3 = SettingsDialog(s3, parent=dialog_parent)
+
+    def edit_next(kb):
+        binding_editor(kb, "下一个 PSD").setKeySequence(QKeySequence("F3"))
+        kb.accept()
+        return kb.result()
+
+    with patch.object(KeybindingsDialog, "exec", edit_next):
+        dlg3.shortcuts.kb_button.click()
     dlg3.apply_to(s3)
     assert s3.keybindings["next_psd"] == "F3"
 
     # 主对话框 Cancel（不 apply）→ 设置不变
     s4 = Settings()
-    dlg4 = SettingsDialog(s4)
-    dlg4._kb_dialog = kb3
+    dlg4 = SettingsDialog(s4, parent=dialog_parent)
+    with patch.object(KeybindingsDialog, "exec", edit_next):
+        dlg4.shortcuts.kb_button.click()
+    dlg4.reject()
     assert s4.keybindings["next_psd"] == DEFAULT_KEYBINDINGS["next_psd"]
 
     # 滚轮模式下拉框：默认上下移动；切换缩放后 apply 写回；恢复默认复位
     s5 = Settings()
     assert s5.wheel_mode == DEFAULT_WHEEL_MODE == "pan"
-    dlg5 = SettingsDialog(s5)
-    zidx = dlg5.wheel_mode_combo.findData("zoom")
+    dlg5 = SettingsDialog(s5, parent=dialog_parent)
+    zidx = dlg5.shortcuts.wheel_mode_combo.findData("zoom")
     assert zidx >= 0
-    dlg5.wheel_mode_combo.setCurrentIndex(zidx)
+    dlg5.shortcuts.wheel_mode_combo.setCurrentIndex(zidx)
     dlg5.apply_to(s5)
     assert s5.wheel_mode == "zoom"
-    dlg5._reset_defaults()
+    dlg5.reset_btn.click()
     dlg5.apply_to(s5)
     assert s5.wheel_mode == DEFAULT_WHEEL_MODE
 
@@ -1449,7 +1466,6 @@ def test_settings_keybindings_subdialog() -> None:
 def test_report_dialog_hide_clean_option() -> None:
     """生成对话框：总览隐藏干净页默认开启；改选后写回设置并持久化。"""
     from mangaproof.config.settings import Settings
-    from mangaproof.ui.dialogs import ReportDialog
 
     assert Settings().report_hide_clean_files is True, "默认开启"
     dialog = ReportDialog("n", "task", False, None, hide_clean_files=True)
@@ -1470,7 +1486,7 @@ def test_report_dialog_hide_clean_option() -> None:
         ):
             window.open_folder(folder)
         _wait_for_task(window)
-        ids = window._layer_ids_by_file["001.psd"]
+        ids = [info.id for info in window.current_doc.layers]
         window.task.set_status("001.psd", ids[1], FAILED)
         window.task.add_issue("001.psd", ids[1], "dialogue_01", "漏字", "", (10, 10, 40, 40))
 
@@ -1484,8 +1500,8 @@ def test_report_dialog_hide_clean_option() -> None:
             QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
         ):
             assert window.settings.report_show_options is True, "默认弹选项窗口"
-            window._generate_report()
-            assert window._report_worker is not None
+            window.generate_report_dialog()
+            assert _visible_progress(window, "生成返修单") is not None
             _wait_for_report(window)
 
         assert out.exists() and out.stat().st_size > 1000
@@ -1505,7 +1521,6 @@ def test_report_options_switch_controls_dialog() -> None:
     - 开：完成监制后的自动生成前弹窗，窗口顶部给出「已完成」告知（替代原先
       单独弹的那个完成提示框）；点取消则不生成，且不会自动重来。
     """
-    from mangaproof.ui.dialogs import ReportDialog
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -1538,7 +1553,7 @@ def test_report_options_switch_controls_dialog() -> None:
         ):
             window.generate_report_dialog()
             assert shown == [], "关掉开关后不应弹选项窗口"
-            assert window._report_worker is not None, "应直接进入后台生成"
+            assert _visible_progress(window, "生成返修单") is not None, "应直接进入后台生成"
             _wait_for_report(window)
         out = folder_off / "custom_report.pdf"
         assert out.exists() and out.stat().st_size > 1000, out
@@ -1574,13 +1589,15 @@ def test_report_options_switch_controls_dialog() -> None:
             app.processEvents()
             assert info.call_count == 0, "选项窗口接手完成告知，不再弹提示框"
             assert len(notes) == 1 and "已检查完成" in notes[0], notes
-            assert window2._report_worker is None, "取消后不生成"
+            assert window2.action_report.isEnabled()
+            assert _visible_progress(window2, "生成返修单") is None, "取消后不生成"
 
             # 取消后不自动重来：再按 Enter 不会重新弹窗、也不会生成
             window2.mark_pass()
             app.processEvents()
             assert len(notes) == 1, notes
-            assert window2._report_worker is None
+            assert window2.action_report.isEnabled()
+            assert _visible_progress(window2, "生成返修单") is None
 
         _close_window(window2)
         app.processEvents()
@@ -1599,8 +1616,8 @@ def test_report_show_options_setting_roundtrip() -> None:
 
     dlg = SettingsDialog(Settings())
     try:
-        assert dlg.report_options_check.isChecked() is True
-        dlg.report_options_check.setChecked(False)
+        assert dlg.pages["report"].report_options_check.isChecked() is True
+        dlg.pages["report"].report_options_check.setChecked(False)
         out = Settings()
         dlg.apply_to(out)
         assert out.report_show_options is False
@@ -1623,20 +1640,20 @@ def test_report_show_options_setting_roundtrip() -> None:
     print("PASS test_report_show_options_setting_roundtrip")
 
 
-def _open_and_prepare_completion(window: MainWindow):
-    """打开夹具并把除最后一个图层外的所有图层标记通过，返回 (rel, layer_id)。"""
-    ids = window._layer_ids_by_file
-    pending = [(rel, lid) for rel, lids in ids.items() for lid in lids]
-    last_rel, last_lid = pending[-1]
-    for rel, lid in pending[:-1]:
-        window.task.set_status(rel, lid, PASSED)
-    window._switch_file(last_rel)
-    _wait_for_file(window, last_rel)
-    index = window._layer_ids_by_file[last_rel].index(last_lid)
-    window._select_layer_internal(index)
-    window._refresh_all_panels()
-    assert window._all_reviewed() is False
-    return last_rel, last_lid
+def _open_and_prepare_completion(window: MainWindow) -> None:
+    """沿用真实翻页、选层入口，只有最后一页的最后一层待监制。"""
+    task = window.task
+    for index, record in enumerate(task.files):
+        if index:
+            window.next_psd()
+        assert _pump_until(lambda: task.current_file == record.relative_path)
+        layers = window.current_doc.layers
+        reviewed = layers[:-1] if index == len(task.files) - 1 else layers
+        for layer in reviewed:
+            task.set_status(record.relative_path, layer.id, PASSED)
+    window.layer_panel.list_widget.setCurrentRow(len(layers) - 1)
+    assert _pump_until(lambda: task.current_layer == layers[-1].id)
+    assert task.status_of(task.current_file, task.current_layer) == UNREVIEWED
 
 
 def test_completion_auto_report_once() -> None:
@@ -1666,46 +1683,85 @@ def test_completion_auto_report_once() -> None:
         _wait_for_task(window)
         _open_and_prepare_completion(window)
 
-        calls: list = []
+        def annotate(offset, comment):
+            with patch.object(
+                IssueDialog, "exec", return_value=IssueDialog.DialogCode.Accepted
+            ), patch.object(IssueDialog, "result_values", return_value=("漏字", comment)):
+                window.viewer.rect_drawn.emit(offset, offset, 40, 40)
+            assert window.task.status_of(window.task.current_file, window.task.current_layer) == FAILED
+            assert window.task.issues[-1].comment == comment
+
+        notes = []
+
+        def accept_options(dialog):
+            notes.append(dialog.note_label.text())
+            return ReportDialog.DialogCode.Accepted
+
+        # 记录实际选项框和生成请求，仅在生成 PDF 时模拟取消。
         with patch.object(
             QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
-        ) as info, patch.object(
-            window, "_generate_report",
-            side_effect=lambda completed=False: calls.append(completed),
-        ):
+        ) as info, patch.object(ReportDialog, "exec", accept_options), patch(
+            "mangaproof.ui.report_worker.generate_report", side_effect=ReportCancelled
+        ) as generate:
             # Enter（mark_pass）完成最后一个图层 → 直接进选项窗口，不再弹完成提示框
             window.mark_pass()
-            app.processEvents()
+            _wait_for_report(window)
             assert info.call_count == 0, "选项窗口接手告知，不应再弹提示框"
-            assert calls == [True], calls
+            assert len(notes) == generate.call_count == 1 and "已检查完成" in notes[0]
 
-            # 再按 Enter：不重复弹窗、不重复生成
+            # 再按 Enter：不重复弹窗、生成或标成未保存
+            assert window.save_task()
             window.mark_pass()
-            app.processEvents()
-            assert info.call_count == 0 and calls == [True]
+            _wait_for_report(window)
+            assert info.call_count == 0 and len(notes) == generate.call_count == 1
+            assert window.save_label.text().startswith("已保存")
 
             # 内容又变了（补问题）→ 复位，再完成时重新生成
-            window._commit_new_issue("漏字", "补一条", (10, 10, 40, 40))
+            window.statusBar().clearMessage()
+            annotate(10, "补一条")
+            assert "所有图层已检查" not in window.statusBar().currentMessage()
+            assert len(notes) == generate.call_count == 1 and info.call_count == 0
             window.mark_pass()
-            app.processEvents()
-            assert info.call_count == 0 and calls == [True, True]
+            _wait_for_report(window)
+            assert info.call_count == 0 and len(notes) == generate.call_count == 2
+            assert "已检查完成" in notes[1]
 
             # 关掉自动生成 → 没有任何窗口会告知完成，提示框回来、不生成
             window.settings.generate_pdf_on_complete = False
-            window._commit_new_issue("漏字", "再来一条", (20, 20, 40, 40))
+            annotate(20, "再来一条")
             window.mark_pass()
-            app.processEvents()
+            _wait_for_report(window)
             assert info.call_count == 1, info.call_count
-            assert calls == [True, True]
+            assert len(notes) == generate.call_count == 2
 
             # 恢复自动生成但关掉选项窗口 → 提示框告知 + 直接生成（不再弹窗）
             window.settings.generate_pdf_on_complete = True
             window.settings.report_show_options = False
-            window._commit_new_issue("漏字", "第三条", (30, 30, 40, 40))
+            annotate(30, "第三条")
             window.mark_pass()
-            app.processEvents()
+            _wait_for_report(window)
             assert info.call_count == 2, info.call_count
-            assert calls == [True, True, False]
+            assert len(notes) == 2 and generate.call_count == 3
+
+            # 不变的编辑不重新完成，改动或删除后下次 Enter 各完成一次。
+            panel = window.issue_panel
+            issue = window.task.issues[-1]
+            with patch.object(IssueDialog, "exec", return_value=IssueDialog.DialogCode.Accepted):
+                panel.edit_issue_requested.emit(issue.issue_id)
+                window.mark_pass()
+                _wait_for_report(window)
+                assert info.call_count == 2 and generate.call_count == 3
+                with patch.object(IssueDialog, "result_values", return_value=("漏字", "")):
+                    panel.edit_issue_requested.emit(issue.issue_id)
+                assert info.call_count == 2 and generate.call_count == 3
+                window.mark_pass()
+                _wait_for_report(window)
+                assert info.call_count == 3 and generate.call_count == 4
+            panel.delete_issue_requested.emit(issue.issue_id)
+            assert info.call_count == 3 and generate.call_count == 4
+            window.mark_pass()
+            _wait_for_report(window)
+            assert info.call_count == 4 and generate.call_count == 5
 
         _close_window(window)
         app.processEvents()
@@ -1715,10 +1771,11 @@ def test_completion_auto_report_once() -> None:
 
 def test_completion_paths_from_panel_and_fail() -> None:
     """完成监制的各条路径：面板「通过」按钮同样触发；「/」只提示不打断标注。"""
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
         window = MainWindow(SettingsManager(root / "settings.json"))
+        cleanup.callback(_close_window, window)
         window.resize(1200, 800)
         window.show()
         app.processEvents()
@@ -1734,9 +1791,10 @@ def test_completion_paths_from_panel_and_fail() -> None:
         def titles(mock) -> list:
             return [c.args[1] for c in mock.call_args_list if len(c.args) > 1]
 
-        calls: list = []
-        with patch.object(window, "_generate_report",
-                          side_effect=lambda completed=False: calls.append(completed)):
+        with (
+            patch("mangaproof.ui.report_worker.generate_report", side_effect=ReportCancelled) as generate,
+            patch.object(ReportDialog, "exec", return_value=ReportDialog.DialogCode.Rejected) as options,
+        ):
             # 1) 最后一个图层用「/」标记未通过 → 不弹完成提示（继续拖框批注），
             #    只给状态栏提示；随后 Enter 才完成
             _open_and_prepare_completion(window)
@@ -1748,25 +1806,197 @@ def test_completion_paths_from_panel_and_fail() -> None:
                 assert "监制完成" not in titles(info), "未通过时不应立即弹完成提示"
                 assert "所有图层已检查" in window.statusBar().currentMessage()
                 window.mark_pass()
-                app.processEvents()
+                _wait_for_report(window)
                 assert "监制完成" in titles(info), titles(info)
-                assert calls == [False], calls
+                assert generate.call_count == 1
+                # 完成后重复标记，既没有可跳转的图层，也不应再次生成返修单。
+                window.statusBar().clearMessage()
+                window.mark_fail()
+                assert window.issue_panel.hint_label.text() == ""
+                assert "所有图层已检查" not in window.statusBar().currentMessage()
+                window.mark_pass()
+                _wait_for_report(window)
+                assert window.issue_panel.hint_label.text() == ""
+                assert titles(info) == ["监制完成"] and generate.call_count == 1
 
             # 2) 面板「✓ 通过」按钮完成最后一个图层 → 同样触发完成 + 自动生成
-            window._on_status_change_requested(UNREVIEWED)   # 复位该图层
-            assert not window._all_reviewed()
             with patch.object(
                 QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
             ) as info2:
-                window._on_status_change_requested(PASSED)
-                app.processEvents()
-                assert "监制完成" in titles(info2), "面板通过按钮也应触发完成提示"
-                assert calls == [False, False], calls
-
-        _close_window(window)
-        app.processEvents()
+                panel = window.issue_panel
+                key = window.task.current_file, window.task.current_layer
+                panel.reset_btn.click()
+                assert window.task.status_of(*key) == UNREVIEWED
+                panel.pass_btn.click()
+                _wait_for_report(window)
+                assert window.task.status_of(*key) == PASSED
+                assert titles(info2) == ["监制完成"]
+                assert generate.call_count == 2
+                window.statusBar().clearMessage()
+                panel.fail_btn.click()
+                assert window.task.status_of(*key) == FAILED
+                assert panel.hint_label.text() == ""
+                assert "所有图层已检查" in window.statusBar().currentMessage()
+                assert info2.call_count == 1 and generate.call_count == 2
+                panel.pass_btn.click()
+                _wait_for_report(window)
+                assert window.task.status_of(*key) == PASSED
+                assert (window.task.current_file, window.task.current_layer) == key
+                panel.pass_btn.click()
+                _wait_for_report(window)
+                assert titles(info2) == ["监制完成", "监制完成"]
+                assert generate.call_count == 3 and not options.called
 
     print("PASS test_completion_paths_from_panel_and_fail")
+
+
+def test_completed_layer_rejudged_from_panel(tmp_path) -> None:
+    """完成后实际改判应重新告知一次。重复操作、取消和重开都不自动再试。"""
+    from mangaproof.psd.layer_model import LayerInfo
+    from tests.task_ui import StubDocument, open_stub
+
+    window = MainWindow(SettingsManager(tmp_path / "settings.json"))
+    layer = LayerInfo("1", "对白", (0, 0, 10, 10), True, "pixel")
+    with (
+        ExitStack() as cleanup,
+        patch.object(QMessageBox, "information") as info,
+        patch.object(ReportDialog, "exec", return_value=ReportDialog.DialogCode.Rejected) as options,
+        patch("mangaproof.ui.report_worker.generate_report", side_effect=ReportCancelled) as generate,
+    ):
+        cleanup.callback(_close_window, window)
+        window.show()
+        open_stub(window, StubDocument([layer]))
+        panel = window.issue_panel
+        panel.fail_btn.click()
+        options.assert_not_called()
+        window.mark_pass()
+        options.assert_called_once()
+        assert window.task.status_of("001.psd", layer.id) == FAILED
+        window.close_task()
+        open_stub(window, StubDocument([layer]))
+        panel.fail_btn.click()
+        window.mark_pass()
+        options.assert_called_once()
+        generate.assert_not_called()
+
+        # 重开已完成任务，面板将未通过改判为通过，重新生成一次。
+        options.return_value = ReportDialog.DialogCode.Accepted
+        panel.pass_btn.click()
+        _wait_for_report(window)
+        assert window.task.status_of("001.psd", layer.id) == PASSED
+        assert options.call_count == 2
+        generate.assert_called_once()
+        assert window.save_task()
+        panel.pass_btn.click()
+        window.mark_pass()
+        _wait_for_report(window)
+        assert window.save_label.text().startswith("已保存")
+        assert options.call_count == 2
+        generate.assert_called_once()
+        info.assert_not_called()
+
+
+def test_panel_issue_edits_preserve_status_focus_and_number() -> None:
+    """用真实对话框取值，检查空批注、取消、改判、删除及防抖写盘。"""
+
+    def accept_comment(dialog):
+        dialog.comment_edit.setPlainText("  补充说明  ")
+        return IssueDialog.DialogCode.Accepted
+
+    def clear_comment(dialog):
+        dialog.type_combo.setCurrentIndex(dialog.type_combo.findData("居中"))
+        dialog.comment_edit.setPlainText("   ")
+        return IssueDialog.DialogCode.Accepted
+
+    with tempfile.TemporaryDirectory() as tmp, patch.object(
+        QMessageBox, "information", return_value=QMessageBox.StandardButton.Ok
+    ):
+        psd = Path(tmp) / "001.psd"
+        shutil.copy2(DATA_DIR / psd.name, psd)
+        window = MainWindow(SettingsManager(Path(tmp) / "settings.json"))
+        window.settings.generate_pdf_on_complete = False
+        window.show()
+        try:
+            window.open_single(psd)
+            assert _pump_until(lambda: window.viewer.document is not None)
+            task, panel = window.task, window.issue_panel
+            key = task.current_file, task.current_layer
+            panel.custom_btn.setFocus()
+            with patch.object(IssueDialog, "exec", accept_comment):
+                panel.custom_btn.click()
+            assert window.focusWidget() is window.viewer
+            assert task.status_of(*key) == FAILED
+            (issue,) = task.issues_for(*key)
+            assert issue.comment == "补充说明" and issue.rect == (0, 0, 0, 0)
+            panel.pass_btn.setFocus()
+            panel.pass_btn.click()
+            assert (task.current_file, task.current_layer) == key
+            assert task.status_of(*key) == PASSED
+            assert window.focusWidget() is window.viewer
+            assert "补充说明" in panel.issue_list.item(0).text()
+            assert window.save_task()
+
+            panel.issue_list.setFocus()
+            with patch.object(IssueDialog, "exec", return_value=IssueDialog.DialogCode.Rejected) as dialog:
+                panel.edit_issue_requested.emit("deleted")
+                panel.delete_issue_requested.emit("deleted")
+                assert not dialog.called
+                panel.issue_list.itemDoubleClicked.emit(panel.issue_list.item(0))
+                assert dialog.call_count == 1
+            assert window.save_label.text().startswith("已保存")
+            assert task.issues_for(*key)[0].comment == "补充说明"
+            before = issue.to_dict()
+            with patch.object(persistence, "save_task", wraps=persistence.save_task) as save:
+                with patch.object(IssueDialog, "exec", clear_comment):
+                    panel.issue_list.itemDoubleClicked.emit(panel.issue_list.item(0))
+                assert window.focusWidget() is panel.issue_list
+                assert panel.issue_list.item(0).text() == "#1 居中"
+                assert window.save_label.text() == "未保存"
+                assert not save.called
+                assert _pump_until(lambda: window.save_label.text().startswith("已保存"))
+                assert save.call_count == 1
+            saved = persistence.load_task(window.progress_file_path())
+            assert saved.status_of(*key) == PASSED
+            assert saved.issues[0].to_dict() == {**before, "type": "居中", "comment": ""}
+
+            panel.issue_list.setCurrentRow(0)
+            panel.delete_btn.setFocus()
+            panel.delete_btn.click()
+            assert window.focusWidget() is panel.delete_btn
+            assert task.status_of(*key) == PASSED
+            assert panel.issue_list.count() == 0 and task.issues == []
+            assert window.save_label.text() == "未保存"
+            with patch.object(IssueDialog, "exec", accept_comment):
+                window.viewer.rect_drawn.emit(1, 2, 3, 4)
+            assert task.status_of(*key) == FAILED
+            panel.reset_btn.click()
+            assert task.status_of(*key) == UNREVIEWED
+            assert panel.issue_list.count() == 0 and task.issues == []
+            assert (task.current_file, task.current_layer) == key
+        finally:
+            _close_window(window)
+
+
+def _visible_issue_indexes(viewer, rects):
+    """适配所有候选矩形，检查四条边中点是否都显示问题红框。"""
+    bounds = (
+        min(x for x, y, w, h in rects), min(y for x, y, w, h in rects),
+        max(x + w for x, y, w, h in rects), max(y + h for x, y, w, h in rects),
+    )
+    viewer.recenter_on_rect(bounds, 0.8)
+    image = viewer.grab().toImage()
+    scale = image.devicePixelRatio()
+
+    def red(x, y):
+        sx, sy = viewer.camera.world_to_screen(x, y, viewer.width(), viewer.height())
+        return image.pixelColor(round(sx * scale), round(sy * scale)) == QColor(COLOR_FAIL)
+
+    visible = set()
+    for index, (x, y, w, h) in enumerate(rects):
+        cx, cy = x + w / 2, y + h / 2
+        if red(x, cy) and red(x + w, cy) and red(cx, y) and red(cx, y + h):
+            visible.add(index)
+    return visible
 
 
 def test_issue_scope_setting_and_viewer() -> None:
@@ -1778,21 +2008,23 @@ def test_issue_scope_setting_and_viewer() -> None:
     s = Settings()
     assert s.issue_scope == DEFAULT_ISSUE_SCOPE == "page"
     dlg = SettingsDialog(s)
-    assert dlg.issue_scope_combo.currentData() == "page"
-    lidx = dlg.issue_scope_combo.findData("layer")
+    display = dlg.pages["display"]
+    assert display.issue_scope_combo.currentData() == "page"
+    lidx = display.issue_scope_combo.findData("layer")
     assert lidx >= 0
-    dlg.issue_scope_combo.setCurrentIndex(lidx)
+    display.issue_scope_combo.setCurrentIndex(lidx)
     dlg.apply_to(s)
     assert s.issue_scope == "layer"
-    dlg._reset_defaults()
+    dlg.reset_btn.click()
     dlg.apply_to(s)
     assert s.issue_scope == DEFAULT_ISSUE_SCOPE
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
         sm = SettingsManager(root / "settings.json")
         window = MainWindow(sm)
+        cleanup.callback(_close_window, window)
         window.resize(1200, 800)
         window.show()
         app.processEvents()
@@ -1802,47 +2034,33 @@ def test_issue_scope_setting_and_viewer() -> None:
             window.open_folder(folder)
         _wait_for_task(window)
 
-        # 在 001.psd 的 0/1/2 三个图层各放一个问题（跨图层）
-        ids = window._layer_ids_by_file["001.psd"]
-        for index in (0, 1, 2):
-            window.task.add_issue("001.psd", ids[index], f"layer_{index}",
-                                  "漏字", "", (10, 10, 40, 40))
-        window._select_layer_internal(1)
-        window._refresh_all_panels()
-        window._refresh_viewer_issues()
-        assert len(window.viewer._issues) == 3, "默认应显示当前页全部问题"
+        # 分开画三个框，让同一页内的图层过滤能从画布像素直接区分。
+        rects = [(10 + 60 * i, 10, 40, 40) for i in range(3)]
+        for index, rect in enumerate(rects):
+            layer = window.current_doc.layers[index]
+            window.task.add_issue("001.psd", layer.id, layer.name, "漏字", "", rect)
+        _select_layer(window, 1)
+        assert _visible_issue_indexes(window.viewer, rects) == {0, 1, 2}
+        _select_layer(window, 2)
+        assert _visible_issue_indexes(window.viewer, rects) == {0, 1, 2}
 
-        # 翻到别的图层（同页）：整页范围下红框集合不变
-        window._select_layer_internal(2)
-        window._refresh_viewer_issues()
-        assert len(window.viewer._issues) == 3
+        save_settings(window, lambda d: choose(d.pages["display"].issue_scope_combo, "layer"))
+        assert SettingsManager(sm.path).settings.issue_scope == "layer"
+        assert _visible_issue_indexes(window.viewer, rects) == {2}
+        _select_layer(window, 0)
+        assert _visible_issue_indexes(window.viewer, rects) == {0}
 
-        # 切换为「仅当前图层」：只显示当前图层的问题，切图层后随之变化
-        window.settings.issue_scope = "layer"
-        window._refresh_viewer_issues()
-        assert [i.layer_id for i in window.viewer._issues] == [ids[2]]
-        window._select_layer_internal(0)
-        window._refresh_viewer_issues()
-        assert [i.layer_id for i in window.viewer._issues] == [ids[0]]
+        save_settings(window, lambda d: choose(d.pages["display"].issue_scope_combo, "page"))
+        assert _visible_issue_indexes(window.viewer, rects) == {0, 1, 2}
 
-        # 切回整页范围：恢复显示全部
-        window.settings.issue_scope = "page"
-        window._refresh_viewer_issues()
-        assert len(window.viewer._issues) == 3
-
-        # 翻到没有问题的问题页 → 空；范围设置不影响问题数据
-        window._switch_file("003.psd")
+        # 翻到没有问题的页面，上一页的红框全部消失，问题数据保留。
+        window.file_panel.set_current_row(2)
         _wait_for_file(window, "003.psd")
         app.processEvents()
-        assert window.viewer._issues == []
+        assert _visible_issue_indexes(window.viewer, rects) == set()
         assert len(window.task.issues) == 3
 
-        # 设置持久化（保存后重新读取）
-        sm.save()
-        assert SettingsManager(root / "settings.json").settings.issue_scope == "page"
-
-        _close_window(window)
-        app.processEvents()
+        assert SettingsManager(sm.path).settings.issue_scope == "page"
 
     print("PASS test_issue_scope_setting_and_viewer")
 
@@ -1871,11 +2089,12 @@ def _send_wheel(
 def test_wheel_modes() -> None:
     """滚轮交互：裸滚轮默认上下平移/可设置切换为缩放；Ctrl=缩放；
     Alt=左右平移；触控板双指滚（pixelDelta）恒为双轴平移。"""
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
         sm = SettingsManager(root / "settings.json")
         window = MainWindow(sm)
+        cleanup.callback(_close_window, window)
         window.resize(1200, 800)
         window.show()
         app.processEvents()
@@ -1889,7 +2108,7 @@ def test_wheel_modes() -> None:
 
         viewer = window.viewer
         cam = viewer.camera
-        assert viewer._doc is not None
+        assert viewer.document is window.current_doc is not None
 
         cx0, cy0, zoom0 = cam.center_x, cam.center_y, cam.zoom
 
@@ -1932,8 +2151,6 @@ def test_wheel_modes() -> None:
         assert cam.zoom == zoom5
         assert cam.center_x == cx5 and cam.center_y > cy5
 
-        _close_window(window)
-
     print("PASS test_wheel_modes")
 
 
@@ -1970,20 +2187,21 @@ def test_layer_outline_geometry_and_setting() -> None:
     s = Settings()
     assert s.show_layer_outline is DEFAULT_SHOW_LAYER_OUTLINE is True
     dlg = SettingsDialog(s)
-    assert dlg.layer_outline_check.isChecked() is True
-    dlg.layer_outline_check.setChecked(False)
+    assert dlg.pages["display"].layer_outline_check.isChecked() is True
+    dlg.pages["display"].layer_outline_check.setChecked(False)
     dlg.apply_to(s)
     assert s.show_layer_outline is False
-    dlg._reset_defaults()
+    dlg.reset_btn.click()
     dlg.apply_to(s)
     assert s.show_layer_outline is DEFAULT_SHOW_LAYER_OUTLINE
 
     # 3) 端到端：真实窗口 → 虚线框随图层/设置更新
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
         sm = SettingsManager(root / "settings.json")
         window = MainWindow(sm)
+        cleanup.callback(_close_window, window)
         window.resize(1200, 800)
         window.show()
         app.processEvents()
@@ -2002,7 +2220,7 @@ def test_layer_outline_geometry_and_setting() -> None:
             if (vb := layer_visual_bounds(info)) and vb[0] > 0 and vb[1] > 0
         )
         info = doc.layers[index]
-        window._select_layer_internal(index)
+        _select_layer(window, index)
         app.processEvents()
 
         expected = layer_visual_bounds(info)
@@ -2023,28 +2241,20 @@ def test_layer_outline_geometry_and_setting() -> None:
         assert drawn.height() <= canvas.height() + 1
 
         # 关闭开关：立即不再绘制（定位行为不受影响）
-        window.settings.show_layer_outline = False
-        window._refresh_viewer_outline()
+        save_settings(window, lambda d: d.pages["display"].layer_outline_check.setChecked(False))
+        assert SettingsManager(sm.path).settings.show_layer_outline is False
         assert window.viewer.layer_outline is None
         assert window.viewer.camera.zoom > 0
         # 切图层仍保持关闭
-        window._select_layer_internal((index + 1) % len(doc.layers))
+        _select_layer(window, (index + 1) % len(doc.layers))
         assert window.viewer.layer_outline is None
 
         # 重新打开：当前图层虚线框恢复
-        window.settings.show_layer_outline = True
-        window._refresh_viewer_outline()
-        current = doc.layers[window._current_index]
+        save_settings(window, lambda d: d.pages["display"].layer_outline_check.setChecked(True))
+        current = doc.layers[window.position.index]
         assert window.viewer.layer_outline == layer_visual_bounds(current)
 
-        # 设置持久化
-        sm.save()
-        assert (
-            SettingsManager(root / "settings.json").settings.show_layer_outline is True
-        )
-
-        _close_window(window)
-        app.processEvents()
+        assert SettingsManager(sm.path).settings.show_layer_outline is True
 
     print("PASS test_layer_outline_geometry_and_setting")
 
@@ -2064,7 +2274,6 @@ def test_layer_outline_paint_path() -> None:
         """仅够 Viewer 绘制用：纯灰 merged 画布，无 bg。"""
 
         def __init__(self, w: int, h: int):
-            self._w, self._h = w, h
             self._arr = np.full((h, w, 4), 128, dtype=np.uint8)
 
         def merged_np(self):
@@ -2128,6 +2337,7 @@ def test_settings_dialog_sidebar_layout() -> None:
 
     # 带首次使用引导条（最挤的形态）压到最小尺寸
     dlg = SettingsDialog(Settings(), None, intro="首次使用：左侧是分类。")
+    display = dlg.pages["display"]
     dlg.resize(640, 440)
     dlg.show()
     app.processEvents()
@@ -2135,16 +2345,16 @@ def test_settings_dialog_sidebar_layout() -> None:
     # 1) 结构：五个分类各有自己的滚动区，控件在对应页里，底部按钮不在任何滚动区
     assert dlg.nav_list.count() == 5
     assert dlg.stack.count() == 5
-    for key, page in dlg.page_widgets.items():
-        scroll = dlg.page_scrolls[key]
+    for key, page in dlg.pages.items():
+        scroll = page.scroll
         assert page.isAncestorOf(scroll), key
         assert scroll.widget() is not None, key
         assert not scroll.isAncestorOf(dlg.button_box), key
-    assert dlg.page_scrolls["display"].widget().isAncestorOf(dlg.ratio_combo)
-    assert dlg.page_scrolls["display"].widget().isAncestorOf(dlg.layer_outline_check)
-    assert dlg.page_scrolls["task"].widget().isAncestorOf(dlg.memory_policy_combo)
-    assert dlg.page_scrolls["report"].widget().isAncestorOf(dlg.report_options_check)
-    assert dlg.page_scrolls["shortcut"].widget().isAncestorOf(dlg.kb_button)
+    assert display.scroll.widget().isAncestorOf(display.ratio_combo)
+    assert display.scroll.widget().isAncestorOf(display.layer_outline_check)
+    assert dlg.pages["task"].scroll.widget().isAncestorOf(dlg.pages["task"].memory_policy_combo)
+    assert dlg.pages["report"].scroll.widget().isAncestorOf(dlg.pages["report"].report_options_check)
+    assert dlg.shortcuts.scroll.widget().isAncestorOf(dlg.shortcuts.kb_button)
 
     # 2) 小屏可用：最小尺寸下按钮完整可见
     assert dlg.minimumSizeHint().height() < 480, dlg.minimumSizeHint()
@@ -2154,18 +2364,18 @@ def test_settings_dialog_sidebar_layout() -> None:
     dlg.setMinimumSize(0, 0)
     dlg.resize(640, 300)
     app.processEvents()
-    vbar = dlg.page_scrolls["display"].verticalScrollBar()
+    vbar = display.scroll.verticalScrollBar()
     assert vbar.maximum() > 0, "内容高于视口时分类页内应有滚动条"
     assert dlg.button_box.geometry().bottom() <= dlg.height() + 1
     vbar.setValue(vbar.maximum())
     app.processEvents()
-    vp = dlg.page_scrolls["display"].viewport()
+    vp = display.scroll.viewport()
     # 滚到底时「本页最后一行」必须完整落在视口内。取最后一行而不是写死某个
     # 控件：设置项会随需求增加（2026-10-21 就在蓝框开关下面加了线宽下拉），
     # 写死控件的话每加一行这条用例都要返工。
     display_rows = [
-        dlg.page_rows["display"].itemAt(i).widget()
-        for i in range(dlg.page_rows["display"].count())
+        display.rows.itemAt(i).widget()
+        for i in range(display.rows.count())
     ]
     last_row = [w for w in display_rows if w is not None][-1]
     assert 0 <= last_row.mapTo(vp, QPoint(0, 0)).y() < vp.height()
@@ -2179,8 +2389,8 @@ def test_settings_dialog_sidebar_layout() -> None:
             Qt.ScrollPhase.NoScrollPhase, False,
         )
 
-    assert isinstance(dlg.ratio_combo, NoWheelComboBox)
-    combo = dlg.issue_scope_combo
+    assert isinstance(display.ratio_combo, NoWheelComboBox)
+    combo = display.issue_scope_combo
     for focused in (False, True):
         if focused:
             combo.setFocus()
@@ -2284,6 +2494,17 @@ def test_no_wheel_combo_app_wide() -> None:
     print("PASS test_no_wheel_combo_app_wide")
 
 
+def _watch_shortcuts(window):
+    """记录主窗口注册的 Qt 键序列和实际发出的触发、歧义信号。"""
+    keys, fired = [], []
+    for shortcut in window.findChildren(QShortcut, options=Qt.FindChildOption.FindDirectChildrenOnly):
+        key = shortcut.key().toString()
+        keys.append(key)
+        shortcut.activated.connect(lambda k=key: fired.append(k))
+        shortcut.activatedAmbiguously.connect(lambda k=key: fired.append(f"{k}(歧义)"))
+    return keys, fired
+
+
 def test_all_default_shortcuts_fire() -> None:
     """快捷键全量体检：默认键位全部真的绑上、互不冲突、按下就对得上动作。
 
@@ -2291,10 +2512,7 @@ def test_all_default_shortcuts_fire() -> None:
     两个都不触发（用户按 R 完全没反应）；②工具栏上印着 Ctrl+O /
     Ctrl+Shift+O / Ctrl+R 的按钮其实只写了文本、没绑快捷键。
     """
-    from collections import defaultdict
-
-    from PySide6.QtGui import QKeySequence
-    from PySide6.QtTest import QTest
+    from collections import Counter
 
     from mangaproof.config.issue_schemes import OFFICIAL_SCHEMES
     from mangaproof.config.settings import (
@@ -2309,10 +2527,11 @@ def test_all_default_shortcuts_fire() -> None:
         assert shortcut_conflicts(DEFAULT_KEYBINDINGS, types) == {}
     assert reserved_core_shortcuts(DEFAULT_KEYBINDINGS) == {}
 
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
         window = MainWindow(SettingsManager(root / "settings.json"))
+        cleanup.callback(_close_window, window)
         window.resize(1200, 800)
         window.show()
         app.processEvents()
@@ -2325,31 +2544,24 @@ def test_all_default_shortcuts_fire() -> None:
         app.processEvents()
 
         # 2) 结构：每个默认键位都必须绑上，且没有重复序列
-        groups: dict = defaultdict(list)
-        for sc in window._shortcuts:
-            groups[sc.key().toString()].append(sc)
-        duplicates = {k: len(v) for k, v in groups.items() if len(v) > 1}
+        keys, fired = _watch_shortcuts(window)
+        duplicates = {key: n for key, n in Counter(keys).items() if n > 1}
         assert duplicates == {}, f"存在同键多绑（Qt 会判歧义）: {duplicates}"
 
         expected = set(DEFAULT_KEYBINDINGS.values()) | {
-            t["key"] for t in window._active_scheme_types() if t["key"]
+            t["key"] for t in OFFICIAL_SCHEMES[window.settings.issue_scheme] if t["key"]
         }
-        missing = expected - set(groups)
+        missing = expected - set(keys)
         assert missing == set(), f"这些默认快捷键没有绑定：{sorted(missing)}"
         # 按钮上印出来的快捷键必须真的可用（不能只印不绑）
         for action in ("open_psd", "open_folder", "generate_report", "save_task"):
             seq = DEFAULT_KEYBINDINGS[action]
-            assert seq in groups, f"按钮标注了 {seq}（{action}）却没有绑定"
+            assert seq in keys, f"按钮标注了 {seq}（{action}）却没有绑定"
 
         # 3) 逐个真按：只有对应序列触发 activated，绝不出现歧义
-        fired: list = []
-        for sc in window._shortcuts:
-            seq = sc.key().toString()
-            sc.activated.connect(lambda s=seq: fired.append(s))
-            sc.activatedAmbiguously.connect(lambda s=seq: fired.append(f"{s}(歧义)"))
         opened: list = []
         with patch.object(mw.IssueDialog, "exec", lambda self: 0), \
-             patch.object(mw.ReportDialog, "exec", lambda self: 0), \
+             patch.object(ReportDialog, "exec", lambda self: 0), \
              patch.object(
                  picker, "pick_psd_file",
                  lambda *a, **k: (opened.append("psd"), "")[1],
@@ -2362,7 +2574,7 @@ def test_all_default_shortcuts_fire() -> None:
             # 因此留到最后单独按
             close_seq = DEFAULT_KEYBINDINGS["close_task"]
             # 先测不触发异步切换的键，导航键最后单独测
-            order = [s for s in groups if s not in ("Up", "Down", close_seq)]
+            order = [s for s in keys if s not in ("Up", "Down", close_seq)]
             for seq in order:
                 fired.clear()
                 combo = QKeySequence(seq)[0]
@@ -2373,16 +2585,18 @@ def test_all_default_shortcuts_fire() -> None:
                 # （窗口失去激活态 → WindowShortcut 不触发），表现为"按键没反应"。
                 _wait_layer_settled(window)
                 assert fired == [seq], f"{seq} 应恰好触发自身，实际 {fired}"
-            window._compare.interrupt()
+            assert sorted(opened) == ["folder", "psd"]
+            window.cancel_operation()
+            assert not window.action_compare.isChecked()
             # 导航键：Up/Down 切换 PSD（异步），逐个等待落定
-            for seq in ("Down", "Up"):
+            for seq, target in (("Down", "002.psd"), ("Up", "001.psd")):
                 fired.clear()
                 combo = QKeySequence(seq)[0]
                 QTest.keyClick(window, combo.key(), combo.keyboardModifiers())
                 app.processEvents()
                 assert fired == [seq], f"{seq} 应恰好触发自身，实际 {fired}"
-                _wait_for_file(window, window._current_file)
-            window._compare.interrupt()
+                _wait_for_file(window, target)
+            assert not window.action_compare.isChecked()
             # 关闭任务的快捷键：真的关闭且回到未打开状态
             fired.clear()
             combo = QKeySequence(close_seq)[0]
@@ -2391,16 +2605,11 @@ def test_all_default_shortcuts_fire() -> None:
             assert fired == [close_seq], f"{close_seq} 应恰好触发自身，实际 {fired}"
             assert window.task is None, f"{close_seq}（关闭当前任务）应卸载当前任务"
 
-        _close_window(window)
-        app.processEvents()
-
     print("PASS test_all_default_shortcuts_fire")
 
 
 def test_shortcut_conflict_detection_and_reserved_keys() -> None:
     """快捷键冲突检测（配置期 + 运行期）与核心快捷键保留键 1~6。"""
-    from PySide6.QtGui import QKeySequence
-    from PySide6.QtTest import QTest
 
     from mangaproof.config.settings import (
         DEFAULT_KEYBINDINGS,
@@ -2434,7 +2643,7 @@ def test_shortcut_conflict_detection_and_reserved_keys() -> None:
     app.processEvents()
     assert kb_dlg.conflicts() == {}
     assert kb_dlg.conflict_label.isVisible() is False
-    kb_dlg._core_edits["next_psd"].setKeySequence(QKeySequence("F9"))
+    binding_editor(kb_dlg, "下一个 PSD").setKeySequence(QKeySequence("F9"))
     app.processEvents()
     assert list(kb_dlg.conflicts()) == ["F9"]
     assert kb_dlg.conflict_label.isVisible() is True
@@ -2445,13 +2654,13 @@ def test_shortcut_conflict_detection_and_reserved_keys() -> None:
         kb_dlg.accept()
         assert warn.called, "与问题类型冲突时应弹窗拦截"
     assert kb_dlg.result() != KeybindingsDialog.DialogCode.Accepted
-    kb_dlg._core_edits["next_psd"].setKeySequence(
+    binding_editor(kb_dlg, "下一个 PSD").setKeySequence(
         QKeySequence(DEFAULT_KEYBINDINGS["next_psd"])
     )
     app.processEvents()
     assert kb_dlg.conflicts() == {}
 
-    kb_dlg._core_edits["next_psd"].setKeySequence(QKeySequence("1"))
+    binding_editor(kb_dlg, "下一个 PSD").setKeySequence(QKeySequence("1"))
     app.processEvents()
     assert kb_dlg.reserved() == {"1": ["下一个 PSD"]}
     assert kb_dlg.conflict_label.isVisible() is True
@@ -2461,20 +2670,21 @@ def test_shortcut_conflict_detection_and_reserved_keys() -> None:
         kb_dlg.accept()
         assert warn2.called, "占用官方保留键 1~6 时应弹窗拦截"
     assert kb_dlg.result() != KeybindingsDialog.DialogCode.Accepted
-    kb_dlg._core_edits["next_psd"].setKeySequence(
+    binding_editor(kb_dlg, "下一个 PSD").setKeySequence(
         QKeySequence(DEFAULT_KEYBINDINGS["next_psd"])
     )
     app.processEvents()
     kb_dlg.accept()
     assert kb_dlg.result() == KeybindingsDialog.DialogCode.Accepted
-    kb_dlg._reset_defaults()
+    kb_dlg.reset_btn.click()
     assert kb_dlg.conflicts() == {} and kb_dlg.reserved() == {}
 
     # 3) 运行期：方案类型键位与核心快捷键冲突 → 歧义并明确提示
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
         window = MainWindow(SettingsManager(root / "settings.json"))
+        cleanup.callback(_close_window, window)
         window.show()
         app.processEvents()
         with patch.object(
@@ -2489,23 +2699,22 @@ def test_shortcut_conflict_detection_and_reserved_keys() -> None:
             "冲突方案",
             [{"name": "测试类型", "key": "R"}, {"name": "其它", "key": ""}],
         )
-        window.settings.issue_scheme = "冲突方案"
-        window.settings.keybindings["redraw_mode"] = "R"
-        window._rebuild_shortcuts()
+        # 正常加载会回退到官方方案。模拟方案解析器错误放行冲突配置，
+        # 在关闭设置页时热加载，验证 Qt 运行时仍能识别歧义并提示两个动作。
+        with patch.object(window.scheme_store, "resolve_active", return_value="冲突方案"), patch.object(
+            mw.SettingsDialog, "exec", return_value=mw.SettingsDialog.DialogCode.Rejected
+        ):
+            window.open_settings_dialog()
+        assert window.settings.issue_scheme == "冲突方案"
+        window.statusBar().clearMessage()
         app.processEvents()
-        fired: list = []
-        for sc in window._shortcuts:
-            seq = sc.key().toString()
-            sc.activated.connect(lambda s=seq: fired.append(s))
-            sc.activatedAmbiguously.connect(lambda s=seq: fired.append(f"{s}(歧义)"))
+        _, fired = _watch_shortcuts(window)
         QTest.keyClick(window, Qt.Key.Key_R)
         app.processEvents()
-        assert "R(歧义)" in fired, fired
-        assert "R" not in [f for f in fired if f != "R(歧义)"], "冲突键不应触发动作"
+        assert fired == ["R(歧义)"], "冲突键只应发出歧义信号"
+        assert not window.viewer.any_issue_mode()
         msg = window.statusBar().currentMessage()
         assert "红框模式" in msg and "测试类型" in msg, msg
-        _close_window(window)
-        app.processEvents()
 
     print("PASS test_shortcut_conflict_detection_and_reserved_keys")
 
@@ -2556,7 +2765,6 @@ def test_legacy_settings_cleanup_and_core_key_sanitize() -> None:
 
 def test_shortcut_actions_take_effect() -> None:
     """按下的快捷键要真的产生对应动作（不只是"触发了信号"）。"""
-    from PySide6.QtTest import QTest
 
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -2578,7 +2786,7 @@ def test_shortcut_actions_take_effect() -> None:
             mw.IssueDialog, "exec",
             lambda self: (calls.append(("issue", self.type_combo.currentText())), 0)[1],
         ), patch.object(
-            mw.ReportDialog, "exec",
+            ReportDialog, "exec",
             lambda self: (calls.append(("report", self.hide_clean_files())), 0)[1],
         ), patch.object(
             picker, "pick_psd_file",
@@ -2631,7 +2839,7 @@ def test_shortcut_actions_take_effect() -> None:
             assert [c[0] for c in calls] == ["report"], calls
 
         # Ctrl+S：保存任务（写入进度文件 + 状态栏「已保存」）
-        window._mark_dirty()
+        window.mark_fail()
         assert window.save_label.text() == "未保存"
         QTest.keyClick(window, Qt.Key.Key_S, Qt.KeyboardModifier.ControlModifier)
         app.processEvents()
@@ -2645,17 +2853,16 @@ def test_shortcut_actions_take_effect() -> None:
     print("PASS test_shortcut_actions_take_effect")
 
 
-def _press_issue_shortcut(window: MainWindow, type_name: str) -> None:
-    """按某问题类型「当前绑定」的快捷键。
-
-    键位来自当前方案，不写死；按的是主窗口当前方案里的类型。
-    """
-    from PySide6.QtGui import QKeySequence
-    from PySide6.QtTest import QTest
-
-    key = window._issue_key_map().get(type_name, "")
+def _issue_key(window, type_name):
+    types = window.scheme_store.types_for(window.settings.issue_scheme)
+    key = next((item["key"] for item in types if item["name"] == type_name), "")
     assert key, f"问题类型「{type_name}」没有绑定快捷键"
-    QTest.keyClick(window, QKeySequence(key)[0].key())
+    return key
+
+
+def _press_issue_shortcut(window: MainWindow, type_name: str) -> None:
+    """按当前方案为该问题类型分配的快捷键。"""
+    QTest.keySequence(window, QKeySequence(_issue_key(window, type_name)))
     app.processEvents()
 
 
@@ -2683,7 +2890,6 @@ def test_one_shot_annotation_and_continuous_toggle() -> None:
     覆盖：红框模式（R / 按钮）与问题类型快捷键两条路径；按钮勾选状态可见；
     开关持久化到 settings.json。
     """
-    from PySide6.QtTest import QTest
 
     from mangaproof.config.settings import (
         DEFAULT_CONTINUOUS_ANNOTATION,
@@ -2834,7 +3040,6 @@ def test_auto_box_current_layer() -> None:
     覆盖几何计算（含视觉边界为空的 Layer Bounds 回退）、按钮可用状态、
     快捷键 A、以及红框模式 / 问题类型两条路径 + 连续标注语义。
     """
-    from PySide6.QtTest import QTest
 
     from mangaproof.camera.centering import (
         AUTO_BOX_MARGIN,
@@ -2909,7 +3114,7 @@ def test_auto_box_current_layer() -> None:
             QTest.keyClick(window, Qt.Key.Key_R)
             app.processEvents()
             assert window.issue_panel.auto_box_btn.isEnabled() is True
-            info = window.current_doc.layers[window._current_index]
+            info = window.current_doc.layers[window.position.index]
             expect = auto_box_rect(info)
             window.issue_panel.auto_box_btn.click()
             app.processEvents()
@@ -2923,7 +3128,7 @@ def test_auto_box_current_layer() -> None:
             _press_issue_shortcut(window, "居中")
             assert window.viewer.pending_type == "居中"
             assert window.issue_panel.auto_box_btn.isEnabled() is True
-            info = window.current_doc.layers[window._current_index]
+            info = window.current_doc.layers[window.position.index]
             expect = auto_box_rect(info)
             QTest.keyClick(window, Qt.Key.Key_A)          # 快捷键路径
             app.processEvents()
@@ -2957,9 +3162,6 @@ def test_auto_box_type_picker_dialog() -> None:
 
     手动拖框触发的对话框保持原逻辑（自己点开下拉栏选择）。
     """
-    from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QDialog
-
     from mangaproof.ui.dialogs import IssueDialog
 
     types = ["居中错误", "字体选择错误", "漏字", "气泡处理错误", "其他"]
@@ -3018,10 +3220,11 @@ def test_auto_box_type_picker_dialog() -> None:
     dlg4.close()
 
     # 4) 端到端：自动框选走 auto_pick，手动拖框不走
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
         window = MainWindow(SettingsManager(root / "settings.json"))
+        cleanup.callback(_close_window, window)
         window.resize(1200, 800)
         window.show()
         app.processEvents()
@@ -3036,33 +3239,30 @@ def test_auto_box_type_picker_dialog() -> None:
         seen: dict = {}
 
         def fake_exec(self):
-            seen["auto_pick"] = self._auto_pick
             self.show()
             app.processEvents()
             app.processEvents()          # 让 singleShot(0) 的展开动作执行
             seen["popup"] = self.type_combo.view().isVisible()
             if seen["popup"]:
                 # 按下当前方案「居中」绑定的快捷键（键位来自方案，不写死）
-                from PySide6.QtGui import QKeySequence
-                seq = QKeySequence(window._issue_key_map()["居中"])
+                seq = QKeySequence(_issue_key(window, "居中"))
                 QTest.keyClick(self.type_combo.view(), seq[0].key())
                 app.processEvents()
             seen["type"] = self.type_combo.currentData()
             seen["focus_comment"] = self.focusWidget() is self.comment_edit
-            self.close()
-            return QDialog.DialogCode.Accepted
+            self.accept()
+            window.activateWindow()
+            app.processEvents()
+            return self.result()
 
-        with patch.object(mw.IssueDialog, "exec", fake_exec), patch.object(
-            mw.IssueDialog, "result_values",
-            lambda self: (self.type_combo.currentData(), ""),
-        ):
+        with patch.object(mw.IssueDialog, "exec", fake_exec):
             # 红框模式 + 自动框选 → 展开下拉 + 快捷键选类型
             QTest.keyClick(window, Qt.Key.Key_R)
             app.processEvents()
             QTest.keyClick(window, Qt.Key.Key_A)
             app.processEvents()
             assert seen == {
-                "auto_pick": True, "popup": True,
+                "popup": True,
                 "type": "居中", "focus_comment": True,
             }, seen
             assert window.task.issues[-1].type == "居中"
@@ -3073,7 +3273,7 @@ def test_auto_box_type_picker_dialog() -> None:
             QTest.keyClick(window, Qt.Key.Key_A)
             app.processEvents()
             assert seen == {
-                "auto_pick": True, "popup": False,
+                "popup": False,
                 "type": "居中", "focus_comment": True,
             }, seen
             assert window.task.issues[-1].type == "居中"
@@ -3082,22 +3282,21 @@ def test_auto_box_type_picker_dialog() -> None:
             seen.clear()
             QTest.keyClick(window, Qt.Key.Key_R)
             app.processEvents()
-            window._on_rect_drawn(10, 10, 60, 60)
+            assert window.viewer.redraw_mode
+            _drag_rect(window.viewer, 10, 10, 70, 70)
             app.processEvents()
+            assert len(window.task.issues) == 3
+            assert window.task.issues[-1].rect == pytest.approx((10, 10, 60, 60))
             assert seen == {
-                "auto_pick": False, "popup": False,
+                "popup": False,
                 "type": "居中", "focus_comment": False,
             }, seen
-
-        _close_window(window)
-        app.processEvents()
 
     print("PASS test_auto_box_type_picker_dialog")
 
 
 def test_issue_dialog_enter_submits_shift_enter_newline() -> None:
     """批注框：Enter 等同「确定」，Shift+Enter 才换行（键盘流快速标注）。"""
-    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QDialog
 
     from mangaproof.ui.dialogs import IssueDialog
@@ -3193,7 +3392,6 @@ def test_issue_dialog_enter_submits_shift_enter_newline() -> None:
 
 def test_issue_type_picker_shows_keys() -> None:
     """问题类型下拉来自当前方案：显示「快捷键 类型名」、取值纯类型名；旧类型编辑兼容。"""
-    from PySide6.QtTest import QTest
 
     from mangaproof.config.issue_schemes import OFFICIAL_SCHEMES
     from mangaproof.config.settings import DEFAULT_KEYBINDINGS, shortcut_conflicts
@@ -3239,10 +3437,11 @@ def test_issue_type_picker_shows_keys() -> None:
     old_dlg.close()
 
     # 4) 端到端：默认方案下新增问题入库为纯类型名
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         root = Path(tmp)
         folder = _copy_fixtures(root / "chapter01")
         window = MainWindow(SettingsManager(root / "settings.json"))
+        cleanup.callback(_close_window, window)
         window.show()
         app.processEvents()
         with patch.object(
@@ -3253,9 +3452,9 @@ def test_issue_type_picker_shows_keys() -> None:
         window.activateWindow()
         app.processEvents()
         assert window.settings.issue_scheme == "常见问题"
-        assert window._issue_type_names() == names
 
         def fake_exec(self):
+            offered.extend(self.type_combo.itemData(i) for i in range(self.type_combo.count()))
             self.show()
             app.processEvents()
             app.processEvents()
@@ -3266,14 +3465,14 @@ def test_issue_type_picker_shows_keys() -> None:
             self.close()
             return self.result()
 
+        offered = []
         with patch.object(mw.IssueDialog, "exec", fake_exec):
             QTest.keyClick(window, Qt.Key.Key_R)
             app.processEvents()
-            window._on_rect_drawn(10, 10, 60, 60)
+            _drag_rect(window.viewer, 10, 10, 70, 70)
             app.processEvents()
+        assert offered == names
         assert window.task.issues[-1].type == "字体", window.task.issues[-1].type
-        _close_window(window)
-        app.processEvents()
 
     print("PASS test_issue_type_picker_shows_keys")
 
@@ -3323,9 +3522,9 @@ def test_hidden_layers_ignored_in_gui() -> None:
         app.processEvents()
 
         rel = "hidden_layers.psd"
-        names = window._layer_names_by_file[rel]
+        names = [info.name for info in window.current_doc.layers]
         assert names == ["bg", "top_visible", "in_visible_group"], names
-        assert len(window._layer_ids_by_file[rel]) == 3
+        assert len(window.current_doc.layers) == 3
 
         # 图层列表只有可见图层
         assert window.layer_panel.list_widget.count() == 3
@@ -3334,7 +3533,7 @@ def test_hidden_layers_ignored_in_gui() -> None:
         assert all("hidden" not in text for text in listed), listed
 
         # 统计只按可见图层算（total 不会把隐藏层算进去）
-        counts = window.task.count_all(window._layer_ids_by_file)
+        counts = window.task.count_all({rel: [info.id for info in window.current_doc.layers]})
         assert counts["total"] == 3, counts
         assert "3" in window.stats_panel.total_cells["layers"].text()
 
@@ -3398,7 +3597,7 @@ def test_hidden_bg_kept_in_gui() -> None:
         app.processEvents()
 
         rel = "hidden_bg.psd"
-        assert window._layer_names_by_file[rel] == ["bg", "top_visible"]
+        assert [info.name for info in window.current_doc.layers] == ["bg", "top_visible"]
         assert window.layer_panel.list_widget.count() == 2
         listed = [
             window.layer_panel.list_widget.item(i).text()
@@ -3407,7 +3606,7 @@ def test_hidden_bg_kept_in_gui() -> None:
         assert "bg" in listed[0] and "top_visible" in listed[1], listed
 
         # 统计把它算作可监制图层（可见性只影响 PSD 里怎么显示）
-        counts = window.task.count_all(window._layer_ids_by_file)
+        counts = window.task.count_all({rel: [info.id for info in window.current_doc.layers]})
         assert counts["total"] == 2, counts
 
         # 预加载照常完成：隐藏的 bg 也要取像素（对比基准要用）
@@ -3463,10 +3662,6 @@ def test_zero_layer_file_marked_passed() -> None:
         _wait_for_task(window)
         app.processEvents()
 
-        # 解析成功、但 PSD 里没有任何图层（≠ 解析失败：那种文件不在表里）
-        assert window._layer_ids_by_file["zero.psd"] == []
-        assert window._is_zero_layer_file("zero.psd") is True
-
         # 左侧文件栏：0 图层文件直接标 ✓ 通过
         files = [r.relative_path for r in window.task.files]
         row = files.index("zero.psd")
@@ -3479,13 +3674,14 @@ def test_zero_layer_file_marked_passed() -> None:
         normal_hint = layer_panel.sizeHint().width()
 
         # 打开该文件：图层区显示说明文字、没有图层行、没有当前图层
-        window._on_file_activated(row)
+        window.file_panel.set_current_row(row)
         _wait_for_file(window, "zero.psd")
         app.processEvents()
         assert layer_panel.list_widget.count() == 0
         assert layer_panel.placeholder_label.isVisible()
         assert "0 图层" in layer_panel.placeholder_label.text()
-        assert window._current_index == -1
+        assert window.position.index == -1 and window.current_doc.layers == []
+        assert (window.task.current_file, window.task.current_layer) == ("zero.psd", "")
 
         # 布局回归（实机反馈：图层栏被撑宽 + "图层"二字掉到中间）。这里盯的是
         # **契约**而不是当前字体下的像素值——像素值在不同字号/平台会变，契约不变：
@@ -3520,7 +3716,7 @@ def test_zero_layer_file_marked_passed() -> None:
         )
 
         # 切回正常页：说明文字消失、图层行回来（两者互斥显示）
-        window._on_file_activated(0)
+        window.file_panel.set_current_row(0)
         _wait_for_file(window, files[0])
         app.processEvents()
         assert not window.layer_panel.placeholder_label.isVisible()
@@ -3560,16 +3756,5 @@ def test_issue_panel_long_layer_name() -> None:
 
 
 if __name__ == "__main__":
-    import traceback
-
-    failed = 0
-    for name, fn in [
-        (k, v) for k, v in sorted(globals().items()) if k.startswith("test_")
-    ]:
-        try:
-            fn()
-        except Exception:
-            failed += 1
-            print(f"FAIL {name}")
-            traceback.print_exc()
-    sys.exit(1 if failed else 0)
+    # 保留脚本入口，由 pytest 注入 tmp_path 等夹具并返回真实退出码。
+    raise SystemExit(pytest.main([__file__, *sys.argv[1:]]))
