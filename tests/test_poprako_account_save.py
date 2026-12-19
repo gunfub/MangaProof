@@ -3,7 +3,6 @@
 
 """离线验证同步窗口的登录地址、凭据与关闭重试。"""
 
-import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,33 +22,14 @@ from mangaproof.ui import poprako_dialog
 from mangaproof.ui.poprako_jobs import PoprakoJobs
 from mangaproof.ui.poprako_worker import CallWorker
 from mangaproof.ui.widgets import ToggleSwitch
+from mangaproof.utils import credential_store
 from mangaproof.utils.platform import PlatformFacts, use_platform
+from tests.credential_backend import MemoryKeyring
 from tests.poprako_ui import start_and_wait
 
 
 A = "https://a.example.test"
 B = "https://b.example.test"
-
-
-class Keyring:
-    def __init__(self):
-        self.store = {}
-        self.fail = set()
-
-    def set_password(self, service, key, value):
-        if "set" in self.fail or ("publish" in self.fail and key == credentials.KEYRING_USERNAME):
-            raise RuntimeError(f"secret-backend-error {value}")
-        self.store[service, key] = value
-
-    def get_password(self, service, key):
-        if "get" in self.fail:
-            raise RuntimeError("secret-backend-error")
-        return self.store.get((service, key))
-
-    def delete_password(self, service, key):
-        if "delete" in self.fail:
-            raise RuntimeError("secret-backend-error")
-        self.store.pop((service, key), None)
 
 
 def button(dialog, text):
@@ -98,8 +78,8 @@ def prompts(monkeypatch):
 @pytest.fixture
 def account(tmp_path, monkeypatch, prompts):
     app = QApplication.instance() or QApplication([])
-    ring = Keyring()
-    monkeypatch.setitem(sys.modules, "keyring", ring)
+    ring = MemoryKeyring()
+    monkeypatch.setattr(credential_store, "desktop_keyring", lambda: ring)
     # 保留真实线程与信号，仅替换网络和密钥后端。
     monkeypatch.setattr(CallWorker, "start", start_and_wait)
     path = tmp_path / "settings.json"
@@ -199,7 +179,7 @@ def test_expired_saved_login_is_cleared_and_not_retried(account, plaintext, monk
     open_dialog, path, requests, ring, faults = account
     if plaintext:
         ring.store.clear()
-        monkeypatch.setitem(sys.modules, "keyring", None)
+        monkeypatch.setattr(credential_store, "desktop_keyring", lambda: None)
         manager = SettingsManager(path)
         manager.settings.poprako.token = "secret-A"
         assert manager.save()
@@ -575,10 +555,9 @@ def test_failed_switch_keeps_old_server_token_and_retries(account, close, caplog
 
 
 @pytest.mark.parametrize("android", [False, True])
-def test_failed_logout_retries_on_close_then_reopens_logged_out(account, android, monkeypatch):
+def test_failed_logout_retries_on_close_then_reopens_logged_out(account, android):
     open_dialog, path, requests, ring, _ = account
     if android:
-        monkeypatch.setitem(sys.modules, "keyring", None)
         manager = SettingsManager(path)
         manager.settings.poprako.token = "secret-A"
         assert manager.save()
@@ -604,7 +583,7 @@ def test_failed_logout_retries_on_close_then_reopens_logged_out(account, android
 def test_backend_failure_never_reuses_other_server_token(account, failure, caplog, prompts):
     open_dialog, path, requests, ring, _ = account
     dialog = open_dialog()
-    ring.fail.add(failure)
+    ring.fail.add(("set", credentials.KEYRING_USERNAME) if failure == "publish" else failure)
     login(dialog)
     prompts[0].append("明文保存")
     assert dialog.close()
@@ -645,9 +624,8 @@ def test_unexpected_plaintext_fallback_is_visible_before_retry(account, prompts)
     assert requests[-1] == ("me", B, "secret-B")
 
 
-def test_android_plaintext_login_rejects_a_changed_server(account, monkeypatch, prompts):
-    open_dialog, path, requests, _, _ = account
-    monkeypatch.setitem(sys.modules, "keyring", None)
+def test_android_plaintext_login_rejects_a_changed_server(account, prompts):
+    open_dialog, path, requests, ring, _ = account
     with use_platform(PlatformFacts("android", "arm64")):
         dialog = open_dialog()
         login(dialog)
@@ -665,6 +643,7 @@ def test_android_plaintext_login_rejects_a_changed_server(account, monkeypatch, 
         requests.clear()
         open_dialog()
         assert not requests
+        assert not ring.calls
 
 
 @pytest.mark.parametrize("finish", ["discard", "retry", "approve"])

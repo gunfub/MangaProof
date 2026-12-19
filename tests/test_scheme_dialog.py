@@ -25,6 +25,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 from mangaproof.config.issue_schemes import (
     OFFICIAL_SCHEMES,
     IssueSchemeStore,
+    SchemeWriteError,
 )
 from mangaproof.config.settings import (
     DEFAULT_KEYBINDINGS,
@@ -144,6 +145,35 @@ def test_official_readonly_and_copy(tmp_path: Path, qapp):
         assert copy.types == OFFICIAL_SCHEMES["问题大类"]
         assert mgr.rename_map == {}
         assert mgr.changed is True
+    finally:
+        mgr.deleteLater()
+
+
+def test_write_and_refresh_failure_keeps_draft_for_retry(tmp_path, qapp, caplog):
+    store = _store(tmp_path)
+    mgr = _manager(store)
+    try:
+        mgr.show()
+        with _answer_name("新方案"):
+            mgr.btn_new.click()
+        mgr.btn_add_type.click()
+        mgr.type_table.item(0, 0).setText("保留的修改")
+        draft = _visible_types(mgr)
+
+        with (
+            patch.object(store, "create_scheme", side_effect=SchemeWriteError("磁盘已满")),
+            patch.object(store, "refresh", side_effect=OSError("目录不可读")),
+            patch.object(QMessageBox, "warning") as warn,
+        ):
+            mgr.accept()
+
+        warn.assert_called_once_with(mgr, "保存方案失败", "磁盘已满")
+        assert "磁盘已满" in caplog.text and "目录不可读" in caplog.text
+        assert mgr.isVisible() and _visible_types(mgr) == draft
+        assert store.get("新方案") is None
+        mgr.accept()
+        assert mgr.result() == SchemeManagerDialog.DialogCode.Accepted
+        assert store.get("新方案").types == draft
     finally:
         mgr.deleteLater()
 

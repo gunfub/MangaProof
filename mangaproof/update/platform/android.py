@@ -13,7 +13,7 @@ Android **不使用独立安装器**，也不做 ``.old`` 替换（需求 §65�
 :func:`launch_installer` 直接抛 :class:`NotImplementedError`，避免上层误以为
 Android 也能走桌面那套"启动安装器替换文件"的流程。
 
-真正调起系统安装器的动作在**主程序侧**（`MainWindow._install_apk_via_system`
+真正调起系统安装器的动作在**主程序侧**（`ui.update_flow`
 → `QDesktopServices.openUrl`）：Qt 的 Android 平台层会用清单里的 FileProvider
 把 ``file://`` 换成可共享的 ``content://`` 再发 ``ACTION_VIEW``，
 所以这里**不需要**任何 JNI / pyjnius（详见 §85.2）。

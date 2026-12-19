@@ -17,17 +17,13 @@
 from __future__ import annotations
 
 import errno
-import os
-import sys
+import shutil
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
-ROOT = Path(__file__).parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
-
-from updater import rollback  # noqa: E402
+from updater import rollback
 
 
 class FlakyReplace:
@@ -102,16 +98,19 @@ def test_replace_path_really_moves_a_directory(tmp_path: Path):
     assert (dst / "MangaProof.exe").read_bytes() == b"x"
 
 
-def test_remove_tree_reports_failure_after_retries(tmp_path: Path, monkeypatch):
-    """删不掉时返回 False（调用方据此走"挪走/重启后删"的兜底）。"""
+@pytest.mark.parametrize("scheduled", [False, True])
+def test_remove_tree_defers_only_after_exhausting_retries(tmp_path: Path, monkeypatch, scheduled):
+    """重试用尽后由平台决定能否登记重启删除。"""
     target = tmp_path / "locked"
     target.mkdir()
     (target / "f").write_bytes(b"x")
 
-    def boom(*_args, **_kwargs):
-        raise PermissionError(errno.EACCES, "占用中")
-
-    monkeypatch.setattr(rollback.shutil, "rmtree", boom)
-    monkeypatch.setattr(rollback, "_schedule_delete_on_reboot", lambda _p: False)
-    assert rollback.remove_tree(target, retries=2, delay=0.0) is False
-    assert target.is_dir(), "失败时不得假装删掉了"
+    locked = Mock(side_effect=PermissionError(errno.EACCES, "占用中"))
+    defer = Mock(return_value=scheduled)
+    monkeypatch.setattr(shutil, "rmtree", locked)
+    assert rollback.remove_tree(
+        target, retries=2, delay=0.0, schedule_delete_on_reboot=defer,
+    ) is scheduled
+    assert locked.call_count == 2
+    defer.assert_called_once_with(target)
+    assert (target / "f").read_bytes() == b"x"

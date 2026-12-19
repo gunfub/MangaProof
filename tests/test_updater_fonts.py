@@ -14,14 +14,18 @@ Tk 没法像 Qt 那样"加载字体文件"，只能按平台把字体注册进�
 4. ``pick_family`` 先注册再在 Tk 家族表里核对，命中候选名才返回 —— 注册成功但
    Tk 看不到（例如没有 Xft 的 Tk）时返回 ``None``，由 UI 回退系统字体链。
 
-不启动 GUI、不依赖真实 ctypes（后端可注入）、不改任何系统字体配置。
+不启动 GUI、不改系统字体配置。原生 fontconfig 验证在独立进程内进行。
 """
 
 from __future__ import annotations
 
+import ctypes
+import os
 import struct
+import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -96,8 +100,8 @@ def test_font_candidates_falls_back_to_the_source_tree(monkeypatch):
     assert fonts.find_font_path() == FONT_FILE
 
 
-def test_register_bundled_uses_the_platform_backend(monkeypatch, tmp_path: Path):
-    """按平台分派后端，并把成功注册的文件报回来。"""
+def test_register_bundled_uses_the_injected_backend(tmp_path: Path):
+    """使用调用方提供的注册后端，并把成功注册的文件报回来。"""
     font = tmp_path / fonts.FONT_FILENAME
     font.write_bytes(b"fake")
     called: list[Path] = []
@@ -106,7 +110,9 @@ def test_register_bundled_uses_the_platform_backend(monkeypatch, tmp_path: Path)
         called.append(path)
         return True
 
-    done = fonts.register_bundled(candidates=[font], platform="linux", backend=backend)
+    done = fonts.register_bundled(
+        candidates=[font], platform="linux", backend=backend, registry=fonts.FontRegistry()
+    )
 
     assert done == [font] and called == [font]
 
@@ -119,11 +125,13 @@ def test_register_bundled_swallows_backend_errors(tmp_path: Path, caplog):
     def boom(path: Path) -> bool:
         raise OSError("libfontconfig.so.1: cannot open shared object file")
 
-    with caplog.at_level("WARNING", logger="mangoproof.updater.fonts"):
-        done = fonts.register_bundled(candidates=[font], platform="linux", backend=boom)
-
-    assert done == []
-    assert any("回退系统字体" in record.getMessage() for record in caplog.records)
+    registry = fonts.FontRegistry()
+    with caplog.at_level("WARNING", logger="mangaproof.updater.fonts"):
+        for _ in range(2):
+            assert fonts.register_bundled(
+                candidates=[font], backend=boom, registry=registry
+            ) == []
+    assert caplog.text.count("回退系统字体") == 1
 
 
 def test_register_bundled_without_files_is_a_noop(tmp_path: Path):
@@ -138,24 +146,18 @@ def test_unknown_platform_never_registers(tmp_path: Path):
     assert fonts.backend_for("android")(font) is False
 
 
-def test_pick_family_verifies_against_the_tk_family_list(monkeypatch):
-    """注册成功还不够：必须在 Tk 家族表里真的看到候选名才算可用。"""
-    monkeypatch.setattr(fonts, "_REGISTERED", False)
-    monkeypatch.setattr(fonts, "register_bundled", lambda **_kw: [])
-
-    # GDI 口径（Windows）
-    assert fonts.pick_family(None, families=("MiSans Medium", "Microsoft YaHei UI")) \
-        == "MiSans Medium"
-    # 排版家族口径（Linux / macOS）
-    assert fonts.pick_family(None, families=["MiSans", "Noto Sans CJK SC"]) == "MiSans"
-    # 大小写不敏感（不同平台/版本的写法差异）
-    assert fonts.pick_family(None, families=["misans"]) == "misans"
-    # 注册成功但 Tk 看不到（例如 Tk 没编 Xft）→ None，由 UI 回退系统字体
-    assert fonts.pick_family(None, families=("Noto Sans CJK SC",)) is None
+@pytest.mark.parametrize(("visible", "expected"), [
+    (("MiSans Medium", "Microsoft YaHei UI"), "MiSans Medium"),
+    (("MiSans Medium", "MiSans", "Noto Sans CJK SC"), "MiSans"),
+    (("misans",), "misans"),
+    (("Noto Sans CJK SC",), None),
+])
+def test_pick_family_uses_visible_names_even_without_a_bundle(visible, expected):
+    assert fonts.pick_family(None, families=visible, candidates=[]) == expected
 
 
-def test_pick_family_registers_once(monkeypatch, tmp_path: Path):
-    """注册只做一次（一个进程一份字体），重复调用不再碰 ctypes。"""
+def test_pick_family_registers_once_and_checks_each_window(tmp_path: Path):
+    """先注册再查询。登记成功后还要逐窗确认 Tk 能看到该家族。"""
     font = tmp_path / fonts.FONT_FILENAME
     font.write_bytes(b"fake")
     calls: list[Path] = []
@@ -164,98 +166,217 @@ def test_pick_family_registers_once(monkeypatch, tmp_path: Path):
         calls.append(path)
         return True
 
-    monkeypatch.setattr(fonts, "_REGISTERED", False)
-    for _ in range(3):
-        fonts.pick_family(
-            None, families=("MiSans",), candidates=[font], platform="linux", backend=backend
-        )
+    registry = fonts.FontRegistry()
+
+    def visible():
+        assert calls == [font]
+        yield "MiSans"
+
+    for names, expected in [(visible(), "MiSans"), ((), None), (visible(), "MiSans")]:
+        assert fonts.pick_family(
+            None, families=names, candidates=[font], backend=backend, registry=registry
+        ) == expected
 
     assert calls == [font]
 
 
-def test_pick_family_without_tk_returns_none(monkeypatch):
+def test_pick_family_without_tk_returns_none():
     """还没有 Tk（无图形会话）→ 直接 None，不注册、不抛异常。"""
-    monkeypatch.setattr(fonts, "_REGISTERED", False)
-    registered: list[object] = []
-    monkeypatch.setattr(fonts, "register_bundled", lambda **_kw: registered.append(True))
-
-    assert fonts.pick_family(None) is None
-    assert registered == []
+    assert fonts.pick_family(None, candidates=[FONT_FILE], backend=pytest.fail) is None
 
 
-def test_reset_cache_makes_registration_possible_again(monkeypatch, tmp_path: Path):
+def test_default_registry_is_shared_by_register_and_pick(tmp_path: Path):
     font = tmp_path / fonts.FONT_FILENAME
-    font.write_bytes(b"fake")
-    monkeypatch.setattr(fonts, "_REGISTERED", True)
-    fonts.register_bundled(candidates=[font], platform="linux", backend=lambda _p: True)
-    fonts._reset_cache()
+    font.touch()
+    backend = Mock(side_effect=[False, True])
+    assert fonts.register_bundled(candidates=[font], backend=backend) == []
+    assert fonts.pick_family(
+        None, families=("MiSans",), candidates=[font], backend=backend
+    ) == "MiSans"
+    assert fonts.register_bundled(candidates=[font], backend=backend) == [font]
+    assert backend.call_count == 2
 
-    assert fonts._REGISTERED is False
+
+def test_same_frozen_and_source_path_is_attempted_once_per_request(tmp_path: Path):
+    font = tmp_path / fonts.FONT_FILENAME
+    font.touch()
+    registry = fonts.FontRegistry()
+    attempts = []
+
+    class Backend:
+        def register(self, path: Path) -> bool:
+            attempts.append(path)
+            return len(attempts) > 1
+
+    backend = Backend()
+    for expected in ([], [font], [font]):
+        assert fonts.register_bundled(
+            candidates=[font, font], backend=backend.register, registry=registry
+        ) == expected
+    assert attempts == [font, font]
 
 
-def test_platform_backend_names(monkeypatch):
-    """三个桌面平台各有后端；未知平台落到兜底（返回 False 而不是抛异常）。"""
-    assert fonts.backend_for("windows") is fonts._register_windows
-    assert fonts.backend_for("linux") is fonts._register_linux
-    assert fonts.backend_for("macos") is fonts._register_macos
-    assert fonts.backend_for("plan9") is fonts._register_unsupported
+@pytest.mark.parametrize("failure", [False, OSError("缺少字体库")])
+def test_pick_family_retries_only_unsuccessful_files(tmp_path: Path, failure):
+    first = tmp_path / "first.ttf"
+    second = tmp_path / "second.ttf"
+    first.touch()
+    second.touch()
+    backend = Mock(side_effect=[True, failure, True])
+    registry = fonts.FontRegistry()
+    for names in [(), ("MiSans",), ("MiSans",)]:
+        assert fonts.pick_family(
+            None, families=names, candidates=[first, second], backend=backend, registry=registry
+        ) == (names[0] if names else None)
+    assert [call.args[0] for call in backend.call_args_list] == [first, second, second]
+
+
+def test_registration_follows_available_files_and_backend(tmp_path: Path):
+    font = tmp_path / fonts.FONT_FILENAME
+    registry = fonts.FontRegistry()
+    backend = Mock(return_value=True)
+    other = Mock(return_value=True)
+    assert fonts.register_bundled(candidates=[font], backend=backend, registry=registry) == []
+    font.touch()
+    for register in (backend, other, backend):
+        assert fonts.register_bundled(
+            candidates=[font], backend=register, registry=registry
+        ) == [font]
+    backend.assert_called_once_with(font)
+    other.assert_called_once_with(font)
+
+    assert fonts.register_bundled(
+        candidates=[font], backend=backend, registry=fonts.FontRegistry()
+    ) == [font]
+    assert backend.call_count == 2
+
+
+@pytest.fixture
+def platform_libraries(monkeypatch):
+    """替换本进程的动态库入口，三个平台分支均不调用真实注册 API。"""
+    gdi, fc, cf, ct = Mock(), Mock(), Mock(), Mock()
+    libraries = {
+        "gdi32": gdi,
+        "libfontconfig.so.1": fc,
+        "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation": cf,
+        "/System/Library/Frameworks/CoreText.framework/CoreText": ct,
+    }
+    monkeypatch.setattr(ctypes, "WinDLL", libraries.__getitem__, raising=False)
+    monkeypatch.setattr(ctypes, "CDLL", libraries.__getitem__)
+    return gdi, fc, cf, ct
+
+
+@pytest.mark.parametrize("added", [0, 1])
+def test_windows_registers_process_private_font(platform_libraries, added):
+    gdi, _, _, _ = platform_libraries
+    gdi.AddFontResourceExW.return_value = added
+    assert fonts.backend_for("windows")(FONT_FILE) is bool(added)
+    gdi.AddFontResourceExW.assert_called_once_with(str(FONT_FILE), 0x10, None)
+
+
+@pytest.mark.parametrize(("initialized", "config", "added"), [
+    (0, None, None), (1, None, None), (1, 42, 0), (1, 42, 1),
+])
+def test_linux_adds_only_to_current_fontconfig(platform_libraries, initialized, config, added):
+    _, fc, _, _ = platform_libraries
+    fc.FcInit.return_value = initialized
+    fc.FcConfigGetCurrent.return_value = config
+    fc.FcConfigAppFontAddFile.return_value = added
+    assert fonts.backend_for("linux")(FONT_FILE) is bool(added)
+    if config:
+        fc.FcConfigAppFontAddFile.assert_called_once()
+        handle, encoded = fc.FcConfigAppFontAddFile.call_args.args
+        assert (handle.value, encoded) == (config, os.fsencode(FONT_FILE))
+    else:
+        fc.FcConfigAppFontAddFile.assert_not_called()
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_macos_uses_process_scope_and_releases_url(platform_libraries, success):
+    _, _, cf, ct = platform_libraries
+    cf.CFURLCreateFromFileSystemRepresentation.return_value = 42
+    ct.CTFontManagerRegisterFontsForURL.return_value = success
+    assert fonts.backend_for("macos")(FONT_FILE) is success
+    raw = os.fsencode(FONT_FILE)
+    cf.CFURLCreateFromFileSystemRepresentation.assert_called_once_with(None, raw, len(raw), False)
+    ct.CTFontManagerRegisterFontsForURL.assert_called_once()
+    url, scope, error = ct.CTFontManagerRegisterFontsForURL.call_args.args
+    assert (url.value, scope, error) == (42, 1, None)
+    cf.CFRelease.assert_called_once()
+    assert cf.CFRelease.call_args.args[0].value == 42
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="只有 Linux 用 fontconfig 后端")
-def test_linux_backend_registers_the_bundled_font_for_this_process():
+def test_linux_backend_registers_the_bundled_font_for_this_process(tmp_path):
     """真机验证 Linux 后端：注册后 fontconfig 必须能把 MiSans 解析到这一份文件。
 
     走的是与 Tk/Xft 完全相同的 fontconfig 默认配置（进程内，不动系统字体目录）。
-    系统已自带 MiSans 时跳过最后一条断言（同族并列时 fontconfig 优先系统字体集）。
+    若系统自带 MiSans 优先命中，再用空字体配置验证随包文件能被解析。
     """
-    import ctypes
-
     if not FONT_FILE.is_file():
         pytest.skip(f"随包字体不在源码树里：{FONT_FILE}")
     try:
-        fontconfig = ctypes.CDLL("libfontconfig.so.1")
+        ctypes.CDLL("libfontconfig.so.1")
     except OSError as exc:  # pragma: no cover - 极简环境才没有 fontconfig
         pytest.skip(f"没有 libfontconfig：{exc}")
 
-    assert fonts.register_bundled(platform="linux") == [FONT_FILE], (
-        "随包字体应该注册成功（本机 fontconfig 可用）"
-    )
+    # 将 fontconfig 的应用字体集限制在子进程内，避免改变后续 Tk 测试。
+    script = """
+import ctypes
+import sys
+from pathlib import Path
 
-    fontconfig.FcInit()
-    fontconfig.FcConfigGetCurrent.restype = ctypes.c_void_p
-    fontconfig.FcNameParse.argtypes = [ctypes.c_char_p]
-    fontconfig.FcNameParse.restype = ctypes.c_void_p
-    fontconfig.FcFontMatch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
-    fontconfig.FcFontMatch.restype = ctypes.c_void_p
-    fontconfig.FcPatternGetString.argtypes = [
-        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p),
-    ]
-    config = fontconfig.FcConfigGetCurrent()
-    pattern = fontconfig.FcNameParse(b":family=MiSans")
-    # 结果指针不能传 NULL：fontconfig 的 FcFontMatch 会直接 assert 掉（实测）
-    matched = fontconfig.FcFontMatch(config, ctypes.c_void_p(pattern), ctypes.byref(ctypes.c_int(0)))
-    assert matched, "fontconfig 没有匹配到任何字体（预期是刚注册的 MiSans）"
+sys.path.insert(0, sys.argv[1])
+from updater import fonts
 
-    value = ctypes.c_char_p()
-    assert fontconfig.FcPatternGetString(
-        ctypes.c_void_p(matched), b"file", 0, ctypes.byref(value)
+FONT_FILE = Path(sys.argv[2])
+fontconfig = ctypes.CDLL("libfontconfig.so.1")
+assert fonts.register_bundled(platform="linux") == [FONT_FILE], (
+    "随包字体应该注册成功（本机 fontconfig 可用）"
+)
+
+fontconfig.FcInit()
+fontconfig.FcConfigGetCurrent.restype = ctypes.c_void_p
+fontconfig.FcNameParse.argtypes = [ctypes.c_char_p]
+fontconfig.FcNameParse.restype = ctypes.c_void_p
+fontconfig.FcFontMatch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+fontconfig.FcFontMatch.restype = ctypes.c_void_p
+fontconfig.FcPatternGetString.argtypes = [
+    ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(ctypes.c_char_p),
+]
+config = fontconfig.FcConfigGetCurrent()
+pattern = fontconfig.FcNameParse(b":family=MiSans")
+# 结果指针不能传 NULL：fontconfig 的 FcFontMatch 会直接 assert 掉（实测）
+matched = fontconfig.FcFontMatch(config, ctypes.c_void_p(pattern), ctypes.byref(ctypes.c_int(0)))
+assert matched, "fontconfig 没有匹配到任何字体（预期是刚注册的 MiSans）"
+
+value = ctypes.c_char_p()
+assert fontconfig.FcPatternGetString(
+    ctypes.c_void_p(matched), b"file", 0, ctypes.byref(value)
+) == 0
+matched_path = Path(value.value.decode()).resolve()
+
+matched_family = ctypes.c_char_p()
+family_is_misans = (
+    fontconfig.FcPatternGetString(
+        ctypes.c_void_p(matched), b"family", 0, ctypes.byref(matched_family)
     ) == 0
-    matched_path = Path(value.value.decode()).resolve()
+    and matched_family.value == b"MiSans"
+)
+assert family_is_misans, "未匹配到 MiSans 字族"
+print(matched_path)
+"""
 
-    # 系统已有 MiSans 时，fontconfig 在同分候选里优先系统字体集 —— 应用字体集
-    # 只是追加（FcConfigAppFontAddFile 不覆盖系统字体集），"必须解析到随包这份"
-    # 在这种机器上无法成立。判据要求匹配结果确实是 MiSans 家族，避免把"什么都没
-    # 匹配到"（例如注册失效）误判成环境不满足。
-    matched_family = ctypes.c_char_p()
-    family_is_misans = (
-        fontconfig.FcPatternGetString(
-            ctypes.c_void_p(matched), b"family", 0, ctypes.byref(matched_family)
-        ) == 0
-        and matched_family.value == b"MiSans"
-    )
-    if matched_path != FONT_FILE.resolve() and family_is_misans:
-        pytest.skip(f"系统已安装 MiSans（{matched_path}），无法验证随包字体是否优先")
+    def lookup(env):
+        result = subprocess.run(
+            [sys.executable, "-I", "-S", "-X", "utf8", "-c", script, str(ROOT), str(FONT_FILE)],
+            env=env, cwd=tmp_path, capture_output=True, encoding="utf-8", timeout=20, check=True,
+        )
+        return Path(result.stdout.strip())
 
-    assert matched_path == FONT_FILE.resolve(), (
-        "MiSans 没有解析到随包的那一份字体文件"
-    )
+    matched = lookup(os.environ)
+    if matched != FONT_FILE.resolve():
+        config = tmp_path / "fonts.conf"
+        config.write_text("<fontconfig/>", encoding="utf-8")
+        matched = lookup(dict(os.environ, FONTCONFIG_FILE=str(config)))
+    assert matched == FONT_FILE.resolve()

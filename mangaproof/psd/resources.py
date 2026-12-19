@@ -34,7 +34,7 @@ class DocumentResource:
         self.psd = psd if psd is not None else loader.open_psd_tools(path)
         self.io = threading.RLock()
         self._pixels = LayerPixels(self.io)
-        self._merged: np.ndarray | Exception | None = None
+        self._merged: np.ndarray | str | None = None
         self.background: BackgroundResult | None = None
         self._bg: BackgroundImage | None = None
         self._bg_checked = False
@@ -44,16 +44,10 @@ class DocumentResource:
         return int(self.psd.width), int(self.psd.height)
 
     def layer_tree(self) -> list[LayerInfo]:
-        with self.io:
-            # psd-tools 在遍历节点、读取 bbox 等属性时才解析部分数据。
-            # 这些错误与打开文件时的错误共用一个契约，保留原异常供诊断。
-            try:
-                return build_layer_tree(
-                    self.psd, self._pixels.image_loader, self._pixels.bounds_loader,
-                )
-            except Exception as exc:
-                log.exception("无法读取 PSD 图层：%s", self.path)
-                raise loader.PSDReadError(f"无法读取 PSD 图层：{self.path.name}") from exc
+        with self.io, loader.reading_metadata(self.path, "无法读取 PSD 图层"):
+            return build_layer_tree(
+                self.psd, self._pixels.image_loader, self._pixels.bounds_loader,
+            )
 
     def read_layer(self, info: LayerInfo) -> np.ndarray | None:
         """查询与写入使用同一代次。保留解码异常供背景判定使用。"""
@@ -78,19 +72,25 @@ class DocumentResource:
     def has_merged(self) -> bool:
         return self._merged is not None
 
-    def read_merged(self) -> np.ndarray | Exception:
-        """优先读文件内的合成图。失败缓存到释放为止，禁止重新合成。"""
+    def read_merged(self) -> np.ndarray:
+        """只读文件内的合成图。仅缓存不可用原因的文本，避免 traceback 留住解码缓冲区。"""
         with self.io:
-            if self._merged is None:
-                try:
-                    fast = loader.get_merged_pil_fast(self.path, expect_size=self.size)
-                    if fast is not None:
-                        self._merged = np.asarray(fast).copy()
-                    else:
-                        self._merged = pil_to_rgba_np(loader.get_merged_pil(self.psd))
-                except Exception as exc:
-                    # 第三方惰性读取和像素转换的异常类型不固定，前台仍需原始错误。
-                    self._merged = exc
+            if isinstance(self._merged, str):
+                raise loader.NoCompositeError(self._merged)
+            if self._merged is not None:
+                return self._merged
+            try:
+                fast = loader.get_merged_pil_fast(self.path, expect_size=self.size)
+                if fast is not None:
+                    self._merged = np.asarray(fast).copy()
+                else:
+                    self._merged = pil_to_rgba_np(loader.get_merged_pil(self.psd))
+            except loader.NoCompositeError as exc:
+                self._merged = str(exc)
+                raise
+            except loader.DECODE_ERRORS as exc:
+                self._merged = str(exc) or type(exc).__name__
+                raise loader.NoCompositeError(self._merged) from exc
             return self._merged
 
     def has_bg(self) -> bool:
@@ -116,6 +116,7 @@ class DocumentResource:
             if self._bg_checked:
                 return self._bg
             self._bg_checked = True
+            completed = False
             try:
                 info = select()
                 if info is not None and self._bg is None:
@@ -127,13 +128,18 @@ class DocumentResource:
                     else:
                         if image is not None:
                             self._bg = (info.bounds[0], info.bounds[1], image)
-            except Exception:
+            except loader.PSDReadError:
                 if not prepare:
-                    self._bg_checked = False
                     raise
                 # 首次访问可能触发第三方图层树、bbox 等惰性解析。
                 log.warning("无法预加载背景图层：%s", self.path.name, exc_info=True)
                 self.background = BackgroundResult(error="背景图层解析失败")
+                completed = True
+            else:
+                completed = True
+            finally:
+                # 在途标记只在正常结束或已发布可恢复失败时保留。
+                self._bg_checked = completed
             return self._bg
 
     def _reset_images(self) -> None:

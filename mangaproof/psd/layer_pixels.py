@@ -36,8 +36,16 @@ class LayerPixels:
             # force 只控制矢量重绘。仅放行被隐藏的源图层，剪贴层仍按实际可见性处理。
             return layer is node or layer.is_visible()
 
+        def composite():
+            try:
+                if visible:
+                    return node.composite(force=True)
+                return node.composite(force=True, layer_filter=include_source)
+            except ImportError as exc:
+                # psd-tools 的矢量合成依赖是可选的，仍可读取文件中的像素。
+                raise NotImplementedError("缺少可选的图层合成组件") from exc
+
         def load():
-            loader.ensure_decoder()  # 注入现成 PSD 时没有经过 open_psd_tools
             with self._io_lock:
                 # 在同一图层上尝试另一条解码路径。只有全部路径正常返回
                 # None 才表示无像素，任何异常均需保留到回退成功为止。
@@ -45,21 +53,24 @@ class LayerPixels:
                 for method in _DECODE_ORDER[mode]:
                     try:
                         if method == TOPIL:
-                            img = node.topil()
+                            with loader.decoding():
+                                img = node.topil()
                         elif (mode == TOPIL or (not visible and node.kind == "pixel")) and getattr(
                             node, "clipping", False
                         ):
                             # 独立合成会跳过剪贴层，即使它是隐藏的兜底背景候选。
                             # 必须用其原始像素，不能把空白画布当成成功解码。
                             continue
-                        elif visible:
-                            img = node.composite(force=True)
                         else:
-                            img = node.composite(force=True, layer_filter=include_source)
+                            with loader.decoding():
+                                img = composite()
                         if img is not None:
                             return pil_to_rgba_np(img)
-                    except Exception as exc:
-                        failure = exc
+                    except loader.DECODE_ERRORS as exc:
+                        log.debug("图层 %s 解码失败", method, exc_info=True)
+                        if failure is None:
+                            # 回退时只需保留首错本身，不能让它通过栈帧留住临时像素。
+                            failure = exc.with_traceback(None)
                 if failure is not None:
                     raise failure
                 return None
@@ -73,7 +84,7 @@ class LayerPixels:
 
         平坦图层的 alpha 通道即有效 alpha，视觉边界可走 alpha
         直取快路径（跳过 composite 合成管线/ICC/RGBA 转换）。
-        任何元数据异常都保守返回 False（回退完整提取）。
+        元数据不可用时保守返回 False（回退完整提取）。
         """
         try:
             if getattr(node, "blend_mode", None) != BlendMode.NORMAL:
@@ -89,7 +100,7 @@ class LayerPixels:
             if getattr(node, "clip_layers", None):
                 return False
             return True
-        except Exception:
+        except (*loader.DECODE_ERRORS, AttributeError):
             log.debug("无法读取图层元数据，回退完整像素提取", exc_info=True)
             return False
 
@@ -98,8 +109,8 @@ class LayerPixels:
         """直接解码图层 alpha 通道（8/16 位），返回 (h, w) 掩码数组。
 
         与 psd-tools numpy_io.get_layer_data 相同的通道定位方式：
-        channel_info.id == TRANSPARENCY_MASK 的通道。任何异常或
-        非常规位深返回 None（调用方回退完整提取）。
+        channel_info.id == TRANSPARENCY_MASK 的通道。缺少私有属性或
+        非常规位深返回 None，通道损坏交由调用方处理。
         """
         try:
             width, height = node.width, node.height
@@ -110,14 +121,15 @@ class LayerPixels:
                     continue
                 if not getattr(data, "data", b""):
                     continue
-                raw = data.get_data(width, height, depth, version)
+                with loader.decoding():
+                    raw = data.get_data(width, height, depth, version)
                 if depth == 8:
                     return np.frombuffer(raw, dtype=">u1").reshape(height, width)
                 if depth == 16:
                     return np.frombuffer(raw, dtype=">u2").reshape(height, width)
                 return None
             return None
-        except Exception:
+        except AttributeError:
             log.debug("无法读取透明度通道，回退完整像素提取", exc_info=True)
             return None
 
@@ -133,7 +145,6 @@ class LayerPixels:
             return None
 
         def load_alpha():
-            loader.ensure_decoder()
             with self._io_lock:
                 return self._alpha_fast(node)
 

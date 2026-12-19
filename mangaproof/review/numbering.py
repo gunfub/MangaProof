@@ -9,9 +9,9 @@
 
 本模块提供按 **文档顺序**（PSD 顺序 → 图层顺序 → 创建顺序）的检查与重排：
 
-- :func:`plan_numbering`：只读扫描，产出「问题 → 新编号」方案，
-  不修改任务，因此可以放到后台线程执行（大任务不冻结界面）；
-- :func:`apply_numbering`：把方案写回任务（主线程一次性完成，开销可忽略）。
+- :func:`plan_numbering`：同步生成「问题 → 新编号」方案。后台扫描先在主线程
+  调用 :meth:`NumberingSnapshot.capture`，再由工作线程调用 :func:`scan_numbering`。
+- :func:`apply_numbering`：主线程核对快照并一次性写回。
 
 重排只在用户显式触发时执行（见主窗口「检查问题编号」按钮）：新增/删除问题
 时不做编号维护，避免每次标记都全量重排。
@@ -23,11 +23,14 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Callable, Dict, List, Optional, Tuple
+from weakref import ReferenceType, ref
 
 from mangaproof.review.issue import Issue
-from mangaproof.review.state import FAILED, UNREVIEWED, TaskState
+from mangaproof.review.state import FAILED, UNREVIEWED, FileRecord, TaskState
 
 log = logging.getLogger("mangaproof.review.numbering")
 
@@ -38,9 +41,56 @@ ProgressCb = Callable[[int, int, str], None]
 _RANK_MISSING = 1 << 30
 
 
+class NumberingConflict(ValueError):
+    """扫描结果已失效，保留当前任务及其待保存的编辑。"""
+
+
+@dataclass(frozen=True, slots=True)
+class NumberingSnapshot:
+    """扫描和提交共用不可变的原始记录。导航、保存时间和平台绑定不参与比较。"""
+
+    owner: ReferenceType[TaskState] = field(compare=False)
+    task_id: str
+    task_type: str
+    source: str
+    files: tuple[tuple[str, str, int, float, str | None], ...]
+    reviews: Mapping[str, str]
+    issues: tuple[tuple[str, str, str, str, str, tuple[float, ...], str, int], ...]
+    layers: Mapping[str, tuple[str, ...]]
+
+    @classmethod
+    def capture(cls, task: TaskState, layers: Mapping[str, Sequence[str]]) -> NumberingSnapshot:
+        return cls(
+            ref(task), task.task_id, task.task_type, task.source,
+            files=tuple(
+                (f.relative_path, f.file_name, f.size, f.mtime, f.sample_sha256)
+                for f in task.files
+            ),
+            reviews=MappingProxyType(task.reviews.copy()),
+            issues=tuple(
+                (i.file, i.layer_id, i.layer_name, i.type, i.comment, tuple(i.rect), i.issue_id, i.issue_no)
+                for i in task.issues
+            ),
+            layers=MappingProxyType({rel: tuple(ids) for rel, ids in layers.items()}),
+        )
+
+    @property
+    def task(self) -> TaskState:
+        """每次读取生成独立工作副本，复用任务的页序和判定逻辑。"""
+        return TaskState(
+            task_id=self.task_id, task_type=self.task_type, source=self.source,
+            files=[FileRecord(*row) for row in self.files], reviews=dict(self.reviews),
+            issues=[Issue(*row) for row in self.issues],
+        )
+
+    def matches(self, task: TaskState, layers: dict[str, list[str]] | None) -> bool:
+        current = self.layers if layers is None else layers
+        return self.owner() is task and self == self.capture(task, current)
+
+
 @dataclass
 class NumberingPlan:
-    """检查方案（不修改任务本身）。"""
+    """检查方案。公开的列表供同步调用方读取，写回前核对原始计算结果。"""
 
     entries: List[Tuple[Issue, int]] = field(default_factory=list)  # (问题, 新编号)
     total: int = 0          # 问题总数
@@ -48,6 +98,7 @@ class NumberingPlan:
     orphans: int = 0        # 所属 PSD/图层已不存在的问题数（排在最后）
     files: int = 0          # 参与排序的 PSD 数
     reset_layers: List[Tuple[str, str]] = field(default_factory=list)  # (PSD, 图层 id)
+    _result: _ScanResult | None = field(default=None, repr=False, compare=False)
 
     @property
     def reset(self) -> int:
@@ -64,6 +115,34 @@ class NumberingPlan:
         return self.fixed > 0 or self.reset > 0
 
 
+@dataclass(frozen=True, slots=True)
+class _ScanResult:
+    snapshot: NumberingSnapshot
+    order: tuple[int, ...]  # 旧进度可能有重复 issue_id，用原始行号保留每一条。
+    resets: tuple[tuple[str, str], ...]
+    fixed: int
+    orphans: int
+    files: int
+
+    def covers(self, count: int) -> bool:
+        """顺序必须恰好覆盖每行一次，包括值完全相同的两条历史记录。"""
+        if len(self.order) != count:
+            return False
+        seen = bytearray(count)
+        for row in self.order:
+            if type(row) is not int or not 0 <= row < count or seen[row]:
+                return False
+            seen[row] = 1
+        return True
+
+    def plan(self, issues: list[Issue]) -> NumberingPlan:
+        return NumberingPlan(
+            entries=[(issues[index], n) for n, index in enumerate(self.order, 1)],
+            total=len(self.order), fixed=self.fixed, orphans=self.orphans,
+            files=self.files, reset_layers=list(self.resets), _result=self,
+        )
+
+
 def _emit(
     progress_cb: Optional[ProgressCb], done: int, total: int, message: str
 ) -> None:
@@ -76,7 +155,14 @@ def plan_numbering(
     layer_ids_by_file: Dict[str, List[str]],
     progress_cb: Optional[ProgressCb] = None,
 ) -> NumberingPlan:
-    """扫描任务并产出编号方案（只读，可放后台线程）。
+    """在任务所属线程取快照并同步扫描。"""
+    return scan_numbering(NumberingSnapshot.capture(task, layer_ids_by_file), progress_cb)
+
+
+def scan_numbering(
+    snapshot: NumberingSnapshot, progress_cb: Optional[ProgressCb] = None,
+) -> NumberingPlan:
+    """仅扫描独立快照，可放后台线程。
 
     排序键：PSD 在任务中的顺序 → 图层在文档中的顺序 → 同图层内按原编号
     （即创建顺序，稳定）。所属 PSD 已从任务移除、或所属图层已不存在的
@@ -88,15 +174,17 @@ def plan_numbering(
     同时收集「标记未通过、但没有任何问题」的图层（``reset_layers``）：
     方案只记录待撤销的图层，由主线程写回任务。
 
-    顺序上「撤销在前、编号在后」：编号只对撤销后仍然存在的问题计算，不基于
-    撤销前的快照（撤销可能连带删除问题）。
+    只撤销没有问题的图层，保留所有问题，包括旧进度中的重复记录。
     """
+    task, layer_ids_by_file = snapshot.task, snapshot.layers
     # 同一个 PSD 可能有多条身份记录。每次检查只能对同一路径的问题编号一次。
     pages = task.page_rows()
 
-    grouped: Dict[str, List[Issue]] = {}
-    for issue in task.issues:
-        grouped.setdefault(issue.file, []).append(issue)
+    # 排序始终使用原始行号，不能按 issue_id 或问题内容合并历史记录。
+    issues = task.issues
+    grouped: Dict[str, List[int]] = {}
+    for index, issue in enumerate(issues):
+        grouped.setdefault(issue.file, []).append(index)
 
     layer_rank: Dict[str, Dict[str, int]] = {
         rel: {lid: idx for idx, lid in enumerate(layer_ids_by_file[rel])}
@@ -105,10 +193,10 @@ def plan_numbering(
     }
 
     total_steps = len(pages) + 1
-    ordered: List[Issue] = []
-    orphans: List[Issue] = []
+    ordered: List[int] = []
+    orphans: List[int] = []
     # 有问题标记的图层：撤销「未通过」标记时跳过这些图层（集合查询，O(1)）
-    issue_layers = {(issue.file, issue.layer_id) for issue in task.issues}
+    issue_layers = {(issue.file, issue.layer_id) for issue in issues}
     reset_layers: List[Tuple[str, str]] = []
 
     for i, (rel, row) in enumerate(pages.items()):
@@ -117,77 +205,76 @@ def plan_numbering(
             f"检查问题编号（{i + 1}/{len(pages)}）：{task.files[row].file_name}",
         )
         # 标记未通过但没有注明问题的图层：收集起来，由主线程改回未监制
-        revoked_here: set = set()
-        for lid in layer_ids_by_file.get(rel, []):
+        for lid in layer_ids_by_file.get(rel, ()):
             if task.status_of(rel, lid) == FAILED and (rel, lid) not in issue_layers:
                 reset_layers.append((rel, lid))
-                revoked_here.add(lid)
-        # 先撤销、再编号：编号只建立在「撤销后仍存在」的问题上。撤销会连带删除
-        # 被撤销图层的问题（见 set_status），拿撤销前的快照编号会把已删的问题
-        # 重新写回任务。
-        items = [
-            issue for issue in grouped.get(rel, [])
-            if issue.layer_id not in revoked_here
-        ]
+        items = grouped.get(rel)
         if not items:
             continue
         ranks = layer_rank.get(rel)
-        known: List[Issue] = []
-        for issue in items:
-            if ranks is None:
-                # 该 PSD 未扫描图层（解析失败等）：保留问题，排在文件末尾
-                known.append(issue)
-            elif issue.layer_id in ranks:
-                known.append(issue)
+        known: List[int] = []
+        for index in items:
+            # 未扫描的文件仍保留问题，扫描成功后才能确定图层已不存在。
+            if ranks is None or issues[index].layer_id in ranks:
+                known.append(index)
             else:
-                # 图层已不存在（PSD 被改动）→ 归属不明，排到最后
-                orphans.append(issue)
+                orphans.append(index)
         known.sort(
-            key=lambda x: (
-                ranks.get(x.layer_id, _RANK_MISSING) if ranks else _RANK_MISSING,
-                x.issue_no,
+            key=lambda index: (
+                ranks[issues[index].layer_id] if ranks is not None else _RANK_MISSING,
+                issues[index].issue_no,
             )
         )
         ordered.extend(known)
 
     # 任务文件列表之外的问题（PSD 已从任务移除）→ 同样排在最后
-    extra = [i for i in task.issues if i.file not in pages]
-    extra.sort(key=lambda x: x.issue_no)
+    extra = [index for index, issue in enumerate(issues) if issue.file not in pages]
+    extra.sort(key=lambda index: issues[index].issue_no)
     orphans.extend(extra)
 
     _emit(progress_cb, len(pages), total_steps, "重排问题编号…")
-    all_items = ordered + orphans
-    entries: List[Tuple[Issue, int]] = []
-    fixed = 0
-    for number, issue in enumerate(all_items, start=1):
-        if issue.issue_no != number:
-            fixed += 1
-        entries.append((issue, number))
-    _emit(progress_cb, total_steps, total_steps, "编号检查完成")
-
-    return NumberingPlan(
-        entries=entries,
-        total=len(entries),
-        fixed=fixed,
-        orphans=len(orphans),
-        files=len(pages),
-        reset_layers=reset_layers,
+    order = tuple(ordered + orphans)
+    result = _ScanResult(
+        snapshot, order, tuple(reset_layers),
+        fixed=sum(issues[index].issue_no != n for n, index in enumerate(order, 1)),
+        orphans=len(orphans), files=len(pages),
     )
+    plan = result.plan(issues)
+    _emit(progress_cb, total_steps, total_steps, "编号检查完成")
+    return plan
 
 
-def apply_numbering(task: TaskState, plan: NumberingPlan) -> int:
+def apply_numbering(
+    task: TaskState, plan: NumberingPlan, *, layer_ids_by_file: dict[str, list[str]] | None = None,
+) -> int:
     """把方案写回任务（主线程调用，返回修正的编号数量）。
 
-    先把「标记未通过但没有注明问题」的图层改回未监制，再把
+    有异步间隔时传入最新图层索引。方案过期或不匹配时抛出 NumberingConflict。
+    通过检查后先把「标记未通过但没有注明问题」的图层改回未监制，再把
     ``task.issues`` 调整为方案顺序，保证「列表顺序 = 编号顺序」，
     便于阅读与持久化。
     """
-    for rel, lid in plan.reset_layers:
+    result = plan._result
+    if not isinstance(result, _ScanResult) or not result.covers(len(result.snapshot.issues)):
+        raise NumberingConflict("编号方案无效，未修改进度。请重新检查问题编号。")
+    if not result.snapshot.matches(task, layer_ids_by_file):
+        raise NumberingConflict("任务或图层已变更，已保留当前进度。请重新检查问题编号。")
+    if plan != result.plan(task.issues):
+        raise NumberingConflict("编号方案无效，未修改进度。请重新检查问题编号。")
+    # 全部核对通过后只重排当前任务自己的对象，不写入工作线程的副本。
+    ordered = []
+    seen = set()
+    for index in result.order:
+        issue = task.issues[index]
+        # 同步调用方若把同一对象放进多行，后续行需独立副本才能分别编号。
+        ordered.append(replace(issue) if id(issue) in seen else issue)
+        seen.add(id(issue))
+    for rel, lid in result.resets:
         # set_status 会一并清掉该图层的问题；这类图层本就没有问题，空操作
         task.set_status(rel, lid, UNREVIEWED)
-    for issue, number in plan.entries:
+    for number, issue in enumerate(ordered, 1):
         issue.issue_no = number
-    task.issues = [issue for issue, _ in plan.entries]
+    task.issues = ordered
     log.info(
         "问题编号重排完成：共 %d 个，修正 %d 个，归属不明 %d 个；"
         "撤销未通过标记 %d 个图层（%d 个 PSD）",

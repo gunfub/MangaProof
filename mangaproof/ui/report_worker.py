@@ -18,41 +18,29 @@ worker 自持文档字典，不改动预加载协调器的文档缓存（图层�
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
 from pathlib import Path
-from threading import Event
-from typing import Dict, List, Optional
-
-from PySide6.QtCore import QThread, Signal
+from typing import Dict, Final, List, Optional
 
 from mangaproof.config.paths import current_paths, use_paths
 from mangaproof.psd.document import PSDDocument
 from mangaproof.report.generator import ReportCancelled, generate_report
+from mangaproof.report.results import ReportResult, ResultKind
 from mangaproof.review.state import TaskState
+from mangaproof.ui.worker_handle import TaskWorker
 
 log = logging.getLogger("mangaproof.ui.report_worker")
 
-KIND_OK = "ok"                 # 生成完成
-KIND_CANCELLED = "cancelled"   # 用户取消
+KIND_OK: Final = ResultKind.OK.value
+KIND_CANCELLED: Final = ResultKind.CANCELLED.value
 
 
-@dataclass
-class ReportResult:
-    kind: str
-    path: Optional[Path] = None
-
-
-class ReportWorker(QThread):
+class ReportWorker(TaskWorker):
     """后台生成返修单。
 
     progress(done, total, message)：页面级进度；
     succeeded(ReportResult)：完成（含用户取消）；
     failed(str)：致命错误。
     """
-
-    progress = Signal(int, int, str)
-    succeeded = Signal(object)
-    failed = Signal(str)
 
     def __init__(
         self,
@@ -78,15 +66,13 @@ class ReportWorker(QThread):
         self._image_format = image_format
         self._image_quality = image_quality
         self._hide_clean_files = hide_clean_files
-        self._cancel = Event()
-
-    def request_cancel(self) -> None:
-        self._cancel.set()
 
     # -- 线程入口 ----------------------------------------------------------
 
     def run(self) -> None:
         try:
+            if self.cancel_requested():
+                raise ReportCancelled()
             with use_paths(self._paths):
                 generate_report(
                     self._task,
@@ -94,37 +80,33 @@ class ReportWorker(QThread):
                     self._out_path,
                     self._image_provider,
                     progress_cb=self._cb,
-                    cancel_requested=self._cancel.is_set,
+                    cancel_requested=self.cancel_requested,
                     image_format=self._image_format,
                     image_quality=self._image_quality,
                     hide_clean_files=self._hide_clean_files,
                 )
         except ReportCancelled:
             log.info("返修单生成已取消：%s", self._out_path)
-            self.succeeded.emit(ReportResult(kind=KIND_CANCELLED))
+            self.succeeded.emit(ReportResult(kind=ResultKind.CANCELLED))
             return
         except Exception as exc:
             log.exception("生成返修单失败：%s", self._out_path)
-            self.failed.emit(str(exc))
+            self.failed.emit(str(exc) or type(exc).__name__)
             return
-        self.succeeded.emit(ReportResult(kind=KIND_OK, path=self._out_path))
+        self.succeeded.emit(ReportResult(kind=ResultKind.OK, path=self._out_path))
 
     # -- 内部 --------------------------------------------------------------
 
     def _cb(self, done: int, total: int, message: str) -> None:
         """最后一次进度在 PDF 写入后发出，此时已无法取消。"""
         self.progress.emit(done, total, message)
-        if done < total and self._cancel.is_set():
+        if done < total and self.cancel_requested():
             raise ReportCancelled()
 
     def _image_provider(self, rel: str):
         """按需提供文档对象（仅在本线程内创建，不动主窗口缓存）。"""
         doc = self._docs.get(rel)
         if doc is None:
-            try:
-                doc = PSDDocument(self._base_dir / rel, layer_cache=self._layer_cache)
-            except Exception:
-                log.exception("无法读取该 PSD 文件：%s", rel)
-                return None
+            doc = PSDDocument(self._base_dir / rel, layer_cache=self._layer_cache)
             self._docs[rel] = doc
         return doc

@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Optional
 
@@ -923,8 +924,9 @@ class SchemeManagerDialog(QDialog):
             QMessageBox.warning(self, "保存方案失败", str(exc))
             try:
                 self._store.refresh()
-            except Exception:  # pragma: no cover - 极端兜底
-                pass
+            except Exception:
+                # 刷新只用于同步已落盘的部分，保留当前草稿供用户重试。
+                logging.getLogger(__name__).exception("保存方案失败（%s）后刷新方案列表也失败", exc)
             return
 
         self.active_name_after = self._active_name

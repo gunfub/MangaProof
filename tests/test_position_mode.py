@@ -329,6 +329,8 @@ def test_mode_round_trip_keeps_split_background_result(window, failed):
         try:
             open_stub(window, doc)
             assert started.wait(5)
+            # 首帧合成图已交付，以下只观察定位模式切换期间的背景图注入。
+            inject.reset_mock()
             _set_mode(window, POSITION_VISUAL)
             _set_mode(window, POSITION_FAST)
             assert window.viewer.split_mode

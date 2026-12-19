@@ -14,16 +14,28 @@ from mangaproof.psd.document import PSDDocument
 from mangaproof.ui import task_loader
 
 
-class StubDocument:
+class StubDocument(PSDDocument):
     """画布和图层定位测试不依赖真实解码器。"""
 
     all_layers_warmed = True
     bg_error = None
 
     def __init__(self, layers, *, size=(2000, 3000), bg_id=None):
-        self.layers = layers
+        self._test_layers = layers
         self.size = size
         self._bg_id = bg_id
+
+    @property
+    def layers(self):
+        return self._test_layers
+
+    @property
+    def size(self):
+        return self._test_size
+
+    @size.setter
+    def size(self, value):
+        self._test_size = value
 
     def has_bg(self):
         return True
@@ -66,7 +78,7 @@ def wait_for_document(window, name: str) -> None:
     raise AssertionError(f"等待 {name} 超时，当前窗口为 {window.windowTitle()}")
 
 
-def open_stub(window, doc: StubDocument | PSDDocument, name: str = "001.psd") -> None:
+def open_stub(window, doc: PSDDocument, name: str = "001.psd") -> None:
     doc.path = window.settings_manager.path.parent / name
     doc.path.touch()
     with (

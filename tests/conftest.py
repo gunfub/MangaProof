@@ -9,6 +9,14 @@ import pytest
 
 
 @pytest.fixture
+def no_keyring(monkeypatch):
+    """隔离默认凭据库，允许用例在公开存取入口传入独立的内存后端。"""
+    from mangaproof.utils import credential_store
+
+    monkeypatch.setattr(credential_store, "desktop_keyring", lambda: None)
+
+
+@pytest.fixture
 def isolated_update_cache(tmp_path: Path, monkeypatch) -> Path:
     """安装成功和升级缓存清理都可能递归删除目录，先验证各自的实际目标。"""
     from mangaproof_shared import platform_dirs

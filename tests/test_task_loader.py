@@ -9,6 +9,7 @@ from psd_tools import PSDImage
 
 from mangaproof.psd.document import PSDDocument
 from mangaproof.review import persistence
+from mangaproof.review.recovery import ACTION_IGNORE_DIFFERENCES
 from mangaproof.ui.task_loader import (
     KIND_CANCELLED,
     KIND_MISMATCH,
@@ -16,6 +17,7 @@ from mangaproof.ui.task_loader import (
     KIND_OK,
     KIND_TASK_FILE_ERROR,
     TaskLoadWorker,
+    TaskRecoveryWorker,
 )
 
 
@@ -87,6 +89,20 @@ def test_cancel_on_verification_stops_before_parse(selection, details):
     assert progress.read_bytes() == before
 
 
+@pytest.mark.parametrize("recover", [False, True])
+def test_already_cancelled_workers_skip_io_and_emit_only_cancelled(selection, recover):
+    mode, path, progress, task = selection
+    path = path.parent / "missing"
+    if recover:
+        worker = TaskRecoveryWorker(mode, path, ACTION_IGNORE_DIFFERENCES, task)
+    else:
+        worker = TaskLoadWorker(mode, path)
+    worker.request_cancel()
+    worker.request_cancel()
+    result, messages = _run(worker)
+    assert result.kind == KIND_CANCELLED and not messages and not progress.exists()
+
+
 def test_invalid_progress_can_be_bypassed_without_writing(selection):
     mode, path, progress, task = selection
     if mode == "single":
@@ -153,8 +169,6 @@ def test_unreadable_initial_page_keeps_window_around_first_success(tmp_path, sav
 @pytest.mark.parametrize("recover", [False, True])
 def test_worker_uses_preload_window_from_creation_thread(tmp_path, recover):
     """加载和恢复进入没有 UI 上下文的线程后也应只保留 Android 的三页。"""
-    from mangaproof.review.recovery import ACTION_IGNORE_DIFFERENCES
-    from mangaproof.ui.task_loader import TaskRecoveryWorker
     from mangaproof.utils.platform import PlatformFacts, use_platform
 
     files = [tmp_path / f"{i}.psd" for i in range(7)]

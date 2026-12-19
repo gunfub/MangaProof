@@ -9,11 +9,13 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
+import logging
+import subprocess
 import sys
+import traceback
 from pathlib import Path
 
+import httpcore
 import httpx
 import pytest
 
@@ -114,6 +116,148 @@ def test_probe_size_failure_is_not_fatal():
     assert sources.probe_size("https://x/y", transport=transport) is None
 
 
+def test_probe_failures_do_not_disclose_credentials(caplog):
+    caplog.set_level(logging.DEBUG)
+    secret = "request-secret"
+
+    def fail(request):
+        raise httpx.ConnectTimeout(f"{secret} {request.url}", request=request)
+
+    transport = httpx.MockTransport(fail)
+    assert sources.probe_size(f"https://cdn.invalid/{secret}", transport=transport) is None
+    plan = sources.r2_plan(version=VERSION, target=TARGET, branch="stable", transport=transport)
+    assert plan.sha256 is None and plan.notes
+    with pytest.raises(NetworkError, match="ConnectTimeout") as exc:
+        sources.github_plan(version=VERSION, target=TARGET, transport=transport, token=secret)
+    assert secret not in "".join(traceback.format_exception(exc.value)) + caplog.text
+    assert "ConnectTimeout" in caplog.text
+
+
+def test_proxy_probe_handles_only_expected_failures(monkeypatch):
+    proxy = "http://user:request-secret@proxy.invalid:8080"
+
+    def respond(request):
+        assert request.method == "HEAD"
+        assert request.extensions["timeout"] == dict(connect=5, read=5, write=5, pool=5)
+        if fault:
+            raise fault
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", staticmethod(transport.handle_async_request),
+    )
+    fault = None
+    assert not sources.probe_proxy("")[0]
+    ok, message = sources.probe_proxy("invalid://user:request-secret@proxy.invalid")
+    assert not ok and "代理" in message and "request-secret" not in message
+    ok, message = sources.probe_proxy(proxy, timeout=5)
+    assert ok and "404" in message
+    fault = httpx.ProxyError(f"failed {proxy}")
+    ok, message = sources.probe_proxy(proxy, timeout=5)
+    assert not ok and "ProxyError" in message and "request-secret" not in message
+    fault = RuntimeError("unexpected")
+    with pytest.raises(RuntimeError, match="unexpected"):
+        sources.probe_proxy(proxy, timeout=5)
+
+
+def test_socks_handshake_error_is_a_safe_proxy_failure(monkeypatch, caplog):
+    """模拟 TCP 返回一段非法握手，保留真实 SOCKS 协商和异常映射。"""
+    caplog.set_level(logging.DEBUG)
+    attempts = []
+
+    async def connect(backend, host, port, **kwargs):
+        attempts.append((host, port))
+        return httpcore.AsyncMockStream([b"malformed-reply"])
+
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+    proxy = "socks5://user:socks-secret@proxy.invalid:1080"
+    ok, message = sources.probe_proxy(proxy)
+    assert not ok and "SOCKS5" in message
+    assert sources.probe_size("https://cdn.invalid/pkg", proxy=proxy) is None
+    with pytest.raises(NetworkError, match="SOCKS5") as exc:
+        sources.github_plan(version=VERSION, target=TARGET, proxy=proxy)
+    assert attempts == [("proxy.invalid", 1080)] * 3
+    assert "socks-secret" not in message + caplog.text + "".join(traceback.format_exception(exc.value))
+
+
+@pytest.mark.parametrize("field", ["username", "password"])
+@pytest.mark.parametrize("unit", ["a", "汉"])
+@pytest.mark.parametrize("size", [255, 256])
+def test_socks_auth_limit_is_per_field_in_bytes(monkeypatch, caplog, field, unit, size):
+    caplog.set_level(logging.DEBUG)
+    attempts = []
+
+    async def connect(backend, host, port, **kwargs):
+        attempts.append((host, port))
+        return httpcore.AsyncMockStream([
+            b"\x05\x02", b"\x01\x00", b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x50",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+        ])
+
+    monkeypatch.setattr(httpcore.AnyIOBackend, "connect_tcp", connect)
+    long_value = unit * (255 // len(unit.encode())) + ("x" if size == 256 else "")
+    assert len(long_value.encode()) == size
+    user = long_value if field == "username" else "other-secret"
+    password = long_value if field == "password" else "other-secret"
+    proxy = f"socks5://{user}:{password}@proxy.invalid:1080"
+    ok, message = sources.probe_proxy(proxy)
+    if size == 255:
+        assert ok and attempts == [("proxy.invalid", 1080)]
+    else:
+        assert not ok and "SOCKS5" in message and "255" in message
+        with pytest.raises(NetworkError, match="255") as exc:
+            sources.github_plan(version=VERSION, target=TARGET, proxy=proxy)
+        message += "".join(traceback.format_exception(exc.value))
+        assert not attempts
+    assert user not in message + caplog.text and password not in message + caplog.text
+
+
+def test_http_proxy_credentials_have_no_socks_length_limit(monkeypatch):
+    transport = httpx.MockTransport(lambda request: httpx.Response(200))
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", staticmethod(transport.handle_async_request),
+    )
+    assert sources.probe_proxy(f"http://user:{'a' * 256}@proxy.invalid:8080")[0]
+
+
+def test_socksio_is_optional_for_non_socks_requests():
+    program = """
+import sys
+sys.modules["socksio"] = None
+import httpx
+from mangaproof.update import sources
+
+def unexpected(*args):
+    raise AssertionError("unexpected network transport")
+
+httpx.AsyncHTTPTransport.handle_async_request = unexpected
+mock = httpx.MockTransport(lambda request: httpx.Response(200, headers={"Content-Length": "10"}))
+assert sources.probe_size("https://cdn.invalid", transport=mock) == 10
+ok, message = sources.probe_proxy("socks5://user:secret@proxy.invalid:1080")
+assert not ok and "代理" in message and "secret" not in message
+"""
+    subprocess.run([sys.executable, "-c", program], cwd=ROOT, check=True, timeout=10)
+
+
+@pytest.mark.parametrize("scheme", ["http", "https", "socks5"])
+def test_explicit_proxy_cannot_bypass_injected_transport(monkeypatch, scheme):
+    def unexpected(*args):
+        pytest.fail("含代理配置的请求绕过了指定的离线传输")
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", unexpected)
+    proxy = f"{scheme}://proxy.invalid:8080"
+    transport, seen = sequence_router([
+        httpx.Response(302, headers={"Location": "https://cdn.invalid/pkg"}),
+        httpx.Response(404),
+    ])
+    ok, message = sources.probe_proxy(proxy, transport=transport)
+    assert ok and "404" in message
+    assert [str(req.url) for req in seen] == [sources.PROXY_TEST_URL, "https://cdn.invalid/pkg"]
+    assert not sources.probe_proxy("invalid://proxy.invalid", transport=transport)[0]
+    assert len(seen) == 2
+
+
 # --- GitHub ------------------------------------------------------------------
 
 def github_payload(digest: str | None = "sha256:" + SHA, name: str = FILENAME) -> dict:
@@ -164,6 +308,14 @@ def test_github_plan_missing_asset():
     with pytest.raises(DownloadError) as exc:
         sources.github_plan(version=VERSION, target=TARGET, transport=transport)
     assert FILENAME in str(exc.value)
+
+
+@pytest.mark.parametrize("payload", [[], {"assets": 123}, {"assets": [None]}])
+def test_invalid_github_payload_is_not_retried_anonymously(payload):
+    transport, record = router({"https://api.github.com/": httpx.Response(200, json=payload)})
+    with pytest.raises(NetworkError, match="响应结构异常"):
+        sources.github_plan(version=VERSION, target=TARGET, transport=transport, token="test")
+    assert len(record) == 1
 
 
 # --- GitHub Token（2026-10-20） ----------------------------------------------
@@ -255,8 +407,6 @@ def test_anonymous_rate_limit_hint_points_to_token_field():
 
 def test_github_token_never_reaches_logs(caplog):
     """需求 §16 的延伸：Token 不进日志（连脱敏前的原文都不行）。"""
-    import logging
-
     caplog.set_level(logging.DEBUG, logger="mangaproof.update")
     token = "ghp_supersecret_do_not_log"
     transport, _ = sequence_router([

@@ -521,12 +521,10 @@ def test_invalid_invocation_cannot_trigger_recovery_before_validation(tmp_path, 
 
 
 def test_cli_failure_does_not_show_previous_success_as_reason(tmp_path, monkeypatch, capsys):
-    from updater import main
+    from updater import main, ui
 
     env = committed_with_partial_old(tmp_path)
-    monkeypatch.setattr(main, "setup_logging", lambda args: None)
-    monkeypatch.setattr(main, "install_excepthooks", lambda: None)
-    monkeypatch.setattr(main, "run", lambda options: ExitCode.ROLLBACK_FAILED)
+    monkeypatch.setattr(ui, "run_with_ui", lambda *args, **kwargs: ExitCode.ROLLBACK_FAILED)
     code = main.main([
         "--install-dir", str(env.install), "--package", str(env.package),
         "--data-backup", str(env.backup), "--success-marker", str(env.marker),

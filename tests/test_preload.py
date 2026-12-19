@@ -3,7 +3,9 @@
 
 """用文档的就绪状态、资源释放与消费者实际取得的请求验证预加载，不依赖 Qt。"""
 
+from concurrent.futures import CancelledError
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -22,6 +24,7 @@ from mangaproof.preload import (
     PreloadProgress,
     PreloadQueue,
 )
+from mangaproof.psd.layer_model import LayerInfo
 from mangaproof.review.session import TaskSession
 from mangaproof.review.state import FileRecord, TaskState
 
@@ -85,6 +88,150 @@ def visit(session, pages, name):
         assert pages.finish_open(request.job) is request
     assert session.select(request.target)
     return request.document
+
+
+@pytest.mark.parametrize("error", [MemoryError, CancelledError, RuntimeError, TypeError, IndexError])
+def test_reopen_after_eviction_keeps_original_position_and_permits_retry(monkeypatch, error):
+    session, pages, _ = book(monkeypatch, offsets=())
+    visit(session, pages, "0.psd")
+    current = visit(session, pages, "1.psd")
+    pages.schedule(FAST, PreloadQueue())
+    with monkeypatch.context() as patch:
+        reopen = Mock(side_effect=error("重开失败"))
+        patch.setattr(preload, "PSDDocument", reopen)
+        assert pages.request_file("0.psd", FAST) is None
+        reopen.assert_called_once()
+    assert pages.current is current and session.position.file == "1.psd" and not pages.opening
+    visit(session, pages, "0.psd")
+    assert session.position.file == "0.psd"
+
+
+@pytest.mark.parametrize("error", [TypeError, IndexError, AttributeError, LookupError])
+def test_bad_neighbor_tree_does_not_abort_scheduling_other_pages(monkeypatch, error):
+    session, pages, _ = book(monkeypatch, offsets=(1, 2))
+    current = visit(session, pages, "0.psd")
+    queue = PreloadQueue()
+    with monkeypatch.context() as patch:
+        ready = Document(Path("2.psd"))
+        patch.setattr(preload, "PSDDocument", Mock(side_effect=[error(), ready]))
+        pages.schedule(FAST, queue)
+    assert pages.current is current and session.position.file == "0.psd"
+    assert pages.progress == PreloadProgress(1, 2)
+    assert queue.take().document is ready
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_active_open_shares_merge_across_cancel_and_replan(monkeypatch, in_flight):
+    session, pages, _ = book(monkeypatch, offsets=(1, 2))
+    current = visit(session, pages, "0.psd")
+    queue = PreloadQueue()
+    pages.schedule(FAST, queue)
+    if in_flight:
+        queue.take()  # 1.psd
+        shared = queue.take()
+    old = pages.request_file("2.psd", FAST)
+    assert old.wait_for is not None
+    if in_flight:
+        assert old.wait_for is shared
+    else:
+        shared = old.wait_for
+    queue.set_open(old.wait_for)
+    assert pages.cancel() is old
+    queue.set_open(None)
+    retry = pages.request_file("2.psd", FAST)
+    assert retry.job is not old.job and retry.wait_for is shared
+    queue.set_open(retry.wait_for)
+    pages.schedule(VISUAL, queue)
+    visual = pages.replan_open_file(VISUAL)
+    assert visual.wait_for is shared and visual.job is not retry.job
+    queue.set_open(visual.wait_for)
+    if not in_flight:
+        assert queue.take() is shared
+    assert pages.finish_open(old.job) is None and pages.finish_open(retry.job) is None
+    shared.document.merged = True
+    assert pages.finish_preload(shared)
+    assert pages.finish_shared_open(shared, queue, ok=True) is None
+    layer = queue.take()
+    assert layer.kind == "layer" and layer.layer_id == "a"
+    assert layer.document is shared.document and pages.current is current
+    assert pages.finish_open(layer).target == visual.target
+    assert not pages.finish_preload(shared)
+
+
+def test_open_can_share_busy_neighbor_even_after_window_moved(monkeypatch):
+    session, pages, _ = book(monkeypatch, offsets=(1,))
+    queue = PreloadQueue()
+    visit(session, pages, "0.psd")
+    pages.schedule(FAST, queue)
+    shared = queue.take()
+    shared.document.busy = True
+    visit(session, pages, "8.psd")
+    pages.schedule(FAST, queue)
+    assert "1.psd" not in pages.retained
+    request = pages.request_file("1.psd", FAST)
+    assert request.wait_for is shared
+    queue.set_open(shared)
+    shared.document.busy = False
+    pages.retry_evictions()
+    assert not shared.document.evicted and "1.psd" in pages.retained
+    assert pages.finish_preload(shared)
+    assert pages.finish_shared_open(shared, queue, ok=True) is request
+
+
+def test_repeated_file_entry_only_queues_one_display_conversion(monkeypatch):
+    session, pages, _ = book(monkeypatch, offsets=(1, 2))
+    session.task.files[2] = session.task.files[1]
+    visit(session, pages, "0.psd")
+    queue = PreloadQueue()
+    pages.schedule(FAST, queue)
+    request = pages.request_file("1.psd", FAST)
+    queue.set_open(request.wait_for)
+    assert queue.take() is request.wait_for
+    assert queue.take().kind == "extra"
+
+
+def test_merged_pixels_alone_cannot_commit_fast_page_after_failed_conversion(monkeypatch):
+    session, pages, _ = book(monkeypatch, offsets=(1,))
+    current = visit(session, pages, "0.psd")
+    queue = PreloadQueue()
+    pages.schedule(FAST, queue)
+    merged = queue.take()
+    merged.document.merged = True
+    pending = pages.request_file("1.psd", FAST)
+    assert pending.job is not None and pages.current is current
+    pages.cancel()
+    assert pages.finish_preload(merged, ok=False)
+    first = pages.request_file("1.psd", FAST)
+    assert first.job is not None
+    assert pages.finish_open(first.job, ok=False) is first
+    assert pages.current is current and session.position.file == "0.psd"
+    retry = pages.request_file("1.psd", FAST)
+    assert retry.job is not None and retry.job is not first.job
+    assert pages.finish_open(retry.job, ok=True) is retry
+    assert pages.request_file("1.psd", FAST).job is None
+
+
+@pytest.mark.parametrize("alpha", [True, False])
+def test_failed_front_warm_is_not_retried_until_next_selection(alpha):
+    doc = Document(Path("broken.psd"))
+    layer = LayerInfo("a", "标题", (2, 3, 6, 7), True, "type")
+    doc.layers = [layer]
+    doc.mark_all_layers_warmed = Mock()
+    pixels = Mock(side_effect=[OSError("坏通道"), np.ones((4, 4))])
+    layer.image_loader = pixels
+    doc.layer_image = lambda _: layer.load_image()
+    if alpha:
+        layer.bounds_loader = Mock(side_effect=OSError("坏 alpha"))
+
+    PreloadJob("broken.psd", "open", doc, "a").warm_layers()
+    assert not layer.has_visual_bounds()
+    assert layer.visual_bounds() is None
+    PreloadJob("broken.psd", "extra", doc, WARM_ALL).warm_layers()
+    assert layer.visual_bounds() is None
+    pixels.assert_called_once()
+    PreloadJob("broken.psd", "open", doc, "a").warm_layers()
+    assert layer.has_visual_bounds() and layer.visual_bounds() == (0, 0, 4, 4)
+    assert pixels.call_count == 2
 
 
 @pytest.mark.parametrize(("offsets", "expected"), [

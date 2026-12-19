@@ -251,35 +251,21 @@ class LoggingReporter(Reporter):
 # tkinter 可用性
 # --------------------------------------------------------------------------- #
 
-_TK_REASON: str | None = None
-
-
 def tkinter_available() -> bool:
     """tkinter 是否可用（缺失时安装器必须优雅降级，不能崩）。"""
     return tkinter_unavailable_reason() is None
 
 
 def tkinter_unavailable_reason() -> str | None:
-    """不可用原因（None 表示可用）；结果会被缓存。"""
-    global _TK_REASON
-    if _TK_REASON is not None:
-        return _TK_REASON or None
+    """检查当前图形会话，返回不可用原因（None 表示可用）。"""
     try:
         import tkinter  # noqa: F401
     except Exception as exc:  # ImportError / ModuleNotFoundError / 任何导入期错误
-        _TK_REASON = f"tkinter 不可用：{exc}"
-        return _TK_REASON
+        return f"tkinter 不可用：{exc}"
     if os.name != "nt" and sys.platform != "darwin":
         if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-            _TK_REASON = "没有图形会话（DISPLAY/WAYLAND_DISPLAY 均未设置）"
-            return _TK_REASON
-    _TK_REASON = ""
+            return "没有图形会话（DISPLAY/WAYLAND_DISPLAY 均未设置）"
     return None
-
-
-def _reset_tk_cache() -> None:  # 单测用
-    global _TK_REASON
-    _TK_REASON = None
 
 
 def _tk_errors() -> tuple[type[Exception], ...]:
@@ -444,10 +430,7 @@ def _show_dark_notice(detail: str = "") -> None:
 
 
 def _show_native_message(title: str, text: str) -> None:
-    """系统原生提示框：只在深色提示窗起不来时兜底（§83 的第三级降级）。
-
-    单测用替换本函数的方式避免真的开窗口。
-    """
+    """系统原生提示框：只在深色提示窗起不来时兜底。"""
     import tkinter as tk
     from tkinter import messagebox
 
@@ -544,6 +527,8 @@ def pick_font_family(root) -> str | None:
     或没出现在 Tk 家族表里就照旧走系统链 —— 字体问题绝不能让安装器起不来。
     一个都没有时返回 ``None``（用 Tk 默认字体，不得崩溃）。
     """
+    if root is None:
+        return None
     try:
         bundled = fonts.pick_family(root)
     except (ImportError, OSError, *_tk_errors()) as exc:

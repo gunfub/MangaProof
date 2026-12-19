@@ -3,12 +3,18 @@
 
 """用可控的惰性解码器验证文档释放与共享像素缓存的边界。"""
 
-from concurrent.futures import ThreadPoolExecutor
+import gc
+import logging
+import weakref
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from threading import Event
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from PIL import Image
 
+from mangaproof.psd import loader
 from mangaproof.psd.document import PSDDocument
 from mangaproof.psd.image_cache import LayerImageCache
 from mangaproof.psd.loader import NoCompositeError
@@ -169,6 +175,80 @@ def test_failed_merged_preparation_is_cached_until_release(tmp_path, release, ca
     getattr(doc, release)()
     assert not doc.has_merged()
     assert doc.merged_np().shape == (4, 4, 4) and source.reads == 2
+
+
+def test_merged_failure_preserves_first_cause_but_does_not_pin_decoder_frames(tmp_path):
+    buffers = []
+
+    class BrokenSource(Source):
+        def topil(self):
+            pixels = np.zeros((4, 4, 4))
+            buffers.append(weakref.ref(pixels))
+            raise OSError("截断的通道")
+
+    doc = PSDDocument(tmp_path / "broken.psd", BrokenSource())
+    with pytest.raises(NoCompositeError) as caught:
+        doc.merged_np()
+    assert isinstance(caught.value.__cause__, OSError)
+    del caught
+    with pytest.raises(NoCompositeError, match="截断的通道"):
+        doc.merged_np()
+    gc.collect()
+    assert len(buffers) == 1 and buffers[0]() is None
+
+
+@pytest.mark.parametrize("stage", ["fast", "merged", "background"])
+@pytest.mark.parametrize("error", [MemoryError, CancelledError, RuntimeError])
+def test_interrupted_read_has_no_fallback_or_negative_cache(tmp_path, monkeypatch, stage, error):
+    source = Source([Raster()])
+    doc = PSDDocument(tmp_path / "retry.psd", source)
+    fast = Mock(return_value=None)
+    monkeypatch.setattr(loader, "get_merged_pil_fast", fast)
+    source.topil = Mock(wraps=source.topil)
+    layer = source[0]
+    layer.topil = Mock(wraps=layer.topil)
+    layer.composite = Mock(return_value=Image.new("RGBA", (4, 4)))
+    failing = {"fast": fast, "merged": source.topil, "background": layer.topil}[stage]
+    failing.side_effect = error("中断")
+    with pytest.raises(error, match="中断"):
+        doc.prepare_images()
+    assert not doc.has_bg() and doc.bg_error is None
+    layer.composite.assert_not_called()
+    if stage != "background":
+        assert not doc.has_merged()
+        layer.topil.assert_not_called()
+    if stage == "fast":
+        source.topil.assert_not_called()
+    failing.side_effect = None
+    doc.prepare_images()
+    assert doc.bg_image() is not None and doc.merged_np().shape == (4, 4, 4)
+    assert failing.call_count == 2
+
+
+def test_pillow_read_error_is_diagnosed_and_only_corruption_falls_back(tmp_path, monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG, logger=loader.log.name)
+    source = Source()
+    source.topil = Mock(wraps=source.topil)
+    doc = PSDDocument(tmp_path / "fallback.psd", source)
+    failure = Mock(side_effect=[MemoryError(), OSError("格式不支持")])
+    monkeypatch.setattr(Image, "open", failure)
+    with pytest.raises(MemoryError):
+        doc.merged_np()
+    source.topil.assert_not_called()
+    assert doc.merged_np().shape == (4, 4, 4)
+    assert "fallback.psd" in caplog.text and "格式不支持" in caplog.text
+    source.topil.assert_called_once()
+
+
+def test_interrupted_tree_scan_does_not_publish_a_partial_background(tmp_path):
+    layer = Raster()
+    layer.is_visible = Mock(side_effect=[MemoryError, True])
+    doc = PSDDocument(tmp_path / "retry.psd", Source([layer]))
+    with pytest.raises(MemoryError):
+        doc.prepare_bg()
+    assert not doc.has_bg() and doc.bg_error is None and layer.reads == 0
+    doc.prepare_bg()
+    assert doc.bg_image() is not None and layer.reads == 1
 
 
 @pytest.mark.parametrize("read", ["layer_image", "bg_image"])

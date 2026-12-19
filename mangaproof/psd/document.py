@@ -53,13 +53,8 @@ class PSDDocument:
         return self._resource.has_merged()
 
     def merged_np(self) -> np.ndarray:
-        """PSD 自带的合成图（RGBA），无法读取时抛出已缓存的异常。"""
-        result = self._resource.read_merged()
-        if isinstance(result, NoCompositeError):
-            raise NoCompositeError(str(result)) from result
-        if isinstance(result, Exception):
-            raise result
-        return result
+        """PSD 自带的合成图（RGBA），不可用时抛出 NoCompositeError。"""
+        return self._resource.read_merged()
 
     def prepare_images(self) -> None:
         """后台预加载。合成图失败不影响独立的背景图读取。"""
@@ -68,10 +63,11 @@ class PSDDocument:
             self.prepare_bg()
 
     def prepare_merged(self) -> None:
-        """阶段 A 只提取合成图。前台通过 merged_np 读取原始错误。"""
-        result = self._resource.read_merged()
-        if isinstance(result, Exception):
-            log.warning("无法预加载合成图：%s", self.name, exc_info=result)
+        """阶段 A 只提取合成图，缺图时前台仍可通过 merged_np 读取原因。"""
+        try:
+            self._resource.read_merged()
+        except NoCompositeError:
+            log.warning("无法预加载合成图：%s", self.name, exc_info=True)
 
     def prepare_bg(self) -> None:
         """阶段 B 提取背景图，后台失败可通过 bg_error 查询。"""

@@ -14,9 +14,12 @@
 
 from __future__ import annotations
 
-import json
+import logging
 import sys
+import traceback
+from contextvars import Context
 from pathlib import Path
+from urllib.parse import quote, quote_plus
 
 import httpx
 import pytest
@@ -175,6 +178,15 @@ def test_invalid_json_becomes_network_error():
         )
 
 
+@pytest.mark.parametrize("payload", [[], {}, {"code": None}, {"code": 0, "data": []}])
+def test_bad_api_payload_is_an_explicit_network_error(payload):
+    with pytest.raises(NetworkError, match="检查更新失败"):
+        check_update(
+            target=TARGET, channel="stable", current_version="1.0.0",
+            transport=make_transport(payload),
+        )
+
+
 # --- 下载阶段（带 CDK） -----------------------------------------------------
 
 def test_fetch_download_info_sends_cdk_and_user_agent():
@@ -237,33 +249,110 @@ def test_missing_url_in_response_is_an_error():
         )
 
 
-def test_cdk_never_appears_in_error_text():
-    """需求 §16：CDK 不进错误日志/traceback。"""
+@pytest.mark.parametrize("failure", ["connect", "http", "business", "json", "version"])
+def test_cdk_never_appears_in_error_text(caplog, failure):
+    """需求 §16：检查异常链、HTTP 客户端日志与用户可见报错。"""
+    caplog.set_level(logging.DEBUG)
+    errors = {
+        "connect": (NetworkError, "ConnectError"),
+        "http": (NetworkError, "HTTP 502"),
+        "business": (MirrorChyanError, "bad input"),
+        "json": (NetworkError, "JSON"),
+        "version": (VersionInfoError, "版本信息异常"),
+    }
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if failure == "http":
+            return httpx.Response(502)
+        if failure == "business":
+            return httpx.Response(200, json={"code": 9999, "msg": f"bad input {SECRET_CDK}"})
+        if failure == "json":
+            return httpx.Response(200, content=b"not json")
+        if failure == "version":
+            return httpx.Response(200, json=ok_payload(version_name=SECRET_CDK))
         raise httpx.ConnectError(f"failed to connect: {request.url}")
 
-    with pytest.raises(NetworkError) as exc:
+    error, reason = errors[failure]
+    with pytest.raises(error, match=reason) as exc:
         fetch_download_info(
             target=TARGET, channel="stable", cdk=SECRET_CDK,
             transport=httpx.MockTransport(handler),
         )
-    assert SECRET_CDK not in str(exc.value)
-    assert "[REDACTED]" in str(exc.value)
+    assert SECRET_CDK not in "".join(traceback.format_exception(exc.value)) + caplog.text
+    assert "[REDACTED]" in caplog.text
+    if failure == "connect":
+        assert "[REDACTED]" in str(exc.value)
 
 
-def test_mirrorchyan_client_ignores_env_proxy(monkeypatch):
-    """需求 §29：MirrorChyan 不使用用户配置的代理（连环境变量也不看）。"""
-    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
-    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+@pytest.mark.parametrize("version", [True, False])
+def test_no_encoded_cdk_echo_in_error_details(caplog, version):
+    caplog.set_level(logging.DEBUG)
+    cdk = f"{SECRET_CDK} &+/汉"
+    echoes = [cdk, quote(cdk, safe=""), quote_plus(cdk), quote(cdk), quote(cdk).lower()]
+    echoed = "invalid input " + " ".join(echoes)
+    if version:
+        payload = ok_payload(version_name=echoed)
+        expected = VersionInfoError
+    else:
+        payload = {"code": 9999, "msg": echoed}
+        expected = MirrorChyanError
+    with pytest.raises(expected) as exc:
+        fetch_download_info(
+            target=TARGET, channel="stable", cdk=cdk, transport=make_transport(payload),
+        )
+    details = exc.value.raw_version if version else exc.value.server_msg
+    assert "invalid input" in details
+    assert SECRET_CDK not in details + caplog.text + "".join(traceback.format_exception(exc.value))
+
+
+@pytest.mark.parametrize("checking", [True, False])
+def test_mirrorchyan_client_ignores_env_proxy(monkeypatch, caplog, checking):
+    """不注入 transport，确保 httpx 真实执行代理配置及重定向。"""
+    caplog.set_level(logging.DEBUG)
+    for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(key, "invalid://env-proxy")
     seen: list[httpx.Request] = []
-    check_update(
-        target=TARGET, channel="stable", current_version="1.0.0",
-        transport=make_transport(ok_payload(), record=seen),
-    )
-    # MockTransport 收到请求即说明没有被环境变量代理拦走；
-    # 同时确认 client 关闭了 trust_env（构造处断言，避免只测到表象）
-    from mangaproof.update import mirrorchyan
 
-    with mirrorchyan._client() as client:
-        assert client.trust_env is False
+    def respond(request):
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"Location": "/release"})
+        return httpx.Response(200, json=ok_payload(url="https://cdn.invalid/pkg"))
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", staticmethod(transport.handle_async_request),
+    )
+    if checking:
+        check_update(target=TARGET, channel="stable", current_version="1.0.0")
+        assert "cdk" not in seen[0].url.params
+    else:
+        cdk = f"one two&{SECRET_CDK}"
+        fetch_download_info(target=TARGET, channel="stable", cdk=cdk)
+        assert seen[0].url.params["cdk"] == cdk
+    assert len(seen) == 2 and seen[-1].url.path == "/release"
+    assert seen[0].headers["User-Agent"] == "MangaProof"
+    assert seen[0].headers["Accept"] == "application/json"
+    assert seen[0].extensions["timeout"] == dict(connect=10, read=20, write=10, pool=10)
+    assert SECRET_CDK not in caplog.text
+
+
+def test_interruption_restores_http_diagnostics(caplog):
+    caplog.set_level(logging.DEBUG)
+    logger = logging.getLogger("httpcore.http11")
+    original = list(logger.filters)
+
+    def interrupt(request):
+        logger.debug("Location: %s", request.url)
+        Context().run(logger.info, "unrelated request")
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        fetch_download_info(
+            target=TARGET, channel="stable", cdk=SECRET_CDK,
+            transport=httpx.MockTransport(interrupt),
+        )
+    logger.info("after interruption")
+    assert logger.filters == original
+    assert "unrelated request" in caplog.text and "after interruption" in caplog.text
+    assert SECRET_CDK not in caplog.text

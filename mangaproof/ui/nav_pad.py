@@ -18,8 +18,7 @@
   "按了没反应"的反馈，置灰能直接说明"到头了"；
 * **不做长按连发**：保持简单，真机需要再加。
 
-只在 Android 创建（由 `MainWindow._build_ui` 用 `is_android_strict()` 判定），
-桌面端不导入、不创建、布局零变化。
+主窗口根据启动时的严格平台判定，仅在 Android 上创建。
 
 实现细节
 --------
@@ -34,8 +33,10 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QGridLayout, QPushButton, QWidget
+
+from mangaproof.review.session import TaskSession
 
 #: 单个按钮边长（dp）。比桌面工具栏按钮(33dp 高)大，贴近触屏推荐的可点面积。
 BUTTON_DP = 44
@@ -77,12 +78,12 @@ class NavPad(QWidget):
 
     def __init__(self, parent: QWidget, callbacks: Optional[dict[str, Callable[[], None]]] = None):
         super().__init__(parent)
-        self._callbacks = dict(callbacks or {})
-
-        self.btn_up = self._make_button(GLYPH_UP, "上一个 PSD", "prev_file")
-        self.btn_down = self._make_button(GLYPH_DOWN, "下一个 PSD", "next_file")
-        self.btn_left = self._make_button(GLYPH_LEFT, "上一个图层", "prev_layer")
-        self.btn_right = self._make_button(GLYPH_RIGHT, "下一个图层", "next_layer")
+        self._unbound: set[QPushButton] = set()
+        callbacks = callbacks or {}
+        self.btn_up = self._make_button(GLYPH_UP, "上一个 PSD", callbacks.get("prev_file"))
+        self.btn_down = self._make_button(GLYPH_DOWN, "下一个 PSD", callbacks.get("next_file"))
+        self.btn_left = self._make_button(GLYPH_LEFT, "上一个图层", callbacks.get("prev_layer"))
+        self.btn_right = self._make_button(GLYPH_RIGHT, "下一个图层", callbacks.get("next_layer"))
 
         grid = QGridLayout(self)
         grid.setContentsMargins(0, 0, 0, 0)
@@ -94,25 +95,41 @@ class NavPad(QWidget):
         grid.addWidget(self.btn_right, 1, 2)
         # 容器透明：缝隙处的事件仍落到画布上（不影响拖拽平移/拖框）
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        parent.installEventFilter(self)
 
     # ------------------------------------------------------------------ 构造
 
-    def _make_button(self, glyph: str, tip: str, action: str) -> QPushButton:
+    def _make_button(
+        self, glyph: str, tip: str, callback: Callable[[], None] | None,
+    ) -> QPushButton:
         btn = QPushButton(glyph, self)
         btn.setFixedSize(BUTTON_DP, BUTTON_DP)
         btn.setToolTip(tip)
         btn.setStyleSheet(_BUTTON_QSS)
         # 点击不抢焦点：否则会从 Viewer / 批注输入框手里把焦点拿走
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        btn.clicked.connect(lambda _=False, a=action: self._invoke(a))
+        if callback is not None:
+            btn.clicked.connect(callback)
+        else:
+            self._unbound.add(btn)
+            btn.setEnabled(False)
         return btn
 
-    def _invoke(self, action: str) -> None:
-        callback = self._callbacks.get(action)
-        if callback is not None:
-            callback()
-
     # ------------------------------------------------------------------ 状态
+
+    def refresh(self, session: TaskSession) -> None:
+        active = session.task is not None
+        index = session.position.index
+        self.set_enabled_state(
+            can_prev_file=active and session.adjacent_file(-1) is not None,
+            can_next_file=active and session.adjacent_file(1) is not None,
+            can_prev_layer=active and session.layer_at(index - 1) is not None,
+            can_next_layer=active and session.layer_at(index + 1) is not None,
+        )
+        self.setVisible(active)
+        if active:
+            self.raise_()
+            self.reposition()
 
     def set_enabled_state(
         self,
@@ -126,12 +143,18 @@ class NavPad(QWidget):
 
         置灰而不是"点了没反应"：触屏没有键盘那种"按下去没生效"的直觉反馈。
         """
-        self.btn_up.setEnabled(can_prev_file)
-        self.btn_down.setEnabled(can_next_file)
-        self.btn_left.setEnabled(can_prev_layer)
-        self.btn_right.setEnabled(can_next_layer)
+        for button, available in (
+            (self.btn_up, can_prev_file), (self.btn_down, can_next_file),
+            (self.btn_left, can_prev_layer), (self.btn_right, can_next_layer),
+        ):
+            button.setEnabled(available and button not in self._unbound)
 
     # ------------------------------------------------------------------ 定位
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.Type.Resize and obj is self.parentWidget():
+            self.reposition()
+        return super().eventFilter(obj, event)
 
     def reposition(self) -> None:
         """贴到父控件右下角（父控件 resize 时调用）。"""

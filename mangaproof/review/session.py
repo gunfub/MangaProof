@@ -9,6 +9,7 @@ import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, TypeAlias
 
 from mangaproof.review import navigator
 from mangaproof.review.persistence import progress_path_for_folder, progress_path_for_single
@@ -16,6 +17,8 @@ from mangaproof.review.state import PASSED, UNREVIEWED, TaskState
 
 
 log = logging.getLogger(__name__)
+
+LoadMode: TypeAlias = Literal["single", "folder"]
 
 
 @dataclass(frozen=True)
@@ -31,7 +34,7 @@ class Position:
 class LoadRequest:
     """同一次打开、备份和恢复必须使用同一个目标和同一份进度快照。"""
 
-    mode: str
+    mode: LoadMode
     path: Path
     progress: Path
     source: Path
@@ -52,10 +55,22 @@ class LoadRequest:
         write(task, self.progress)
 
 
+def scanned_pages(
+    task: TaskState, ids: Mapping[str, Sequence[str]], names: Mapping[str, Sequence[str]],
+) -> list[str]:
+    """交接前和直接绑定时都校验索引。零图层页可读，解析失败的页没有键。"""
+    scanned = [rel for rel in task.page_rows() if rel in ids]
+    if any(rel not in names or len(ids[rel]) != len(names[rel]) for rel in scanned):
+        raise ValueError("图层编号和名称数量不一致")
+    return scanned
+
+
 class TaskSession:
     """已显示的位置只在文档和图层可用时提交，预热期间仍可保存原位置。"""
 
     def __init__(self) -> None:
+        # 关闭或交接时保留原任务供保存和后台读取，禁止编辑命令改变已保存的内容。
+        self.read_only = False
         self._revision = 0
         self._save_error = ""
         self._task: TaskState | None = None
@@ -82,9 +97,7 @@ class TaskSession:
         ids: Mapping[str, Sequence[str]], names: Mapping[str, Sequence[str]],
     ) -> None:
         # 先核对并复制工作线程的扫描结果。失败的候选不能破坏原会话。
-        scanned = [rel for rel in task.page_rows() if rel in ids]
-        if any(rel not in names or len(ids[rel]) != len(names[rel]) for rel in scanned):
-            raise ValueError("图层编号和名称数量不一致")
+        scanned = scanned_pages(task, ids, names)
         layer_ids = {rel: tuple(ids[rel]) for rel in scanned}
         layer_names = {rel: tuple(names[rel]) for rel in scanned}
         self.release()
@@ -145,7 +158,7 @@ class TaskSession:
         return True
 
     def prepare_open(
-        self, mode: str, path: Path, *, save_current: Callable[[], bool],
+        self, mode: LoadMode, path: Path, *, save_current: Callable[[], bool],
     ) -> LoadRequest | None:
         """同路径先保存再读盘。其他目标等候选可用后才交接，取消不影响防抖。"""
         selection = Path(path).absolute()
@@ -266,7 +279,7 @@ class TaskSession:
 
     def select(self, target: Position) -> bool:
         """一次提交画布和进度位置。未解析文件、失效索引均不改变当前位置。"""
-        if self._task is None or target.file not in self._ids:
+        if self.read_only or self._task is None or target.file not in self._ids:
             return False
         ids = self._ids[target.file]
         if ids:

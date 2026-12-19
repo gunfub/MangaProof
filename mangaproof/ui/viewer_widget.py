@@ -29,6 +29,7 @@ from mangaproof.camera.camera import Camera
 from mangaproof.camera.centering import POSITION_VISUAL, position_bounds
 from mangaproof.camera.zoom import fit_zoom
 from mangaproof.psd.document import PSDDocument
+from mangaproof.review.annotations import DrawingMode
 from mangaproof.review.issue import Issue
 from mangaproof.ui.split_view import Pane, SplitLayout
 from mangaproof.ui.theme import (
@@ -114,6 +115,8 @@ class ViewerWidget(QWidget):
         self._source = SOURCE_MERGED
         self._camera = Camera()
         self._qimages: dict = {}          # (doc_id, source) -> QImage
+        self._failed_sources: set[str] = set()
+        self._bg_offset: tuple[float, float] | None = None
 
         # 左右并排（2026-10，第二种对比形态）：固定 50/50 + 4px 分隔。
         # 它是**显示模式**而不是对比开关：模式由设置 compare_form 决定，
@@ -130,8 +133,7 @@ class ViewerWidget(QWidget):
         self._layer_outline: Optional[Tuple[float, float, float, float]] = None
         # 蓝框线宽（屏幕像素）：由主窗口按设置下发，见 set_outline_pen_width
         self._outline_width: float = DEFAULT_OUTLINE_PEN_WIDTH
-        self._redraw_mode = False
-        self._pending_type: Optional[str] = None
+        self._drawing = DrawingMode()
         self._drag: Optional[dict] = None
         self._wheel_mode = "pan"   # 裸滚轮行为："pan" 上下移动 / "zoom" 缩放
         self._empty_hint = "未打开任务"   # 未打开/已关闭任务时的画布提示
@@ -226,7 +228,10 @@ class ViewerWidget(QWidget):
     def set_document(self, doc: Optional[PSDDocument]) -> None:
         had_doc = self._doc is not None
         if doc is not self._doc:
+            self.cancel_drag()
             self._qimages.clear()
+            self._failed_sources.clear()
+            self._bg_offset = None
         self._doc = doc
         if doc is None:
             # 回到无任务：角标转为常显（Q5），计时停掉
@@ -291,36 +296,42 @@ class ViewerWidget(QWidget):
     # -- 问题创建模式 -----------------------------------------------------
 
     @property
-    def redraw_mode(self) -> bool:
-        return self._redraw_mode
+    def drawing(self) -> DrawingMode:
+        return self._drawing
 
-    def set_redraw_mode(self, enabled: bool) -> None:
-        self._redraw_mode = bool(enabled)
-        if enabled:
-            self._pending_type = None
+    def set_drawing(self, mode: DrawingMode) -> None:
+        if mode != self._drawing:
+            self.cancel_drag()
+        self._drawing = mode
         self.pending_changed.emit()
         self.update()
 
     @property
+    def redraw_mode(self) -> bool:
+        return self._drawing.redraw
+
+    def set_redraw_mode(self, enabled: bool) -> None:
+        self.set_drawing(DrawingMode(bool(enabled), None if enabled else self.pending_type))
+
+    @property
     def pending_type(self) -> Optional[str]:
-        return self._pending_type
+        return self._drawing.issue_type
 
     def set_pending_type(self, issue_type: Optional[str]) -> None:
-        self._pending_type = issue_type
-        if issue_type is not None:
-            self._redraw_mode = False
-        self.pending_changed.emit()
-        self.update()
+        self.set_drawing(DrawingMode(issue_type is None and self.redraw_mode, issue_type))
+
+    def cancel_drag(self) -> None:
+        if self._drag is not None:
+            self._drag = None
+            self.unsetCursor()
+            self.update()
 
     def cancel_pending(self) -> None:
-        self._pending_type = None
-        self._redraw_mode = False
-        self._drag = None
-        self.pending_changed.emit()
-        self.update()
+        self.cancel_drag()
+        self.set_drawing(DrawingMode())
 
     def any_issue_mode(self) -> bool:
-        return self._redraw_mode or self._pending_type is not None
+        return self._drawing.active
 
     # -- 相机定位（需求 §17、§18、§20） ---------------------------------
 
@@ -394,12 +405,11 @@ class ViewerWidget(QWidget):
         其余先显示 merged，等 ``_on_preload_done`` 注入后重绘。
         """
         doc = self._doc
-        if doc is None:
+        if doc is None or SOURCE_BG in self._failed_sources:
             return SOURCE_MERGED
-        if doc.has_bg():
-            return SOURCE_BG if doc.bg_image() is not None else SOURCE_MERGED
-        if (id(doc), SOURCE_BG) in self._qimages:
-            return SOURCE_BG
+        if doc.has_bg() or (id(doc), SOURCE_BG) in self._qimages:
+            if self._qimage(SOURCE_BG) is not None:
+                return SOURCE_BG
         return SOURCE_MERGED
 
     def _panes(self) -> List[Pane]:
@@ -445,44 +455,51 @@ class ViewerWidget(QWidget):
             text,
         )
 
+    def prepare_background(self) -> bool:
+        """用户主动闪切时才允许重试失败的背景图读取。"""
+        self._failed_sources.discard(SOURCE_BG)
+        return self._qimage(SOURCE_BG) is not None
+
     def _qimage(self, source: str) -> Optional[QImage]:
-        if self._doc is None:
+        if self._doc is None or source in self._failed_sources:
             return None
         key = (id(self._doc), source)
         qimg = self._qimages.get(key)
-        if qimg is not None:
+        if qimg is not None and (source == SOURCE_MERGED or self._bg_offset is not None):
             return qimg
         try:
             if source == SOURCE_MERGED:
                 arr = self._doc.merged_np()
             else:
-                bg = self._doc.bg_image()
+                bg = self._doc.bg_image() if qimg is None or self._doc.has_bg() else None
+                if qimg is not None:
+                    self._bg_offset = (bg[0], bg[1]) if bg is not None else (0, 0)
+                    return qimg
                 if bg is None:
                     return None
+                self._bg_offset = bg[0], bg[1]
                 arr = bg[2]
+            qimg = numpy_to_qimage(arr)
+            if qimg is None or qimg.isNull():
+                raise MemoryError("无法分配显示图像")
         except Exception:
+            # 绘制可能被连续触发。换页、主动闪切或收到新显示图后才允许重试。
+            self._failed_sources.add(source)
             log.exception("提取显示图像失败（source=%s）", source)
-            return None
-        qimg = numpy_to_qimage(arr)
-        if qimg is None:
             return None
         self._qimages[key] = qimg
         return qimg
 
     def inject_qimage(self, doc, source: str, qimage: QImage) -> None:
         """注入后台线程预热好的显示图像（免去首帧转换开销）。"""
+        if doc is self._doc:
+            self._failed_sources.discard(source)
+            if source == SOURCE_BG:
+                self._bg_offset = None
         self._qimages[(id(doc), source)] = qimage
         # 分屏左栏可能正在等阶段 B 的 bg：注入后立刻重绘，从 merged 切到原图
         if doc is self._doc and self._split_mode and source == SOURCE_BG:
             self.update()
-
-    def _source_offset(self, source: str) -> Tuple[float, float]:
-        """bg 图层裁剪像素相对世界坐标的偏移（merged 为 0,0）。"""
-        if source == SOURCE_BG and self._doc is not None:
-            bg = self._doc.bg_image()
-            if bg is not None:
-                return float(bg[0]), float(bg[1])
-        return 0.0, 0.0
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
@@ -520,7 +537,7 @@ class ViewerWidget(QWidget):
         qimg = self._qimage(source)
         if qimg is None:
             return
-        ox, oy = self._source_offset(source)
+        ox, oy = self._bg_offset if source == SOURCE_BG else (0, 0)
         w, h = qimg.width(), qimg.height()
         sx0, sy0 = self._camera.world_to_screen(ox, oy, vw, vh)
         sx1, sy1 = self._camera.world_to_screen(ox + w, oy + h, vw, vh)
@@ -741,24 +758,21 @@ class ViewerWidget(QWidget):
         if self._drag is None:
             return
         drag = self._drag
+        # 弹窗会处理新事件。发出信号前结束这次手势，返回后不再重置新手势。
+        self.cancel_drag()
         if drag["mode"] == "rect" and event.button() == Qt.MouseButton.LeftButton:
             x0, y0, x1, y1 = drag["x0"], drag["y0"], drag["x1"], drag["y1"]
             x, y = min(x0, x1), min(y0, y1)
             w, h = abs(x1 - x0), abs(y1 - y0)
             if w >= MIN_RECT_WORLD_SIZE and h >= MIN_RECT_WORLD_SIZE:
-                if self._pending_type is not None:
-                    issue_type = self._pending_type
-                    self._pending_type = None
+                if self.pending_type is not None:
+                    issue_type = self.pending_type
+                    self.set_drawing(DrawingMode())
                     self.issue_drawn.emit(issue_type, x, y, w, h)
                 else:
                     self.rect_drawn.emit(x, y, w, h)
-                self.pending_changed.emit()
-            elif self._pending_type is not None:
-                self._pending_type = None
-                self.pending_changed.emit()
-        self._drag = None
-        self.unsetCursor()
-        self.update()
+            elif self.pending_type is not None:
+                self.cancel_pending()
         event.accept()
 
     def wheelEvent(self, event) -> None:

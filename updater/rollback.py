@@ -140,6 +140,7 @@ def remove_tree(
     retries: int = 5,
     delay: float = 0.2,
     sleep: Callable[[float], None] = time.sleep,
+    schedule_delete_on_reboot: Callable[[Path], bool] = _schedule_delete_on_reboot,
 ) -> bool:
     """删除文件/目录，带重试（Windows 上正在运行的 exe 会短暂占用）。"""
     target = Path(path)
@@ -158,7 +159,7 @@ def remove_tree(
             if attempt + 1 < max(1, retries):
                 sleep(delay)
     log.warning("删除失败（已重试 %s 次）：%s（%s）", retries, target, last_error)
-    if os.name == "nt" and _schedule_delete_on_reboot(target):
+    if schedule_delete_on_reboot(target):
         log.warning("已登记重启后删除：%s", target)
         return True
     return False

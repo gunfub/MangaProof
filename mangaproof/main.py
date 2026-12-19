@@ -202,7 +202,7 @@ def _run(argv: list[str], facts: PlatformFacts, startup: ExitStack) -> int:
 
     window = MainWindow(settings_manager)
 
-    def on_started() -> None:
+    def finish_startup() -> None:
         # 设备默认值和内存策略在读取时已确定。等到事件循环确实启动再写回，
         # 避免 show 或 exec 失败后覆盖原设置，或提前创建配置跳过首次引导。
         if not window.isVisible():
@@ -222,12 +222,26 @@ def _run(argv: list[str], facts: PlatformFacts, startup: ExitStack) -> int:
             QMessageBox.warning(window, "更新未完成", recovery_message(recovery))
         window.maybe_prompt_first_run_settings()
 
+    startup_error: BaseException | None = None
+
+    def on_started() -> None:
+        # Qt 不会把定时器回调的异常传回 exec()。退回调用栈后按启动失败统一收尾。
+        nonlocal startup_error
+        try:
+            finish_startup()
+        except BaseException as exc:
+            startup_error = exc
+            app.exit(1)
+
     try:
         window.show()
         # 需求 §57：核心初始化、旧数据加载和窗口显示均完成后才通知安装器。
         mark_update_launch_success(handshake)
         QTimer.singleShot(0, window, on_started)
-        return app.exec()
+        code = app.exec()
+        if startup_error is not None:
+            raise startup_error
+        return code
     finally:
         # 宿主直接 exit(code) 时 exec 正常返回，但不经过主窗口的 closeEvent。
         try:

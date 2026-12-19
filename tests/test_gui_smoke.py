@@ -2560,7 +2560,7 @@ def test_all_default_shortcuts_fire() -> None:
 
         # 3) 逐个真按：只有对应序列触发 activated，绝不出现歧义
         opened: list = []
-        with patch.object(mw.IssueDialog, "exec", lambda self: 0), \
+        with patch.object(IssueDialog, "exec", lambda self: 0), \
              patch.object(ReportDialog, "exec", lambda self: 0), \
              patch.object(
                  picker, "pick_psd_file",
@@ -2783,7 +2783,7 @@ def test_shortcut_actions_take_effect() -> None:
 
         calls: list = []
         with patch.object(
-            mw.IssueDialog, "exec",
+            IssueDialog, "exec",
             lambda self: (calls.append(("issue", self.type_combo.currentText())), 0)[1],
         ), patch.object(
             ReportDialog, "exec",
@@ -2939,10 +2939,10 @@ def test_one_shot_annotation_and_continuous_toggle() -> None:
         assert window.issue_panel.continuous() is False
 
         accepted = patch.object(
-            mw.IssueDialog, "exec", return_value=mw.IssueDialog.DialogCode.Accepted
+            IssueDialog, "exec", return_value=IssueDialog.DialogCode.Accepted
         )
         values = patch.object(
-            mw.IssueDialog, "result_values", return_value=("居中", "")
+            IssueDialog, "result_values", return_value=("居中", "")
         )
         with accepted, values:
             # 2) 红框模式（R 快捷键）：标完一个自动退出
@@ -3104,10 +3104,10 @@ def test_auto_box_current_layer() -> None:
         assert "拖框模式" in window.statusBar().currentMessage()
 
         accepted = patch.object(
-            mw.IssueDialog, "exec", return_value=mw.IssueDialog.DialogCode.Accepted
+            IssueDialog, "exec", return_value=IssueDialog.DialogCode.Accepted
         )
         values = patch.object(
-            mw.IssueDialog, "result_values", return_value=("居中", "")
+            IssueDialog, "result_values", return_value=("居中", "")
         )
         with accepted, values:
             # 3) 红框模式 + 自动框选：红框 = 视觉边界四周各 +5
@@ -3255,7 +3255,7 @@ def test_auto_box_type_picker_dialog() -> None:
             app.processEvents()
             return self.result()
 
-        with patch.object(mw.IssueDialog, "exec", fake_exec):
+        with patch.object(IssueDialog, "exec", fake_exec):
             # 红框模式 + 自动框选 → 展开下拉 + 快捷键选类型
             QTest.keyClick(window, Qt.Key.Key_R)
             app.processEvents()
@@ -3373,7 +3373,7 @@ def test_issue_dialog_enter_submits_shift_enter_newline() -> None:
             self.close()
             return self.result()
 
-        with patch.object(mw.IssueDialog, "exec", fake_exec):
+        with patch.object(IssueDialog, "exec", fake_exec):
             QTest.keyClick(window, Qt.Key.Key_R)
             app.processEvents()
             QTest.keyClick(window, Qt.Key.Key_A)      # 自动框选 → 弹类型对话框
@@ -3466,7 +3466,7 @@ def test_issue_type_picker_shows_keys() -> None:
             return self.result()
 
         offered = []
-        with patch.object(mw.IssueDialog, "exec", fake_exec):
+        with patch.object(IssueDialog, "exec", fake_exec):
             QTest.keyClick(window, Qt.Key.Key_R)
             app.processEvents()
             _drag_rect(window.viewer, 10, 10, 70, 70)

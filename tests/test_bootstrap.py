@@ -195,7 +195,7 @@ def test_console_visibility_uses_snapshot(monkeypatch):
     assert calls == [False, True]
 
 
-def _run_qt_script(script, tmp_path, *args):
+def _run_qt_script(script, tmp_path, *args, exit_code=0):
     env = {
         **os.environ, "QT_QPA_PLATFORM": "offscreen",
         "XDG_CACHE_HOME": str(tmp_path), "TEMP": str(tmp_path), "TMP": str(tmp_path),
@@ -206,7 +206,7 @@ def _run_qt_script(script, tmp_path, *args):
         [sys.executable, "-I", "-c", script, str(ROOT), *args],
         cwd=tmp_path, capture_output=True, text=True, timeout=20, env=env,
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == exit_code, result.stderr
     return result
 
 
@@ -281,7 +281,8 @@ assert QApplication.testAttribute(menu_attribute) == host_menu
 
 
 @pytest.mark.parametrize("scenario", ["empty", "edited", "disk_full"])
-def test_host_exit_without_closing_window(tmp_path, scenario):
+@pytest.mark.parametrize("entry", ["embedded", "direct"])
+def test_host_exit_without_closing_window(tmp_path, scenario, entry):
     """宿主直接结束事件循环。即使进度写入失败，也不能弹框或留下预加载线程。"""
     script = """
 import sys
@@ -290,9 +291,10 @@ from unittest.mock import patch
 sys.path.insert(0, sys.argv[1])
 scenario = sys.argv[2]
 
-from PySide6.QtCore import QCoreApplication, QThread, Qt
+from PySide6.QtCore import QCoreApplication, QThread, QTimer, Qt
 from PySide6.QtWidgets import QApplication, QMessageBox, QWidget
 from mangaproof.config.paths import PathContext
+from mangaproof.config.settings import SettingsManager
 from mangaproof.main import main
 from mangaproof.psd.layer_model import LayerInfo
 from mangaproof.review import persistence
@@ -327,7 +329,14 @@ class Window(main_window.MainWindow):
 main_window.MainWindow = Window
 try:
     with patch.object(QMessageBox, 'warning') as warning:
-        assert main(['app'], path_context=PathContext(folder, folder / 'python')) == 37
+        if sys.argv[3] == 'direct':
+            app = QApplication([])
+            window = Window(SettingsManager(folder / 'settings.json'))
+            window.show()
+            QTimer.singleShot(0, window.maybe_prompt_first_run_settings)
+            assert app.exec() == 37
+        else:
+            assert main(['app'], path_context=PathContext(folder, folder / 'python')) == 37
         warning.assert_not_called()
     assert thread.isRunning() and hosts[0].isVisible()
     if scenario != 'empty':
@@ -343,14 +352,14 @@ finally:
         if isinstance(window, Window):
             window.close()
 """
-    _run_qt_script(script, tmp_path, scenario)
-    if scenario == "disk_full":
+    result = _run_qt_script(script, tmp_path, scenario, entry)
+    assert "RuntimeError:" not in result.stderr
+    if scenario == "disk_full" and entry == "embedded":
         assert "disk full" in (tmp_path / "logs" / "mangaproof.log").read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize(
-    "kind, resume_host", [("preload", True), ("preload", False), ("load", True), ("update", True)]
-)
+@pytest.mark.parametrize("kind", ["preload", "load", "report", "numbering", "update", "update_ui"])
+@pytest.mark.parametrize("resume_host", [True, False])
 def test_host_exit_with_stalled_worker(tmp_path, kind, resume_host):
     """后台尚未响应取消。宿主可继续处理事件或直接结束进程。"""
     script = """
@@ -358,14 +367,19 @@ import sys, threading
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 sys.modules['keyring'] = None
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer
 from PySide6.QtWidgets import QMessageBox
 from mangaproof.config.paths import PathContext
 from mangaproof.main import main
-from mangaproof.ui import main_window, preloader, update_dialog
+from mangaproof.psd.layer_model import LayerInfo
+from mangaproof.review import persistence
+from mangaproof.review.numbering import plan_numbering
+from mangaproof.review.state import FAILED
+from mangaproof.ui import main_window, numbering_worker, preloader, report_worker, task_loader, update_dialog
+from tests.task_ui import StubDocument, open_stub
 
 started, release = threading.Event(), threading.Event()
-events, workers = [], []
+events, workers, plans, windows = [], [], [], []
 kind = sys.argv[2]
 
 def stalled(worker):
@@ -375,44 +389,523 @@ def stalled(worker):
     if kind == 'preload':
         run(worker)  # 收到永久停止请求后才能离开预加载队列。
     elif kind == 'load':
+        worker.progress.emit(1, 1, 'late load')
         worker.failed.emit('late error')
+    elif kind == 'report':
+        worker.succeeded.emit(report_worker.ReportResult("ok", folder / 'late.pdf'))
+    elif kind == 'numbering':
+        worker.succeeded.emit(numbering_worker.NumberingResult("ok", plans[0]))
+    elif kind == 'update_ui':
+        worker.progress.emit("late check")
+        worker.failed.emit(RuntimeError("late check"))
     else:
         worker.finished_with.emit(True, 'late proxy test')
 
 def start_proxy_test(dialog):
+    if kind == 'update_ui':
+        def start_check():
+            dialog.check_btn.click()
+            stop()
+        QTimer.singleShot(0, dialog, start_check)
+        return run_dialog(dialog)
     dialog.proxy_test_btn.click()
     dialog.reject()
     return dialog.result()
 
+def stop():
+    assert started.wait(2)
+    workers[0].destroyed.connect(lambda: events.append('worker'))
+    QCoreApplication.exit(21)
+
 class Window(main_window.MainWindow):
     def maybe_prompt_first_run_settings(self):
+        windows.append(self)
+        self.destroyed.connect(lambda: events.append('window'))
         if kind == 'load':
             self.open_single(folder / '001.psd')
-        elif kind == 'update':
+        elif kind in ('report', 'numbering'):
+            open_stub(self, StubDocument([LayerInfo('1', 'text', (0, 0, 10, 10), True, 'pixel')]))
+            self.mark_fail()
+            if kind == 'report':
+                self.settings.report_show_options = False
+                self.generate_report_dialog()
+            else:
+                plans.append(plan_numbering(self.task, {'001.psd': ['1']}))
+                self.check_issue_numbers()
+        elif kind.startswith('update'):
             menu = next(a.menu() for a in self.menuBar().actions() if a.text() == '关于')
             next(a for a in menu.actions() if a.text() == '检查更新…').trigger()
-        assert started.wait(2)
-        self.destroyed.connect(lambda: events.append('window'))
-        workers[0].destroyed.connect(lambda: events.append('worker'))
-        QCoreApplication.exit(21)
+        if kind != 'update_ui':
+            stop()
 
-worker_type = {'preload': preloader.PreloadWorker, 'load': main_window.TaskLoadWorker,
-               'update': update_dialog.ProxyTestWorker}[kind]
+worker_type = {'preload': preloader.PreloadWorker, 'load': task_loader.TaskLoadWorker,
+               'report': report_worker.ReportWorker, 'numbering': numbering_worker.NumberingWorker,
+               'update': update_dialog.ProxyTestWorker, 'update_ui': update_dialog.UpdateCheckWorker}[kind]
 run, worker_type.run = worker_type.run, stalled
+run_dialog = update_dialog.UpdateDialog.exec
 update_dialog.UpdateDialog.exec = start_proxy_test
 main_window.MainWindow = Window
-QMessageBox.warning = QMessageBox.critical = lambda *args: events.append('warning')
+QMessageBox.information = QMessageBox.warning = QMessageBox.critical = lambda *args: events.append('warning')
 folder = Path.cwd()
-assert main(['app'], path_context=PathContext(folder, folder / 'python')) == 21
+code = main(['app'], path_context=PathContext(folder, folder / 'python'))
+assert code == 21
+windows[0].dispose()
 assert events == ['window'] and workers[0].isRunning(), events
+if kind in ('report', 'numbering'):
+    progress = persistence.progress_path_for_single(folder / '001.psd')
+    saved = progress.read_bytes()
+    assert persistence.load_task(progress).status_of('001.psd', '1') == FAILED
 if sys.argv[3] == 'True':
-    release.set()
-    assert workers[0].wait(2000)
-    QCoreApplication.processEvents()
+    app = QCoreApplication.instance()
+    workers[0].destroyed.connect(lambda: app.exit(22))
+    QTimer.singleShot(3000, lambda: app.exit(99))
+    QTimer.singleShot(0, release.set)
+    assert app.exec() == 22
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     assert events == ['window', 'worker'], events
+    if kind in ('report', 'numbering'):
+        assert progress.read_bytes() == saved
+sys.exit(code)
 """
-    _run_qt_script(script, tmp_path, kind, str(resume_host))
+    result = _run_qt_script(script, tmp_path, kind, str(resume_host), exit_code=21)
+    assert "Traceback" not in result.stderr and "Destroyed while thread" not in result.stderr
+
+
+@pytest.mark.parametrize("command", ["close_task", "switch"])
+def test_host_exit_while_releasing_task_cannot_restart_preload(tmp_path, command):
+    """预加载已停止，清空面板会同步通知宿主。退出后不能为下一任务重启线程。"""
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from PySide6.QtCore import QEvent, QObject, QTimer
+from PySide6.QtWidgets import QApplication
+from mangaproof.config.settings import SettingsManager
+from mangaproof.psd.layer_model import LayerInfo
+from mangaproof.ui import main_window, preloader, task_loader
+from tests.task_ui import StubDocument, open_stub
+
+app = QApplication([])
+folder = Path.cwd()
+window = main_window.MainWindow(SettingsManager(folder / 'settings.json'))
+window.show()
+events = []
+window.destroyed.connect(lambda: events.append('destroyed'))
+class ExitOnDisable(QObject):
+    def eventFilter(self, button, event):
+        if event.type() == QEvent.Type.EnabledChange and not button.isEnabled():
+            events.append('exit')
+            app.exit(44)
+        return False
+
+def document():
+    return StubDocument([LayerInfo("1", "text", (0, 0, 10, 10), True, "pixel")])
+
+watch = ExitOnDisable()
+def start():
+    open_stub(window, document())
+    window.issue_panel.pass_btn.installEventFilter(watch)
+    preloader.PreloadWorker.start = lambda worker: events.append("restart")
+    if sys.argv[2] == "close_task":
+        window.close_task()
+    else:
+        doc = document()
+        doc.path = folder / "002.psd"
+        doc.path.touch()
+        task_loader.PSDDocument = lambda *args, **kwargs: doc
+        window.open_single(doc.path)
+
+QTimer.singleShot(0, start)
+QTimer.singleShot(5000, lambda: app.exit(99))
+assert app.exec() == 44
+try:
+    assert events == ["exit", "destroyed"], events
+    assert window.task is None and window.current_doc is None
+    assert not (folder / "002.mangaproof.json").exists()
+finally:
+    window.dispose()
+"""
+    result = _run_qt_script(script, tmp_path, command)
+    assert "Traceback" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("kind", ["load", "report", "numbering"])
+def test_host_exit_during_worker_registration(tmp_path, kind):
+    """禁用按钮会同步发出信号。宿主退出后不得再启动已被收回的线程。"""
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication
+from mangaproof.config.settings import SettingsManager
+from mangaproof.psd.layer_model import LayerInfo
+from mangaproof.ui import main_window, numbering_worker, report_worker, task_loader
+from tests.task_ui import StubDocument, open_stub
+
+app = QApplication([])
+folder = Path.cwd()
+window = main_window.MainWindow(SettingsManager(folder / 'settings.json'))
+window.show()
+kind = sys.argv[2]
+events = []
+window.destroyed.connect(lambda: events.append('destroyed'))
+worker_type, action, command = {
+    "load": (task_loader.TaskLoadWorker, window.action_open_psd, lambda: window.open_folder(folder)),
+    "report": (report_worker.ReportWorker, window.action_report, window.generate_report_dialog),
+    "numbering": (numbering_worker.NumberingWorker, window.action_renumber, window.check_issue_numbers),
+}[kind]
+def exit_when_disabled(enabled):
+    if not enabled:
+        events.append('exit')
+        app.exit(39)
+
+def register():
+    if kind != "load":
+        open_stub(window, StubDocument([LayerInfo("1", "text", (0, 0, 10, 10), True, "pixel")]))
+        window.settings.report_show_options = False
+    action.enabledChanged.connect(exit_when_disabled)
+    worker_type.start = lambda worker: events.append("start")
+    command()
+
+QTimer.singleShot(0, register)
+QTimer.singleShot(4000, lambda: app.exit(99))
+assert app.exec() == 39
+assert events == ['exit', 'destroyed'], events
+"""
+    result = _run_qt_script(script, tmp_path, kind)
+    assert "Traceback" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("while_saving", [False, True])
+def test_host_exit_in_report_options_does_not_restart_task_jobs(tmp_path, while_saving):
+    """设置警告中退出，解码仍在收尾。窗口尚有任务引用，但已不能再启动操作。"""
+    script = """
+import sys, threading
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox
+from mangaproof.config.settings import SettingsManager
+from mangaproof.psd.layer_model import LayerInfo
+from mangaproof.ui import main_window, numbering_worker, preloader, report_worker, task_loader
+from mangaproof.ui.dialogs import ReportDialog
+from tests.task_ui import StubDocument, open_stub
+
+app = QApplication([])
+folder = Path.cwd()
+manager = SettingsManager(folder / 'settings.json')
+manager.settings.report_show_options = True
+manager.save = lambda draft: False
+events = []
+release = threading.Event()
+run = preloader.PreloadWorker.run
+def stall(worker):
+    run(worker)
+    release.wait(30)
+
+def options(dialog):
+    dialog.hide_clean_check.setChecked(not dialog.hide_clean_check.isChecked())
+    return ReportDialog.DialogCode.Accepted
+
+def warn(parent, title, message):
+    events.append(title)
+    QTimer.singleShot(0, lambda: app.exit(32))
+    QMessageBox(parent).exec()
+
+def attempt_more_jobs():
+    window.check_issue_numbers()
+    window.open_folder(folder)
+
+preloader.PreloadWorker.run = stall
+window = main_window.MainWindow(manager)
+window.show()
+window.destroyed.connect(lambda: events.append('destroyed'))
+window.findChild(preloader.PreloadWorker).destroyed.connect(lambda: app.exit(33))
+def start():
+    open_stub(window, StubDocument([LayerInfo("1", "text", (0, 0, 10, 10), True, "pixel")]))
+    for worker_type in (numbering_worker.NumberingWorker, report_worker.ReportWorker, task_loader.TaskLoadWorker):
+        worker_type.start = lambda worker: events.append(type(worker).__name__)
+    if sys.argv[2] == 'True':
+        save = window.save_task
+        def save_when_exiting():
+            if '设置保存失败' in events:
+                attempt_more_jobs()
+            return save()
+        window.save_task = save_when_exiting
+    QMessageBox.warning = warn
+    QMessageBox.information = QMessageBox.critical = lambda *args: events.append("late message")
+    ReportDialog.exec = options
+    window.generate_report_dialog()
+    if sys.argv[2] != 'True':
+        attempt_more_jobs()
+
+QTimer.singleShot(0, start)
+QTimer.singleShot(6000, lambda: app.exit(99))
+assert app.exec() == 32
+assert window.task is not None
+QTimer.singleShot(0, release.set)
+assert app.exec() == 33
+assert window.task is None and events == ['设置保存失败', 'destroyed'], events
+"""
+    result = _run_qt_script(script, tmp_path, str(while_saving))
+    assert "Traceback" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "load_failure"])
+def test_host_exit_when_reenabling_actions_discards_result(tmp_path, outcome):
+    """进度框已收起，按钮恢复时同步退出。待派发的成功或失败不能再访问窗口。"""
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox
+from mangaproof.config.settings import SettingsManager
+from mangaproof.psd.layer_model import LayerInfo
+from mangaproof.ui import main_window, report_worker, task_loader
+from tests.task_ui import StubDocument, open_stub
+
+app = QApplication([])
+folder = Path.cwd()
+window = main_window.MainWindow(SettingsManager(folder / 'settings.json'))
+window.settings.report_show_options = False
+window.show()
+events = []
+window.destroyed.connect(lambda: events.append('destroyed'))
+outcome = sys.argv[2]
+
+def finish(worker):
+    if outcome == "success":
+        worker.succeeded.emit(report_worker.ReportResult("ok", folder / 'finished.pdf'))
+    else:
+        worker.failed.emit("late failure")
+
+def exit_on_enable(enabled):
+    if enabled:
+        events.append("enabled")
+        app.exit(34)
+
+def start():
+    open_stub(window, StubDocument([LayerInfo("1", "text", (0, 0, 10, 10), True, "pixel")]))
+    QMessageBox.information = QMessageBox.critical = lambda *args: events.append("late message")
+    if outcome == "load_failure":
+        task_loader.TaskLoadWorker.run = finish
+        window.action_open_psd.enabledChanged.connect(exit_on_enable)
+        window.open_folder(folder)
+    else:
+        report_worker.ReportWorker.run = finish
+        window.action_report.enabledChanged.connect(exit_on_enable)
+        window.generate_report_dialog()
+
+QTimer.singleShot(0, start)
+QTimer.singleShot(6000, lambda: app.exit(99))
+assert app.exec() == 34
+assert events == ['enabled', 'destroyed'], events
+"""
+    result = _run_qt_script(script, tmp_path, outcome)
+    assert "Traceback" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("last", ["report", "preload"])
+def test_stalled_task_releases_cache_after_last_worker(tmp_path, last):
+    """宿主持有主窗包装对象，两条线程都超时。最后一条结束后释放原文档和图层缓存。"""
+    script = """
+import gc, shutil, sys, threading, weakref
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox
+from mangaproof.config.settings import SettingsManager
+from mangaproof.ui import main_window, preloader, report_worker
+from tests.task_ui import wait_for_document
+
+app = QApplication([])
+folder = Path.cwd()
+path = folder / "001.psd"
+shutil.copy2(Path(sys.argv[1]) / "tests/data/chapter01/001.psd", path)
+release = {"report": threading.Event(), "preload": threading.Event()}
+last = sys.argv[2]
+first = "preload" if last == "report" else "report"
+running = threading.Event()
+refs, events = {}, []
+
+def stalled_report(worker):
+    running.set()
+    release['report'].wait(30)
+    worker.failed.emit('late error')
+
+run = preloader.PreloadWorker.run
+def stalled_preload(worker):
+    run(worker)
+    release['preload'].wait(30)
+
+report_worker.ReportWorker.run = stalled_report
+preloader.PreloadWorker.run = stalled_preload
+window = main_window.MainWindow(SettingsManager(folder / 'settings.json'))
+window.settings.report_show_options = False
+window.show()
+window.destroyed.connect(lambda: events.append('window'))
+QMessageBox.critical = lambda *args: events.append('error')
+
+def stopped(kind):
+    events.append(kind)
+    app.exit(41)
+
+def start():
+    window.open_single(path)
+    wait_for_document(window, path.name)
+    doc = window.current_doc
+    refs['task'] = weakref.ref(window.task)
+    refs['doc'] = weakref.ref(doc)
+    pixels = doc.layer_image(doc.layers[1].id)
+    assert pixels is not None and doc.layer_image(doc.layers[1].id) is pixels
+    refs['pixels'] = weakref.ref(pixels)
+    window.generate_report_dialog()
+    assert running.wait(2)
+    window.findChild(preloader.PreloadWorker).destroyed.connect(lambda: stopped('preload'))
+    window.findChild(report_worker.ReportWorker).destroyed.connect(lambda: stopped('report'))
+    app.exit(40)
+
+QTimer.singleShot(0, start)
+QTimer.singleShot(12000, lambda: app.exit(99))
+assert app.exec() == 40
+assert events == ['window'], events
+for kind in (first, last):
+    gc.collect()
+    assert all(ref() is not None for ref in refs.values()), events
+    QTimer.singleShot(0, release[kind].set)
+    assert app.exec() == 41
+    assert events[-1] == kind, events
+assert events == ['window', first, last], events
+gc.collect()
+assert not [name for name, ref in refs.items() if ref() is not None], list(refs.items())
+assert window.task is None and window.current_doc is None
+"""
+    result = _run_qt_script(script, tmp_path, last)
+    assert "Traceback" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("resume_host", [True, False])
+def test_standalone_update_dialog_on_external_exit(tmp_path, resume_host):
+    """宿主也可单用更新对话框，不一定有 MangaProof 主窗口接管线程。"""
+    script = """
+import sys, threading
+sys.path.insert(0, sys.argv[1])
+sys.modules['keyring'] = None
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QPushButton
+from mangaproof.config.settings import Settings
+from mangaproof.ui.update_dialog import UpdateDialog, ProxyTestWorker
+
+app = QApplication([])
+started, release = threading.Event(), threading.Event()
+workers, events, clicked = [], [], []
+host = QPushButton()
+host.clicked.connect(lambda: clicked.append(True))
+host.show()
+
+def stall(worker):
+    workers.append(worker)
+    started.set()
+    release.wait(30)
+    worker.finished_with.emit(True, 'late')
+
+def start():
+    dialog.proxy_test_btn.click()
+    assert started.wait(2)
+    assert app.activeModalWidget() is dialog
+    workers[0].destroyed.connect(lambda: events.append('worker'))
+    app.exit(27)
+
+ProxyTestWorker.run = stall
+dialog = UpdateDialog(Settings())
+dialog.show()
+QTimer.singleShot(0, start)
+assert app.exec() == 27
+assert not events and workers[0].isRunning()
+before = dialog.output_text()
+assert not dialog.isVisible() and app.activeModalWidget() is None
+dialog.check_btn.click()
+assert before == dialog.output_text()
+if sys.argv[2] == 'True':
+    workers[0].destroyed.connect(lambda: app.exit(28))
+    QTimer.singleShot(3000, lambda: app.exit(99))
+    QTimer.singleShot(0, host.click)
+    QTimer.singleShot(0, release.set)
+    assert app.exec() == 28 and events == ['worker']
+    assert clicked == [True] and app.activeModalWidget() is None
+    assert before == dialog.output_text()
+sys.exit(27)
+"""
+    result = _run_qt_script(script, tmp_path, str(resume_host), exit_code=27)
+    assert "Traceback" not in result.stderr and "Destroyed while thread" not in result.stderr
+
+
+def test_host_exit_inside_close_warning(tmp_path):
+    """正常退出中的设置警告会运行嵌套事件循环，宿主可以在这里直接结束它。"""
+    script = """
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QApplication, QMessageBox
+from mangaproof.config.settings import SettingsManager
+from mangaproof.ui.main_window import MainWindow
+
+app = QApplication([])
+manager = SettingsManager(Path.cwd() / 'settings.json')
+manager.save = lambda: False
+window = MainWindow(manager)
+window.show()
+events = []
+window.destroyed.connect(lambda: events.append('destroyed'))
+def warn(parent, title, message):
+    events.append(title)
+    QTimer.singleShot(0, lambda: app.exit(35))
+    QMessageBox(parent).exec()
+QMessageBox.warning = warn
+QTimer.singleShot(0, window.close)
+assert app.exec() == 35
+assert events == ['设置保存失败', 'destroyed'], events
+"""
+    result = _run_qt_script(script, tmp_path)
+    assert "Traceback" not in result.stderr, result.stderr
+
+
+def test_standalone_update_exit_before_worker_start(tmp_path):
+    """停用代理按钮时宿主可结束事件循环，此后不能再启动未注册的操作。"""
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+sys.modules['keyring'] = None
+from PySide6.QtCore import QObject, QEvent, QTimer
+from PySide6.QtWidgets import QApplication
+from mangaproof.config.settings import Settings
+from mangaproof.ui.update_dialog import UpdateDialog, ProxyTestWorker
+
+app = QApplication([])
+events = []
+class StopOnDisable(QObject):
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.EnabledChange and not obj.isEnabled():
+            events.append('exit')
+            app.exit(38)
+        return False
+
+ProxyTestWorker.start = lambda worker: events.append('start')
+dialog = UpdateDialog(Settings())
+dialog.show()
+watch = StopOnDisable()
+dialog.proxy_test_btn.installEventFilter(watch)
+QTimer.singleShot(0, dialog.proxy_test_btn.click)
+QTimer.singleShot(4000, lambda: app.exit(99))
+assert app.exec() == 38
+assert not dialog.isVisible() and app.activeModalWidget() is None
+assert events == ['exit'], events
+"""
+    result = _run_qt_script(script, tmp_path)
+    assert "Traceback" not in result.stderr, result.stderr
 
 
 def test_android_startup_and_exit_keep_newer_settings_intact(tmp_path):
@@ -482,7 +975,9 @@ assert not ring, ring.keys()
 
 
 @pytest.mark.parametrize("entry", ["embedded", "bootstrap"])
-@pytest.mark.parametrize("system, failure", [("linux", "show"), ("android", "show"), ("android", "exec")])
+@pytest.mark.parametrize("system, failure", [
+    ("linux", "show"), ("android", "show"), ("android", "exec"), ("linux", "started"),
+])
 def test_failed_launch_discards_only_own_window(entry, system, failure, tmp_path):
     """启动失败应停止自有预加载，不依赖全局析构，也不能提前写入设置。"""
     script = """
@@ -490,7 +985,7 @@ import os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 entry, system, failure = sys.argv[2:]
-from PySide6.QtCore import QObject, QThread, Qt
+from PySide6.QtCore import QObject, QThread, QTimer, Qt
 from PySide6.QtWidgets import QApplication
 from mangaproof.config.paths import PathContext
 from mangaproof.config.settings import SettingsManager, effective_ui_scale
@@ -502,7 +997,8 @@ events = []
 class Window(main_window.MainWindow):
     def show(self):
         super().show()
-        pending_host.deleteLater()
+        if failure != 'started':
+            pending_host.deleteLater()
         self.destroyed.connect(lambda: events.append('destroyed'))
         for thread in self.findChildren(QThread):
             if thread.isRunning():
@@ -510,11 +1006,16 @@ class Window(main_window.MainWindow):
         if failure == 'show':
             raise RuntimeError('show')
 
+    def maybe_prompt_first_run_settings(self):
+        QTimer.singleShot(500, lambda: QApplication.exit(99))
+        raise RuntimeError('started')
+
 def failed_exec(app):
     raise RuntimeError('exec')
 
 main_window.MainWindow = Window
-QApplication.exec = failed_exec
+if failure != 'started':
+    QApplication.exec = failed_exec
 host = QObject()
 host.setObjectName('host-owned')
 pending_host = QObject()

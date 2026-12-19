@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import re
 from typing import Any, Mapping
+from urllib.parse import quote, quote_plus
 
 REDACTED = "[REDACTED]"
 
@@ -81,6 +82,18 @@ def redact_text(text: str) -> str:
 def redact_url(url: str) -> str:
     """URL 脱敏（需求 §16 的 ``?cdk=[REDACTED]`` 形态）。"""
     return redact_text(url)
+
+
+def redact_cdk_echo(text: str, cdk: str) -> str:
+    """服务端可能原样或按 URL 参数编码回显 CDK，且没有 cdk= 前缀。"""
+    if not cdk:
+        return text
+    # 避免将 CDK 拼入正则表达式，防止凭据长期留在编译缓存中。
+    text = text.replace(cdk, REDACTED)
+    text = re.sub(r"%[a-fA-F0-9]{2}", lambda match: match[0].upper(), text)
+    for encoded in (quote(cdk, safe=""), quote(cdk), quote_plus(cdk)):
+        text = text.replace(encoded, REDACTED)
+    return text
 
 
 def redact_mapping(data: Mapping[str, Any]) -> dict[str, Any]:

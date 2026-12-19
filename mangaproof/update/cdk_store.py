@@ -21,26 +21,26 @@
   ``update.github_token`` 明文；
 - **Android**：不打包 keyring（需求 §14），直接存 settings.json
   （应用私有目录，只有应用自己可读）；
-- **清空**（2026-10-20 追加）：界面上把凭证清空并保存时，**两处都要删干净**
-  —— keyring 条目 + settings.json 明文。只清白字不删 keyring 的话，
-  :func:`load_cdk` 下次会把旧值读回来（表现为"清掉了、重开又出现"）。
+- **清空或回退**：设置文件先记录每项凭据的明确选择，提交后再删旧条目。
+  即使系统拒删也不再读回旧值。无此标记的历史文件仍优先使用系统凭据库。
 
 迁移（需求 §15）：桌面端若发现 settings.json 里有明文 CDK 且 keyring 可用，
 则 写入 keyring → 重新读取验证 → 删除明文。keyring 不可用时**保留明文**，
 且**绝不因为 keyring 失败而禁用更新功能**。
 
 安全（需求 §16）：凭证不进日志。本模块所有日志只输出"存到哪了"，
-不输出值本身；异常文本一律过 :func:`mangaproof.update.redact.redact_text`。
+凭据库适配器不记录后端返回值或异常文本。
 """
 
 from __future__ import annotations
 
 import logging
-import secrets
 from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum, auto
 from typing import Any
 
-from mangaproof.utils.platform import is_android_strict
+from mangaproof.utils.credential_store import CredentialStore, KeyringBackend, ReadResult, open_store
 
 log = logging.getLogger("mangaproof.update.cdk_store")
 
@@ -58,219 +58,212 @@ STORED_NOWHERE = ""
 _PROBE_USERNAME = "__mangaproof_probe__"
 
 
-def _keyring_module() -> Any | None:
-    """导入 keyring；Android 上直接返回 ``None``（需求 §14：不打包 keyring）。"""
-    if is_android_strict():
-        return None
-    try:
-        import keyring  # noqa: PLC0415 —— 桌面专有依赖，必须延迟导入
-
-        return keyring
-    except Exception:
-        log.info("keyring 不可用（未安装或导入失败），CDK 将存于 settings.json")
-        return None
-
-
-def keyring_available() -> bool:
-    """实测 keyring 是否**真的可用**（需求 §14：不能只看 import）。
-
-    做法：用随机值做一次完整的 set → get → delete。
-    任何一步失败都判为不可用；探测键用完即删，不留残留。
-    """
-    module = _keyring_module()
-    if module is None:
-        return False
-    probe_value = secrets.token_hex(8)
-    try:
-        module.set_password(_PROBE_USERNAME, _PROBE_USERNAME, probe_value)
-        if module.get_password(_PROBE_USERNAME, _PROBE_USERNAME) != probe_value:
-            return False
-        return True
-    except Exception as exc:
-        log.info("keyring 后端不可用，回退到 settings.json：%s", type(exc).__name__)
-        return False
-    finally:
-        try:
-            module.delete_password(_PROBE_USERNAME, _PROBE_USERNAME)
-        except Exception:
-            pass
+def keyring_available(*, backend: KeyringBackend | None = None) -> bool:
+    """实测临时条目的写入、回读和删除。"""
+    store = open_store(backend)
+    return store is not None and store.probe(_PROBE_USERNAME, _PROBE_USERNAME)
 
 
 # --- 通用存取（CDK / GitHub Token 共用） -------------------------------------
 
-def credential_rollback() -> Callable[[], bool]:
-    """记住本次更新设置提交前的两个凭据库条目，供文件写入失败时恢复。
+@dataclass(frozen=True, slots=True)
+class _Entry:
+    attr: str
+    username: str
+    label: str
 
-    必须直接读取凭据库。load_cdk 等会回退到文件，无法区分原来没有条目的情况。
-    """
-    module = _keyring_module()
-    if module is None:
-        return lambda: True
-    try:
-        before = {
-            key: module.get_password(KEYRING_SERVICE, key)
-            for key in (KEYRING_USERNAME, KEYRING_USERNAME_GITHUB_TOKEN)
-        }
-    except Exception:
-        # 不能可靠读取原值时，仍按既有策略尝试写入和回退明文。
-        return lambda: False
+    def load(self, settings: Any, backend: KeyringBackend | None) -> str:
+        plaintext = str(getattr(settings, self.attr, "") or "")
+        if getattr(settings, f"{self.attr}_from_settings", False):
+            return plaintext
+        store = open_store(backend)
+        if store is None:
+            return plaintext
+        return store.read(KEYRING_SERVICE, self.username).value or plaintext
 
-    def restore() -> bool:
-        ok = True
-        for key, value in before.items():
-            try:
-                if module.get_password(KEYRING_SERVICE, key) == value:
-                    continue
-                if value is None:
-                    module.delete_password(KEYRING_SERVICE, key)
-                else:
-                    module.set_password(KEYRING_SERVICE, key, value)
-                if module.get_password(KEYRING_SERVICE, key) != value:
-                    ok = False
-            except Exception as exc:
-                log.warning("恢复更新凭据失败：%s", type(exc).__name__)
+    def prepare(self, settings: Any, value: str, store: CredentialStore | None) -> str:
+        """准备独立草稿。清空或回退时，先让草稿明确忽略旧条目，暂不删除。"""
+        value = (value or "").strip()
+        stored = bool(value) and store is not None and store.write_verified(
+            KEYRING_SERVICE, self.username, value,
+        )
+        setattr(settings, self.attr, "" if stored else value)
+        setattr(settings, f"{self.attr}_from_settings", not stored)
+        if stored:
+            return STORED_IN_KEYRING
+        if not value:
+            return STORED_NOWHERE
+        log.info("%s 将在保存 settings.json 时以明文写入", self.label)
+        return STORED_IN_SETTINGS
+
+    def save(self, settings: Any, value: str, backend: KeyringBackend | None) -> str:
+        """兼容直接更新内存设置的单项入口。需提交文件时使用 commit_credentials。"""
+        store = open_store(backend)
+        location = self.prepare(settings, value, store)
+        if store is not None and location != STORED_IN_KEYRING:
+            if store.remove(KEYRING_SERVICE, self.username):
+                # 单项接口同步完成清理后，仍允许 credential_rollback 恢复原条目。
+                setattr(settings, f"{self.attr}_from_settings", False)
+        return location
+
+
+_CDK = _Entry("cdk", KEYRING_USERNAME, "CDK")
+_GITHUB = _Entry("github_token", KEYRING_USERNAME_GITHUB_TOKEN, "GitHub Token")
+
+
+def _snapshot(store: CredentialStore) -> dict[str, ReadResult]:
+    return {
+        entry.username: store.read(KEYRING_SERVICE, entry.username)
+        for entry in (_CDK, _GITHUB)
+    }
+
+
+def _restore(store: CredentialStore, before: dict[str, ReadResult]) -> bool:
+    ok = True
+    for key, previous in before.items():
+        # 无法确认原值时不得当成空条目删除，另一项仍应尝试恢复。
+        if previous.failed:
+            ok = False
+            continue
+        current = store.read(KEYRING_SERVICE, key)
+        if current.failed:
+            ok = False
+        elif current.value != previous.value:
+            if previous.value is None:
+                restored = store.remove(KEYRING_SERVICE, key)
+            else:
+                restored = store.write_verified(KEYRING_SERVICE, key, previous.value)
+            if not restored:
                 ok = False
-        return ok
-
-    return restore
+    return ok
 
 
-def _load_secret(update_settings: Any, *, attr: str, username: str) -> str:
-    """读取一项凭证：keyring 优先，其次 settings.json 明文（需求 §14）。"""
-    module = _keyring_module()
-    if module is not None:
-        try:
-            value = module.get_password(KEYRING_SERVICE, username)
-            if value:
-                return str(value)
-        except Exception as exc:
-            log.info("从 keyring 读取 %s 失败：%s", username, type(exc).__name__)
-    return str(getattr(update_settings, attr, "") or "")
+def credential_rollback(*, backend: KeyringBackend | None = None) -> Callable[[], bool]:
+    """记录凭据库原值。不能从文件回退，否则无法区分原来没有条目的情况。"""
+    store = open_store(backend)
+    if store is None:
+        return lambda: True
+    before = _snapshot(store)
+    return lambda: _restore(store, before)
 
 
-def _save_secret(
-    update_settings: Any, *, attr: str, username: str, value: str, label: str
-) -> str:
-    """保存一项凭证，返回实际落点（``keyring`` / ``settings.json`` / 空串）。
+class CommitStatus(Enum):
+    SAVED = auto()
+    CLEANUP_FAILED = auto()
+    SAVE_FAILED = auto()
+    ROLLBACK_FAILED = auto()
 
-    **空值 = 清除**（2026-10-20）：keyring 条目与 settings.json 明文一起删。
-    以前空值只写白字不删 keyring，于是下次打开更新页又会把旧值读回来。
+
+def commit_credentials(
+    draft: Any, cdk: str | None, github_token: str | None, persist: Callable[[], bool], *,
+    backend: KeyringBackend | None = None,
+) -> CommitStatus:
+    """只提交编辑过的凭据。None 保留原值及来源，空字符串表示用户主动清空。
+
+    打开窗口时可能未能读取系统凭据库，不能据此推断清空或明文回退的意图。
+    只有 persist 成功后才允许清理旧条目。
     """
-    value = (value or "").strip()
-    module = _keyring_module()
+    store = open_store(backend) if cdk is not None or github_token is not None else None
+    attempted = {}
+    cleanup = []
+    for entry, value in ((_CDK, cdk), (_GITHUB, github_token)):
+        if value is None:
+            continue
+        key = entry.username
+        # 无法获取回滚所需的旧值时，不能在落盘前改写这一项。
+        if store is not None and value.strip():
+            previous = store.read(KEYRING_SERVICE, key)
+            if not previous.failed:
+                attempted[key] = previous
+        location = entry.prepare(draft, value, store if key in attempted else None)
+        if location != STORED_IN_KEYRING:
+            cleanup.append(key)
 
-    if not value:
-        if module is not None:
-            try:
-                module.delete_password(KEYRING_SERVICE, username)
-            except Exception:
-                pass                       # 本来就没有 / 后端不支持删除
-        setattr(update_settings, attr, "")
-        log.info("已请求清除 %s，明文字段待写入设置文件", label)
-        return STORED_NOWHERE
+    try:
+        saved = persist()
+    except Exception:
+        log.warning("更新设置提交异常")
+        saved = False
+    if not saved:
+        if store is not None and not _restore(store, attempted):
+            return CommitStatus.ROLLBACK_FAILED
+        return CommitStatus.SAVE_FAILED
 
-    if module is not None:
-        try:
-            module.set_password(KEYRING_SERVICE, username, value)
-            if module.get_password(KEYRING_SERVICE, username) == value:
-                setattr(update_settings, attr, "")
-                log.info("%s 已保存到系统凭据库（keyring）", label)
-                return STORED_IN_KEYRING
-        except Exception as exc:
-            log.info("写入 keyring 失败，回退 settings.json：%s", type(exc).__name__)
-            # 写不进 keyring 时把旧条目删掉：否则 _load_secret 会继续读到
-            # keyring 里的旧值，把刚写进 settings.json 的新值盖掉。
-            try:
-                module.delete_password(KEYRING_SERVICE, username)
-            except Exception:
-                pass
-
-    setattr(update_settings, attr, value)
-    log.info("%s 将在保存 settings.json 时写入%s", label,
-             "（Android：应用私有目录）" if is_android_strict() else "（明文，keyring 不可用）")
-    return STORED_IN_SETTINGS
+    status = CommitStatus.SAVED
+    if store is not None:
+        for key in cleanup:
+            if not store.remove(KEYRING_SERVICE, key):
+                status = CommitStatus.CLEANUP_FAILED
+    return status
 
 
 # --- MirrorChyan CDK ---------------------------------------------------------
 
-def load_cdk(update_settings: Any) -> str:
-    """读取 CDK：keyring 优先，其次 settings.json 明文（需求 §14）。"""
-    return _load_secret(
-        update_settings, attr="cdk", username=KEYRING_USERNAME
-    )
+def load_cdk(update_settings: Any, *, backend: KeyringBackend | None = None) -> str:
+    """读取 CDK。历史配置优先使用系统凭据库。"""
+    return _CDK.load(update_settings, backend)
 
 
-def save_cdk(update_settings: Any, value: str) -> str:
+def save_cdk(
+    update_settings: Any, value: str, *, backend: KeyringBackend | None = None,
+) -> str:
     """保存 CDK，返回实际落点（``keyring`` / ``settings.json``；清空时为空串）。
 
     桌面端写入 keyring 成功时，**清空** settings.json 里的明文；
     失败则写明文（需求 §14：不得因 keyring 失败而禁用更新功能）。
     """
-    return _save_secret(
-        update_settings,
-        attr="cdk",
-        username=KEYRING_USERNAME,
-        value=value,
-        label="CDK",
-    )
+    return _CDK.save(update_settings, value, backend)
 
 
-def clear_cdk(update_settings: Any) -> None:
+def clear_cdk(update_settings: Any, *, backend: KeyringBackend | None = None) -> None:
     """清除 CDK（两处都清）。"""
-    save_cdk(update_settings, "")
+    save_cdk(update_settings, "", backend=backend)
 
 
-def migrate_plaintext_cdk(update_settings: Any) -> bool:
+def migrate_plaintext_cdk(update_settings: Any, *, backend: KeyringBackend | None = None) -> bool:
     """需求 §15：settings.json 明文 CDK → keyring → 验证 → 删除明文。
 
     :returns: 是否真的完成了迁移（``False`` 表示无需迁移或 keyring 不可用）。
     """
     plaintext = str(getattr(update_settings, "cdk", "") or "").strip()
-    if not plaintext or is_android_strict():
+    if not plaintext:
         return False
-    if not keyring_available():
+    store = open_store(backend)
+    if store is None or not store.probe(_PROBE_USERNAME, _PROBE_USERNAME):
         log.info("keyring 不可用，保留 settings.json 中的明文 CDK")
         return False
-
-    module = _keyring_module()
-    assert module is not None  # keyring_available() 已确认
-    try:
-        module.set_password(KEYRING_SERVICE, KEYRING_USERNAME, plaintext)
-        if module.get_password(KEYRING_SERVICE, KEYRING_USERNAME) != plaintext:
-            log.warning("CDK 迁移失败（回读不一致），保留明文")
+    if not getattr(update_settings, "cdk_from_settings", False):
+        # 打开更新窗口会先迁移再加载。旧文件里的明文可能已过期，不能覆盖优先条目。
+        current = store.read(KEYRING_SERVICE, KEYRING_USERNAME)
+        if current.failed or (current.value and current.value != plaintext):
             return False
-    except Exception as exc:
-        log.warning("CDK 迁移失败（%s），保留明文", type(exc).__name__)
+    if not store.write_verified(KEYRING_SERVICE, KEYRING_USERNAME, plaintext):
+        log.warning("CDK 迁移失败，保留明文")
         return False
 
     update_settings.cdk = ""
+    update_settings.cdk_from_settings = False
     log.info("CDK 已迁移到系统凭据库，待写入设置文件以删除明文")
     return True
 
 
 # --- GitHub Token（2026-10-20 追加） -----------------------------------------
 
-def load_github_token(update_settings: Any) -> str:
-    """读取 GitHub Token：keyring 优先，其次 settings.json 明文。"""
-    return _load_secret(
-        update_settings, attr="github_token", username=KEYRING_USERNAME_GITHUB_TOKEN
-    )
+def load_github_token(update_settings: Any, *, backend: KeyringBackend | None = None) -> str:
+    """读取 GitHub Token。历史配置优先使用系统凭据库。"""
+    return _GITHUB.load(update_settings, backend)
 
 
-def save_github_token(update_settings: Any, value: str) -> str:
+def save_github_token(
+    update_settings: Any, value: str, *, backend: KeyringBackend | None = None,
+) -> str:
     """保存 GitHub Token，返回实际落点；传空串即两处一起清除。"""
-    return _save_secret(
-        update_settings,
-        attr="github_token",
-        username=KEYRING_USERNAME_GITHUB_TOKEN,
-        value=value,
-        label="GitHub Token",
-    )
+    return _GITHUB.save(update_settings, value, backend)
 
 
-def clear_github_token(update_settings: Any) -> None:
+def clear_github_token(update_settings: Any, *, backend: KeyringBackend | None = None) -> None:
     """清除 GitHub Token（两处都清）。"""
-    save_github_token(update_settings, "")
+    save_github_token(update_settings, "", backend=backend)
 
 
 __all__ = [
@@ -282,6 +275,8 @@ __all__ = [
     "STORED_NOWHERE",
     "clear_cdk",
     "clear_github_token",
+    "CommitStatus",
+    "commit_credentials",
     "credential_rollback",
     "keyring_available",
     "load_cdk",

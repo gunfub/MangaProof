@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 
 from PySide6.QtCore import QDeadlineTimer, QObject, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
@@ -17,6 +18,8 @@ from mangaproof.preload import (
     PreloadJob,
     PreloadQueue,
 )
+from mangaproof.psd.document import PSDDocument
+from mangaproof.psd.loader import NoCompositeError, PSDReadError
 from mangaproof.ui.viewer_widget import SOURCE_BG, SOURCE_MERGED, numpy_to_qimage
 from mangaproof.ui.worker_handle import wait_or_detach
 
@@ -25,16 +28,33 @@ log = logging.getLogger(__name__)
 
 def _convert(pixels, source: str, rel: str) -> tuple[bool, QImage | None]:
     try:
-        return True, numpy_to_qimage(pixels)
-    except (TypeError, ValueError, RuntimeError, OverflowError, MemoryError, BufferError):
+        image = numpy_to_qimage(pixels)
+        # Qt 分配失败也可能返回空图。此时不能让前台再次分配同一张大图。
+        if image is None or image.isNull():
+            raise MemoryError(f"{source}转换为 QImage 返回空图：{rel}")
+    except Exception:
         log.exception("%s转换为 QImage 失败：%s", source, rel)
         return False, None
+    return True, image
+
+
+def _merged_image(doc: PSDDocument, rel: str) -> tuple[bool, QImage | None]:
+    try:
+        pixels = doc.merged_np()
+    except (NoCompositeError, PSDReadError, OSError):
+        # 缺图时前台仍可打开文档、提示缺少 Original。
+        log.warning("合成图不可用：%s", rel, exc_info=True)
+        return True, None
+    return _convert(pixels, "合成图", rel)
 
 
 def _process(job: PreloadJob) -> tuple[bool, QImage | None]:
     doc = job.document
-    image = None
     try:
+        if job.kind == "layer":
+            job.warm_layers()
+            return True, None
+
         if job.kind == "extra":
             doc.prepare_bg()
             job.warm_layers()
@@ -42,21 +62,14 @@ def _process(job: PreloadJob) -> tuple[bool, QImage | None]:
             return _convert(bg[2], "背景图", job.file) if bg is not None else (True, None)
 
         doc.prepare_merged()
-        try:
-            pixels = doc.merged_np()
-        except Exception:
-            # 文档缓存第三方解码的原始异常。前台仍需打开文档、提示缺少 Original。
-            log.warning("合成图不可用：%s", job.file, exc_info=True)
-        else:
-            # 首帧转换是可选优化，画布可以自行转换，仍需完成目标图层预热。
-            _, image = _convert(pixels, "合成图", job.file)
-        if job.kind == "open":
+        ok, image = _merged_image(doc, job.file)
+        if ok and job.kind == "open":
             job.warm_layers()
-        return True, image
+        return ok, image
     except Exception:
-        # 第三方 PSD 解码错误因图层类型而异，单次失败不能终止后续请求。
+        # 线程边界。单次请求失败不能终止后续请求，也不能交付其部分结果。
         log.exception("预加载失败：%s（%s）", job.file, job.kind)
-        return False, image
+        return False, None
 
 
 class PreloadWorker(QThread):
@@ -139,6 +152,8 @@ class PreloadDriver(QObject):
         self._worker = PreloadWorker(self)
         self._worker.task_done.connect(self._receive)
         self._released = False
+        self._paused = False
+        self._deferred: list[tuple[PreloadJob, bool, QImage | None]] = []
         self.apply_policy(policy)
         self._worker.start()
 
@@ -155,29 +170,51 @@ class PreloadDriver(QObject):
         self.resume()
         return False
 
-    def stop_on_exit(self, deadline: QDeadlineTimer) -> bool:
+    def stop_on_exit(
+        self, deadline: QDeadlineTimer, *, on_reclaimed: Callable[[], None] | None = None,
+    ) -> bool:
         """外部退出后，即使在途解码超时也不能恢复预加载。"""
+        self._released = True
+        self._timer.stop()
         self._worker.stop()
-        return wait_or_detach(self._worker, deadline)
+        return wait_or_detach(self._worker, deadline, on_reclaimed=on_reclaimed)
 
     def resume(self) -> None:
         self._worker.resume()
 
     def release(self) -> None:
-        """仅在 wait 成功后调用。忽略此前已排入事件循环的结果。"""
+        """停止或脱离后清空显示缓存和待处理队列。共享文档由工作台在最后一个使用者结束后释放。"""
         self._released = True
+        self._deferred.clear()
         self._timer.stop()
         self._worker.jobs.set_open(None)
         self._worker.jobs.replace(())
-        self._pages.release()
         self._images.retain(frozenset())
         self.deleteLater()
 
-    def take_images(self, rel: str) -> dict[str, QImage]:
-        return self._images.take(rel)
+    def take_images(self, request: OpenRequest) -> dict[str, QImage] | None:
+        """提交位置前取首帧。回看已访问过的页面时，旧显示图已随画布释放。
+
+        这类页面仍可同步使用现有像素，转换失败则保留原页，下次走后台重试。
+        """
+        rel = request.target.file
+        images = self._images.take(rel)
+        if SOURCE_MERGED in images or (request.job and request.job.kind == "open"):
+            return images
+        try:
+            ok, image = _merged_image(request.document, rel)
+        except Exception:
+            log.exception("读取已准备的合成图失败：%s", rel)
+            ok = False
+        if not ok:
+            self._pages.display_failed(rel)
+            return None
+        if image is not None:
+            images[SOURCE_MERGED] = image
+        return images
 
     def submit(self, request: OpenRequest) -> None:
-        self._worker.jobs.set_open(request.job)
+        self._worker.jobs.set_open(request.wait_for or request.job)
 
     def cancel(self) -> OpenRequest | None:
         request = self._pages.cancel()
@@ -209,25 +246,49 @@ class PreloadDriver(QObject):
         else:
             self._timer.stop()
 
+    def pause_open(self) -> None:
+        """暂不取走前台请求，保留进度框和用户取消的机会。"""
+        self._paused = True
+
+    def resume_open(self) -> None:
+        self._paused = False
+        if self._deferred:
+            # 等关闭调用栈退出再交付。原任务若已释放，release 会清空结果。
+            QTimer.singleShot(0, self, self._deliver_deferred)
+
+    def _deliver_deferred(self) -> None:
+        results, self._deferred = self._deferred, []
+        for result in results:
+            self._receive(*result)  # 按原请求身份重新过滤取消、切页和重试。
+
     @Slot(object, bool, object)
     def _receive(self, job: PreloadJob, ok: bool, image: QImage | None) -> None:
         if self._released:
             return
+        if self._paused and self._pages.awaiting(job):
+            self._deferred.append((job, ok, image))
+            return
         self._retry()
-        if job.kind == "open":
-            request = self._pages.finish_open(job)
+        if job.kind in ("open", "layer"):
+            request = self._pages.finish_open(job, ok=ok)
             if request is None:
                 return
-            if ok and image is not None:
+            if ok and job.kind == "open" and image is not None:
                 self._images.store(job.file, SOURCE_MERGED, image)
             self.open_finished.emit(request, ok)
             return
-        if not self._pages.finish_preload(job):
+        if not self._pages.finish_preload(job, ok=ok):
             return
-        if image is not None:
+        if ok and image is not None and not (
+            job.kind == "merged" and job.document is self._pages.current
+        ):
             source = SOURCE_BG if job.kind == "extra" else SOURCE_MERGED
             self._images.store(job.file, source, image)
             self._images.trim(self._pages.current_file, self._quota)
             if source == SOURCE_BG and job.document is self._pages.current:
                 self.background_ready.emit(image)
         self.progress_changed.emit()
+        if job.kind == "merged":
+            request = self._pages.finish_shared_open(job, self._worker.jobs, ok=ok)
+            if request is not None:
+                self.open_finished.emit(request, ok)

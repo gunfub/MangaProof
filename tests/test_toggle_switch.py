@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import sys
+from math import sqrt
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, QSize, Qt
+from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QHBoxLayout, QWidget
 
@@ -46,9 +48,7 @@ def _standalone(qapp) -> ToggleSwitch:
 def test_size_is_compact_pill(qapp):
     switch = _standalone(qapp)
     try:
-        assert switch.sizeHint() == switch.size()
-        assert 30 <= switch.width() <= 60
-        assert 18 <= switch.height() <= 30
+        assert switch.sizeHint() == switch.minimumSizeHint() == switch.size() == QSize(40, 20)
         assert switch.isCheckable() and not switch.isChecked()
     finally:
         switch.close()
@@ -150,31 +150,59 @@ def test_on_off_paint_differs(qapp):
     try:
         off_img = off.grab().toImage()
         on_img = on.grab().toImage()
+        assert off_img.size() == on_img.size()
+        # grab() 返回物理像素，按图像尺寸取样才能在不同缩放下都命中滑块中心。
         y = off_img.height() // 2
-        off_left = off_img.pixelColor(10, y)      # 关：这一侧是滑块（浅灰）
-        on_left = on_img.pixelColor(10, y)        # 开：这一侧是轨道（强调色）
+        left, right = y, off_img.width() - 1 - y
+        off_left = off_img.pixelColor(left, y)      # 关：这一侧是滑块（浅灰）
+        on_left = on_img.pixelColor(left, y)        # 开：这一侧是轨道（强调色）
         assert off_left != on_left
         assert on_left.blue() > on_left.red(), on_left.name()   # 开：蓝色轨道
         # 另一侧相反：关是深色轨道，开是白色滑块
-        off_right = off_img.pixelColor(off_img.width() - 10, y)
-        on_right = on_img.pixelColor(on_img.width() - 10, y)
+        off_right = off_img.pixelColor(right, y)
+        on_right = on_img.pixelColor(right, y)
         assert off_right != on_right
+        assert off_left.lightness() > off_right.lightness()
+        assert on_right.lightness() > on_left.lightness()
         assert on_right.lightness() > off_right.lightness(), (on_right.name(), off_right.name())
     finally:
         host.close()
         host.deleteLater()
 
 
-def test_knob_radius_is_track_radius_minus_gap():
-    """内圆角 = 外圆角 − 间隙：两段圆弧同心，拐角处的间隙才与直边一致。
+@pytest.mark.parametrize("checked", [False, True])
+def test_knob_and_track_have_concentric_corners(qapp, checked):
+    """沿直边法线和 45° 对角线测量实际间隙，两者都应为 2 个逻辑像素。"""
+    switch = ToggleSwitch()
+    try:
+        switch.resize(switch.sizeHint())
+        switch.setChecked(checked)
+        # 放大渲染，避免抗锯齿掩盖圆角不贴合时约 0.83 px 的差异。
+        scale = 12
+        image = QImage(switch.size() * scale, QImage.Format.Format_ARGB32_Premultiplied)
+        image.setDevicePixelRatio(scale)
+        image.fill(Qt.GlobalColor.transparent)
+        switch.render(image, renderFlags=QWidget.RenderFlag.DrawChildren)
 
-    用相同半径时（6px）：直边间隙 2px、45° 拐角间隙 2.83px，而且圆弧→直边的
-    转折点错开 2px，拐角会"张开"——所以这里把它钉成公式，改尺寸时不会忘。
-    """
-    from mangaproof.ui import widgets
+        def pixel(x, y):
+            # 滑块靠右时从右上角量起，靠左时从左上角量起。
+            return image.pixelColor(image.width() - 1 - x if checked else x, y)
 
-    gap = (widgets._SWITCH_TRACK_H - widgets._SWITCH_KNOB) / 2
-    assert widgets._SWITCH_KNOB_GAP == gap
-    assert widgets._SWITCH_KNOB_RADIUS == widgets._SWITCH_RADIUS - gap
-    assert gap > 0
-    assert widgets._SWITCH_KNOB_RADIUS > 0
+        mid = image.height() // 2
+        knob = pixel(mid, mid)
+        track = pixel(image.width() // 2, mid)
+        assert track != knob
+        horizontal = [pixel(i, mid) for i in range(image.width())]
+        vertical = [pixel(mid, i) for i in range(image.height())]
+        assert horizontal.count(knob) == vertical.count(knob) == 16 * scale
+        assert horizontal.index(knob) == vertical.index(knob) == 2 * scale
+
+        diagonal = [pixel(i, i) for i in range(mid)]
+        outer = diagonal.index(track)
+        inner = diagonal.index(knob)
+        # 半径 6 和 4 的同心圆弧。沿对角线的每一步长为 √2 个物理像素。
+        tolerance = 2 / scale
+        assert outer * sqrt(2) / scale == pytest.approx(6 * (sqrt(2) - 1), abs=tolerance)
+        assert (inner - outer) * sqrt(2) / scale == pytest.approx(2, abs=tolerance)
+    finally:
+        switch.deleteLater()

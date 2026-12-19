@@ -39,6 +39,7 @@ import logging
 import os
 import sys
 from pathlib import Path
+from threading import RLock
 from typing import Callable, Iterable, Sequence
 
 log = logging.getLogger("mangaproof.updater.fonts")
@@ -51,9 +52,6 @@ FAMILY_CANDIDATES: tuple[str, ...] = ("MiSans", "MiSans Medium")
 
 #: 注册后端签名：拿到字体文件路径，返回是否注册成功
 Register = Callable[[Path], bool]
-
-_REGISTERED = False
-_REPORTED: set[str] = set()
 
 
 def font_candidates() -> list[Path]:
@@ -127,6 +125,7 @@ def _register_macos(path: Path) -> bool:
     ]
     cf.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
     cf.CFRelease.argtypes = [ctypes.c_void_p]
+    cf.CFRelease.restype = None
     raw = os.fsencode(str(path))
     url = cf.CFURLCreateFromFileSystemRepresentation(None, raw, len(raw), False)
     if not url:
@@ -136,11 +135,8 @@ def _register_macos(path: Path) -> bool:
             ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p),
         ]
         ct.CTFontManagerRegisterFontsForURL.restype = ctypes.c_bool
-        error = ctypes.c_void_p()
-        # 1 = kCTFontManagerScopeProcess（只影响本进程）
-        return bool(
-            ct.CTFontManagerRegisterFontsForURL(ctypes.c_void_p(url), 1, ctypes.byref(error))
-        )
+        # 1 = kCTFontManagerScopeProcess。无需错误详情，避免失败重试时持有 CFError。
+        return bool(ct.CTFontManagerRegisterFontsForURL(ctypes.c_void_p(url), 1, None))
     finally:
         cf.CFRelease(ctypes.c_void_p(url))
 
@@ -170,35 +166,55 @@ def backend_for(platform: str) -> Register:
     }.get(platform, _register_unsupported)
 
 
+class FontRegistry:
+    """保存本次安装器运行中已生效的注册。Tk 的可见家族仍需逐窗查询。"""
+
+    def __init__(self) -> None:
+        self._registered: dict[Path, list[Register]] = {}
+        self._reported: set[Path] = set()
+        self._lock = RLock()
+
+    def register(self, path: Path, backend: Register) -> bool:
+        """同一后端只登记一次。缺文件、返回失败或抛异常均允许下次重试。"""
+        with self._lock:
+            try:
+                if not path.is_file():
+                    return False
+                key = path.resolve()
+                if backend in self._registered.get(key, ()):
+                    return True
+                if not backend(path):
+                    return False
+                self._registered.setdefault(key, []).append(backend)
+            except Exception as exc:  # 平台库缺失、API 不存在或资源不可读
+                if path not in self._reported:
+                    self._reported.add(path)
+                    log.warning("内置字体注册失败（%s），回退系统字体：%s", exc, path)
+                return False
+        log.info("已注册内置字体：%s", path)
+        return True
+
+
+# 桌面安装器独占一个进程，提示窗和安装窗口共享成功的注册。
+_process_fonts = FontRegistry()
+
+
 def register_bundled(
     *,
     candidates: Sequence[Path] | None = None,
     platform: str | None = None,
     backend: Register | None = None,
+    registry: FontRegistry = _process_fonts,
 ) -> list[Path]:
-    """把随包字体注册进本进程；返回注册成功的文件（无文件时返回空列表）。
+    """把随包字体注册进本进程，返回已注册的文件（包括先前已注册的）。
 
     任何失败都只记日志：**字体缺失必须降级为系统字体，不能让安装器起不来**。
     """
-    paths = [
-        Path(path)
-        for path in (candidates if candidates is not None else font_candidates())
-        if Path(path).exists()
-    ]
-    if not paths:
-        return []
-    register = backend or backend_for(platform or _platform_key())
-    done: list[Path] = []
-    for path in paths:
-        try:
-            if register(path):
-                done.append(path)
-                log.info("已注册内置字体：%s", path)
-        except Exception as exc:  # 缺库 / API 不存在 / 权限…… 一律降级
-            if str(path) not in _REPORTED:      # 同一个文件只报一次
-                _REPORTED.add(str(path))
-                log.warning("内置字体注册失败（%s），回退系统字体：%s", exc, path)
-    return done
+    paths = font_candidates() if candidates is None else candidates
+    register = backend if backend is not None else backend_for(platform or _platform_key())
+    # onefile 中 __file__ 和 _MEIPASS 可能指向同一文件，单次失败留待下一次请求重试。
+    unique = dict.fromkeys(map(Path, paths))
+    return [path for path in unique if registry.register(path, register)]
 
 
 def _tk_families(root) -> set[str] | None:
@@ -221,19 +237,20 @@ def pick_family(
     candidates: Sequence[Path] | None = None,
     platform: str | None = None,
     backend: Register | None = None,
+    registry: FontRegistry = _process_fonts,
 ) -> str | None:
     """内置 MiSans 的家族名；用不上时返回 ``None``（调用方回退系统字体链）。
 
-    ``families`` / ``backend`` 可注入（单测不碰真实 ctypes、也不开窗口）。
+    独立的注册后端可配自己的 ``registry``。若系统已安装 MiSans，即使本次
+    注册失败也能按 Tk 实际可见的名字选用，下次仍会重试随包字体。
     ``root is None`` 表示调用方还没有 Tk（无图形会话）→ 直接返回 ``None``，
     免得在没有窗口的场景里去注册字体。
     """
-    global _REGISTERED
     if root is None and families is None:
         return None
-    if not _REGISTERED:
-        _REGISTERED = True
-        register_bundled(candidates=candidates, platform=platform, backend=backend)
+    register_bundled(
+        candidates=candidates, platform=platform, backend=backend, registry=registry
+    )
     names = set(families) if families is not None else _tk_families(root)
     if not names:
         return None
@@ -245,15 +262,10 @@ def pick_family(
     return None
 
 
-def _reset_cache() -> None:  # 单测用
-    """清掉"已注册"标记（注册本身是幂等的，清掉只是为了测试可重复）。"""
-    global _REGISTERED
-    _REGISTERED = False
-
-
 __all__ = [
     "FAMILY_CANDIDATES",
     "FONT_FILENAME",
+    "FontRegistry",
     "Register",
     "backend_for",
     "find_font_path",

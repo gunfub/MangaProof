@@ -255,8 +255,11 @@ def test_bg_qimage_trim_keeps_current_evicts_oldest(allowance):
 
 @pytest.mark.parametrize(("failure", "stage", "expected_ok", "message"), [
     ("missing", "open", True, "合成图不可用"),
-    ("conversion", "open", True, "合成图转换为 QImage 失败"),
+    ("conversion", "open", False, "合成图转换为 QImage 失败"),
     ("conversion", "extra", False, "背景图转换为 QImage 失败"),
+    ("memory", "open", False, "MemoryError"),
+    ("null", "open", False, "QImage"),
+    ("read", "open", False, "意外读取错误"),
     ("layer", "open", False, "预加载失败"),
 ])
 def test_preload_worker_distinguishes_read_and_conversion_failures(
@@ -277,6 +280,8 @@ def test_preload_worker_distinguishes_read_and_conversion_failures(
         def merged_np(self):
             if failure == "missing":
                 raise NoCompositeError("无合成图")
+            if failure == "read":
+                raise RuntimeError("意外读取错误")
             return super().merged_np()
 
         def layer_by_id(self, layer_id):
@@ -287,6 +292,10 @@ def test_preload_worker_distinguishes_read_and_conversion_failures(
     def convert(image):
         if failure == "conversion":
             raise ValueError("格式错误")
+        if failure == "memory":
+            raise MemoryError
+        if failure == "null":
+            return QImage()
         return numpy_to_qimage(image)
 
     monkeypatch.setattr(preloader, "numpy_to_qimage", convert)

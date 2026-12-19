@@ -11,16 +11,20 @@
 - 原生扩展（纯 C + ctypes，无需 Python.h）缺失时自动回退原实现，
   功能不受影响，仅速度下降。
 
-由 PSD 服务在首次解码前显式调用 patch_psd_tools()，重复调用复用安装结果。
+PSD 服务只在读取像素时使用 prediction_scope()。仅显式调用
+patch_psd_tools() 的宿主会启用进程级加速。
 """
 
 from __future__ import annotations
 
 import ctypes
 import logging
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
-from threading import Lock
+from threading import Lock, local
+from types import ModuleType
 
 from mangaproof.utils.platform import is_windows
 
@@ -52,37 +56,89 @@ def is_accel_available() -> bool:
         return _load_library() is not None
 
 
-def patch_psd_tools() -> bool:
-    """启用进程级预测解码加速。首次探测和安装后复用结果，包括缺少扩展时。"""
-    with _init_lock:
-        return _install_decoder()
+class _PredictionDecoder:
+    """psd-tools 的 decompress 直接调用模块全局函数，未提供解码器参数。
 
+    同一入口的并发读者共享计数，线程内按嵌套层数启用加速。每次安装单独
+    保存当时的宿主实现，外部持有的旧入口不会随下一轮读取重新启用。
+    """
 
-@cache
-def _install_decoder() -> bool:
-    lib = _load_library()
-    if lib is None:
-        return False
-    try:
-        import psd_tools.compression as comp
+    def __init__(self, compression: ModuleType, original: Callable[..., bytes], lib: ctypes.CDLL):
+        self.compression = compression
+        self.original = original
+        self.lib = lib
+        self.thread = local()
+        self.users = 0
+        self.permanent = False
 
-        original = comp.decode_prediction
-    except (ImportError, AttributeError):
-        log.warning("psd-tools 预测解码不可用，跳过加速", exc_info=True)
-        return False
+    def __call__(self, *args, **kwargs) -> bytes:
+        if self.permanent or getattr(self.thread, "depth", 0):
+            return self._decode(*args, **kwargs)
+        return self.original(*args, **kwargs)
 
-    # 先绑定库与回退函数，再一次性替换入口。解码本身不持初始化锁。
-    def decode_prediction(data: bytes, w: int, h: int, depth: int) -> bytes:
+    def _decode(self, data: bytes, w: int, h: int, depth: int) -> bytes:
         if depth not in (8, 16):
-            return original(data, w, h, depth)
+            return self.original(data, w, h, depth)
         size = w * h * (depth // 8)
         if len(data) < size:
             raise ValueError("insufficient data")
         out = bytearray(size)
-        decode = lib.mp_delta_decode_8 if depth == 8 else lib.mp_delta_decode_16
+        decode = self.lib.mp_delta_decode_8 if depth == 8 else self.lib.mp_delta_decode_16
         decode(data, w, h, (ctypes.c_char * size).from_buffer(out))
         return bytes(out)
 
-    comp.decode_prediction = decode_prediction
-    log.info("已应用 PSD 解码加速（ZIP 预测 C 解码）")
-    return True
+
+def _install_decoder(*, permanent: bool = False) -> _PredictionDecoder | None:
+    """在初始化锁内取得或安装当前入口。"""
+    lib = _load_library()
+    if lib is None:
+        return None
+    try:
+        import psd_tools.compression as comp
+
+        current = comp.decode_prediction
+    except (ImportError, AttributeError):
+        log.warning("psd-tools 预测解码不可用，跳过加速", exc_info=True)
+        return None
+    # 宿主的临时替换可能在最后一个读者退出后写回旧入口。旧别名必须保持失效。
+    if isinstance(current, _PredictionDecoder) and (current.users or current.permanent):
+        decoder = current
+    else:
+        decoder = _PredictionDecoder(comp, current, lib)
+    if permanent:
+        decoder.permanent = True
+    else:
+        decoder.thread.depth = getattr(decoder.thread, "depth", 0) + 1
+        decoder.users += 1
+    if decoder is not current:
+        if getattr(comp, "decode_prediction", None) is not current:
+            return None
+        comp.decode_prediction = decoder
+    return decoder
+
+
+@contextmanager
+def prediction_scope() -> Iterator[None]:
+    """临时加速当前线程的预测解码。只在进入和退出时加锁。"""
+    with _init_lock:
+        decoder = _install_decoder()
+    try:
+        yield
+    finally:
+        if decoder is not None:
+            with _init_lock:
+                decoder.thread.depth -= 1
+                decoder.users -= 1
+                comp = decoder.compression
+                if not decoder.users and not decoder.permanent:
+                    if getattr(comp, "decode_prediction", None) is decoder:
+                        comp.decode_prediction = decoder.original
+                    # 宿主连续写回旧入口时，避免失效别名的回退链不断增长。
+                    if isinstance(decoder.original, _PredictionDecoder):
+                        decoder.original = decoder.original.original
+
+
+def patch_psd_tools() -> bool:
+    """兼容显式请求进程级加速的调用者。可在临时作用域中启用，重复调用复用入口。"""
+    with _init_lock:
+        return _install_decoder(permanent=True) is not None

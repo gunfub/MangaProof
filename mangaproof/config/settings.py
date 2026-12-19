@@ -743,6 +743,10 @@ class UpdateSettings:
     #: GitHub Token（可选）：只用于 api.github.com 的资产元数据请求，
     #: 缓解匿名 60 次/小时/IP 的限流；留空即匿名请求。
     github_token: str = ""
+    # 本次已明确选择配置中的值（包括清空）。系统拒删旧条目时也不得再读回。
+    # 未带标记的历史配置保持凭据库优先，写回时不添加默认标记。
+    cdk_from_settings: bool = False
+    github_token_from_settings: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """转成 settings.json 里的 ``update`` 对象。"""
@@ -753,6 +757,8 @@ class UpdateSettings:
             "speed_limit": self.speed_limit,
             UPDATE_CDK_KEY: self.cdk,
             UPDATE_GITHUB_TOKEN_KEY: self.github_token,
+            **({"cdk_from_settings": True} if self.cdk_from_settings else {}),
+            **({"github_token_from_settings": True} if self.github_token_from_settings else {}),
         }
 
     @classmethod
@@ -778,6 +784,8 @@ class UpdateSettings:
         # GitHub Token 同样只接受字符串：非字符串（误写成数字/布尔）当作"没填"
         token = raw.get(UPDATE_GITHUB_TOKEN_KEY, "")
         s.github_token = token.strip() if isinstance(token, str) else ""
+        s.cdk_from_settings = raw.get("cdk_from_settings") is True
+        s.github_token_from_settings = raw.get("github_token_from_settings") is True
         return s
 
 

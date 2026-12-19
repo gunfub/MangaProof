@@ -13,6 +13,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from PIL import Image
+from psd_tools import PSDImage
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -23,13 +25,14 @@ from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog, QPushB
 
 from mangaproof import preload
 from mangaproof.config.settings import SettingsManager
+from mangaproof.psd.document import PSDDocument
 from mangaproof.ui.preloader import PreloadDriver, PreloadWorker
 from mangaproof.report.generator import ReportCancelled, ReportDocTemplate, generate_report
 from mangaproof.review import persistence
 from mangaproof.review.numbering import plan_numbering
 from mangaproof.review.state import FAILED, PASSED, UNREVIEWED, TaskState
-from mangaproof.ui import main_window as mw, report_jobs, report_worker
-from mangaproof.ui.dialogs import ReportDialog
+from mangaproof.ui import main_window as mw, numbering_worker, report_jobs, report_worker, task_loader
+from mangaproof.ui.dialogs import IssueDialog, ReportDialog
 from mangaproof.ui.numbering_worker import NumberingResult
 from mangaproof.ui.report_worker import ReportResult
 from mangaproof.ui.task_loader import TaskLoadResult
@@ -113,7 +116,7 @@ def opened(window, tmp_path):
 
 def test_close_while_opening_waits_and_discards_late_result(window, tmp_path):
     worker = ControlledWorker()
-    with patch.object(mw, "TaskLoadWorker", return_value=worker):
+    with patch.object(task_loader, "TaskLoadWorker", return_value=worker):
         window.open_folder(tmp_path)
     with patch.object(QMessageBox, "warning") as warning:
         assert not window.close()
@@ -131,10 +134,357 @@ def test_close_while_opening_waits_and_discards_late_result(window, tmp_path):
     assert window.close()
 
 
+def test_reuse_closed_window_starts_one_new_preloader(opened, tmp_path):
+    """宿主可以重显已关闭的主窗。重复关闭不能重复保存或恢复旧线程。"""
+    with patch.object(opened.settings_manager, "save", wraps=opened.settings_manager.save) as save:
+        assert opened.close() and opened.close()
+        save.assert_called_once()
+    assert not any(w.isRunning() for w in opened.findChildren(PreloadWorker))
+    opened.show()
+    opened.show()
+    assert sum(w.isRunning() for w in opened.findChildren(PreloadWorker)) == 1
+    assert opened.task is None and not opened.action_report.isEnabled()
+    assert opened.save_label.text() == "未打开任务"
+    opened.open_single(tmp_path / "001.psd")
+    _wait_until(lambda: opened.current_doc is not None)
+    assert opened.task.status_of(opened.position.file, opened.position.layer_id) == FAILED
+
+
+@pytest.fixture
+def reviewed(window):
+    from mangaproof.psd.layer_model import LayerInfo
+    from tests.task_ui import StubDocument, open_stub
+
+    open_stub(window, StubDocument([LayerInfo("1", "对白", (0, 0, 10, 10), True, "pixel")]))
+    window.mark_fail()
+    return window
+
+
+def test_close_shares_one_timeout_among_task_jobs(reviewed, tmp_path):
+    loading, numbering = ControlledWorker(), ControlledWorker()
+    with (
+        patch.object(task_loader, "TaskLoadWorker", return_value=loading),
+        patch.object(report_jobs, "NumberingWorker", return_value=numbering),
+    ):
+        reviewed.open_folder(tmp_path)
+        reviewed.check_issue_numbers()
+
+    def wait(timeout):
+        assert loading.cancelled and numbering.cancelled
+        loading.waits.append(timeout)
+        time.sleep(0.04)
+        return False
+
+    with patch.object(loading, "wait", wait), patch.object(QMessageBox, "warning") as warning:
+        reviewed.close_task()
+    assert "打开任务" in warning.call_args.args[2] and "编号" in warning.call_args.args[2]
+    assert 0 < numbering.waits[0] < loading.waits[0] <= 5000
+    assert reviewed.current_doc is not None
+
+
+@pytest.mark.parametrize("job", ["TaskLoadWorker", "ReportWorker", "NumberingWorker"])
+@pytest.mark.parametrize("failure", ["start", "no_result"])
+def test_worker_failure_releases_controls_and_allows_retry(reviewed, tmp_path, job, failure):
+    first, retry = ControlledWorker(), ControlledWorker()
+    module = task_loader if job == "TaskLoadWorker" else report_jobs
+    command = {
+        "TaskLoadWorker": lambda: reviewed.open_folder(tmp_path),
+        "ReportWorker": reviewed.generate_report_dialog,
+        "NumberingWorker": reviewed.check_issue_numbers,
+    }[job]
+    with (
+        patch.object(module, job, side_effect=[first, retry]),
+        patch.object(QMessageBox, "critical") as error,
+    ):
+        if failure == "start":
+            with patch.object(first, "start", side_effect=RuntimeError("启动失败")):
+                command()
+        else:
+            command()
+            first.finish()
+        error.assert_called_once()
+        assert not any(d.isVisible() for d in reviewed.findChildren(QProgressDialog))
+        command()
+        assert retry.running
+        retry.running = False
+        reviewed.close_task()
+        assert reviewed.task is None
+
+
+@pytest.mark.parametrize("job, result", [
+    ("ReportWorker", ReportResult("unknown", Path("wrong.pdf"))),
+    ("ReportWorker", ReportResult("ok")),
+    ("ReportWorker", None),
+    ("NumberingWorker", NumberingResult("unknown")),
+    ("NumberingWorker", NumberingResult("ok")),
+    ("NumberingWorker", None),
+])
+def test_invalid_report_job_result_is_a_failure(reviewed, job, result):
+    worker = ControlledWorker()
+    task = reviewed.task
+    with (
+        patch.object(report_jobs, job, return_value=worker),
+        patch.object(QMessageBox, "information") as info,
+        patch.object(QMessageBox, "critical") as error,
+    ):
+        if job == "ReportWorker":
+            reviewed.generate_report_dialog()
+        else:
+            reviewed.check_issue_numbers()
+        worker.succeeded.emit(result)
+        worker.finish()
+        error.assert_called_once()
+        info.assert_not_called()
+    assert reviewed.action_report.isEnabled() and reviewed.action_renumber.isEnabled()
+    assert task.status_of(task.current_file, task.current_layer) == FAILED
+
+
+def test_first_terminal_signal_wins(reviewed):
+    worker = ControlledWorker()
+    task = reviewed.task
+    plan = plan_numbering(task, {task.current_file: [task.current_layer]})
+    with (
+        patch.object(report_jobs, "NumberingWorker", return_value=worker),
+        patch.object(QMessageBox, "information") as info,
+        patch.object(QMessageBox, "critical") as error,
+    ):
+        reviewed.check_issue_numbers()
+        worker.failed.emit("检查失败")
+        worker.succeeded.emit(NumberingResult("ok", plan))
+        worker.finish()
+        error.assert_called_once()
+        info.assert_not_called()
+    assert task.status_of(task.current_file, task.current_layer) == FAILED
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_cancel_numbering_without_progress(when):
+    worker = numbering_worker.NumberingWorker(TaskState(), {})
+    results, errors = [], []
+    worker.succeeded.connect(results.append)
+    worker.failed.connect(errors.append)
+
+    def scan(*args, **kwargs):
+        worker.request_cancel()
+        return plan_numbering(TaskState(), {})
+
+    with patch.object(numbering_worker, "scan_numbering", side_effect=scan) as plan:
+        if when == "before":
+            worker.request_cancel()
+        worker.run()
+        assert plan.call_count == int(when == "during")
+    assert not errors and results == [NumberingResult("cancelled")]
+
+
+def test_numbering_worker_scans_inputs_from_before_start(reviewed):
+    task = reviewed.task
+    layers = {"001.psd": ["1"]}
+    issue = task.add_issue("001.psd", "1", "对白", "漏字", "旧批注", (0, 0, 1, 1))
+    worker = numbering_worker.NumberingWorker(task, layers)
+    results = []
+    worker.succeeded.connect(results.append)
+    issue.comment = "新批注"
+    task.set_status("001.psd", "1", UNREVIEWED)
+    task.set_status("001.psd", "1", FAILED)
+    layers["001.psd"].clear()
+    worker.start()
+    assert worker.wait(5000)
+    app.processEvents()
+    plan = results[0].resolve()
+    assert plan.total == 1 and not plan.orphans and not plan.reset
+    assert plan.entries[0][0].comment == "旧批注"
+    assert not task.issues and task.status_of("001.psd", "1") == FAILED
+
+
+def test_cancel_report_before_start_skips_generation(tmp_path):
+    worker = report_worker.ReportWorker(TaskState(), {}, tmp_path / "out.pdf", tmp_path)
+    results = []
+    worker.succeeded.connect(results.append)
+    worker.request_cancel()
+    with patch.object(report_worker, "generate_report") as generate:
+        worker.run()
+    generate.assert_not_called()
+    assert results == [ReportResult("cancelled")]
+
+
+@pytest.mark.parametrize("exit_kind", ["window", "task"])
+def test_rejected_close_restores_job_entries(reviewed, tmp_path, exit_kind):
+    """保存警告内不接收新操作，用户回到未关闭的任务后仍可重试。"""
+    report, numbering, load = ControlledWorker(), ControlledWorker(), ControlledWorker()
+
+    def attempt_all(*args):
+        reviewed.generate_report_dialog()
+        reviewed.check_issue_numbers()
+        reviewed.open_folder(tmp_path)
+
+    with (
+        patch.object(report_jobs, "ReportWorker", return_value=report) as generate,
+        patch.object(report_jobs, "NumberingWorker", return_value=numbering) as scan,
+        patch.object(task_loader, "TaskLoadWorker", return_value=load) as open_task,
+    ):
+        with (
+            patch.object(persistence, "save_task", side_effect=OSError("模拟磁盘满")),
+            patch.object(QMessageBox, "warning", side_effect=attempt_all),
+        ):
+            if exit_kind == "window":
+                assert not reviewed.close()
+            else:
+                reviewed.close_task()
+        assert reviewed.task is not None and reviewed.isVisible()
+        for worker in (report, numbering, load):
+            worker.running = False  # 回归时也要让清理阶段能直接等待成功，不再弹框。
+        for start in (generate, scan, open_task):
+            start.assert_not_called()
+        attempt_all()
+        assert report.running and numbering.running and load.running
+        for worker in (report, numbering, load):
+            worker.running = False
+        reviewed.close_task()
+        assert reviewed.task is None
+
+
+@pytest.mark.parametrize("exit_kind", ["window", "task"])
+def test_normal_close_while_reenabling_report_discards_result(reviewed, tmp_path, exit_kind):
+    worker = ControlledWorker()
+    with patch.object(report_jobs, "ReportWorker", return_value=worker):
+        reviewed.generate_report_dialog()
+    worker.succeeded.emit(ReportResult("ok", tmp_path / "written.pdf"))
+
+    def close_when_enabled(enabled):
+        if enabled:
+            if exit_kind == "window":
+                reviewed.close()
+            else:
+                reviewed.close_task()
+
+    reviewed.action_report.enabledChanged.connect(close_when_enabled)
+    with patch.object(QMessageBox, "information") as info:
+        worker.finish()
+        assert reviewed.task is None
+        info.assert_not_called()
+
+
+@pytest.mark.parametrize("exit_kind", ["window", "task"])
+def test_close_stays_closed_to_new_jobs_while_resetting_compare(reviewed, tmp_path, exit_kind):
+    """停掉自动对比也会同步发信号，已通过等待检查的旧任务不可接收新工作。"""
+    background = (0, 0, reviewed.current_doc.merged_np())
+    with patch.object(reviewed.current_doc, "bg_image", return_value=background):
+        reviewed.toggle_compare()
+    assert reviewed.action_compare.isChecked()
+    report, numbering, load = ControlledWorker(), ControlledWorker(), ControlledWorker()
+
+    def request_jobs(checked):
+        if not checked:
+            reviewed.generate_report_dialog()
+            reviewed.check_issue_numbers()
+            reviewed.open_folder(tmp_path)
+
+    reviewed.action_compare.toggled.connect(request_jobs)
+    with (
+        patch.object(report_jobs, "ReportWorker", return_value=report),
+        patch.object(report_jobs, "NumberingWorker", return_value=numbering),
+        patch.object(task_loader, "TaskLoadWorker", return_value=load),
+    ):
+        if exit_kind == "window":
+            assert reviewed.close()
+        else:
+            reviewed.close_task()
+    assert not reviewed.action_compare.isChecked()
+    started = [worker for worker in (report, numbering, load) if worker.running]
+    for worker in started:
+        worker.running = False
+    assert not started
+
+
+@pytest.mark.parametrize("exit_kind", ["window", "task", "switch"])
+@pytest.mark.parametrize("sender", ["enable", "compare"])
+def test_closing_blocks_edits_after_progress_is_saved(window, exit_kind, sender):
+    """已保存进度后，恢复按钮和停对比都可能同步触发外部的编辑命令。"""
+    from mangaproof.position_modes import POSITION_FAST
+    from mangaproof.psd.layer_model import LayerInfo
+    from tests.task_ui import StubDocument, open_stub
+
+    window.settings.position_mode = POSITION_FAST
+    layers = [LayerInfo(str(i), "对白", (0, 0, 10, 10), True, "pixel") for i in (1, 2)]
+    doc = StubDocument(layers)
+    open_stub(window, doc)
+    task, path = window.task, window.progress_file_path()
+    with patch.object(IssueDialog, "exec", return_value=IssueDialog.DialogCode.Accepted):
+        window.issue_panel.custom_btn.click()
+    issue = task.issues[0]
+    window.next_layer()
+    assert task.current_layer == "2"
+    events = []
+
+    def inject():
+        if events:
+            return
+        events.append(persistence.load_task(path).current_layer)
+        window.mark_fail()
+        events.append(task.status_of("001.psd", "2"))
+        window.issue_panel.pass_btn.click()
+        window.prev_layer()
+        window.issue_panel.delete_issue_requested.emit(issue.issue_id)
+        window.viewer.issue_drawn.emit("居中", 1, 2, 3, 4)
+
+    if sender == "enable":
+        report = ControlledWorker()
+        with patch.object(report_jobs, "ReportWorker", return_value=report):
+            window.generate_report_dialog()
+        report.running = False
+        window.action_report.enabledChanged.connect(lambda enabled: inject() if enabled else None)
+
+    def start_compare():
+        with patch.object(doc, "bg_image", return_value=(0, 0, doc.merged_np())):
+            window.toggle_compare()
+        assert window.action_compare.isChecked()
+        window.action_compare.toggled.connect(lambda checked: None if checked else inject())
+
+    if sender == "compare":
+        if exit_kind == "switch":
+            window.action_open_psd.enabledChanged.connect(lambda enabled: None if enabled else start_compare())
+        else:
+            start_compare()
+
+    with (
+        patch.object(IssueDialog, "exec", return_value=IssueDialog.DialogCode.Accepted) as dialog,
+        patch.object(QMessageBox, "information"),
+    ):
+        if exit_kind == "window":
+            assert window.close()
+        elif exit_kind == "task":
+            window.close_task()
+        else:
+            open_stub(window, StubDocument(layers), "002.psd")
+    assert events == ["2", UNREVIEWED] and window.task is not task
+    saved = persistence.load_task(path)
+    assert task.reviews == saved.reviews and saved.status_of("001.psd", "2") == UNREVIEWED
+    assert task.issues == saved.issues == [issue]
+    assert task.current_layer == saved.current_layer == "2"
+    dialog.assert_not_called()
+    if exit_kind == "switch":
+        window.mark_fail()
+        assert window.task.status_of("002.psd", "1") == FAILED
+
+
+def test_timeout_reenables_edits_after_ignoring_reentrant_command(reviewed):
+    worker = ControlledWorker()
+    with patch.object(report_jobs, "ReportWorker", return_value=worker):
+        reviewed.generate_report_dialog()
+    task, path = reviewed.task, reviewed.progress_file_path()
+    with patch.object(QMessageBox, "warning", side_effect=lambda *args: reviewed.issue_panel.reset_btn.click()):
+        assert not reviewed.close()
+    worker.finish()
+    assert task.status_of("001.psd", "1") == persistence.load_task(path).status_of("001.psd", "1") == FAILED
+    reviewed.issue_panel.reset_btn.click()
+    assert reviewed.close()
+    assert persistence.load_task(path).status_of("001.psd", "1") == UNREVIEWED
+
+
 def test_queued_signals_cannot_close_the_next_load(opened, tmp_path):
     """第一次 wait 已成功，下一次打开任务后才收到上一轮的排队信号。"""
     old, new = ControlledWorker(), ControlledWorker()
-    with patch.object(mw, "TaskLoadWorker", side_effect=[old, new]):
+    with patch.object(task_loader, "TaskLoadWorker", side_effect=[old, new]):
         opened.open_folder(tmp_path)
         old.running = False
         opened.close_task()
@@ -150,6 +500,82 @@ def test_queued_signals_cannot_close_the_next_load(opened, tmp_path):
     new.succeeded.emit(TaskLoadResult(kind="cancelled"))
     new.finish()
     assert opened.action_open_folder.isEnabled() and not dialog.isVisible()
+
+
+@pytest.mark.parametrize("result", [None, TaskLoadResult(kind="ok"), TaskLoadResult(kind="unknown")])
+def test_invalid_worker_result_keeps_current_task_and_allows_retry(opened, tmp_path, result):
+    old_task, doc = opened.task, opened.current_doc
+    recent = list(opened.recent_manager.paths)
+    invalid, retry = ControlledWorker(), ControlledWorker()
+    with patch.object(task_loader, "TaskLoadWorker", side_effect=[invalid, retry]), patch.object(
+        QMessageBox, "critical"
+    ) as error:
+        opened.open_folder(tmp_path)
+        invalid.succeeded.emit(result)
+        invalid.finish()
+        error.assert_called_once()
+        assert error.call_args.args[1] == "打开失败"
+        assert opened.task is old_task and opened.current_doc is doc
+        assert opened.recent_manager.paths == recent
+        assert not persistence.progress_path_for_folder(tmp_path).exists()
+        opened.open_folder(tmp_path)
+        assert retry.isRunning() and not opened.action_open_folder.isEnabled()
+        retry.succeeded.emit(TaskLoadResult(kind="cancelled"))
+        retry.finish()
+        assert opened.action_open_folder.isEnabled()
+
+
+@pytest.mark.parametrize("invalid", ["object", "wrong_path", "neighbor", "unscanned", "rebind"])
+def test_invalid_candidate_documents_cannot_replace_or_save_current_task(opened, tmp_path, invalid):
+    old_task, old_doc = opened.task, opened.current_doc
+    key = old_task.current_file, old_task.current_layer
+    assert opened.save_task()
+    old_progress = opened.progress_file_path()
+    before = old_progress.read_bytes()
+    recent = list(opened.recent_manager.paths)
+    folder = tmp_path / "candidate"
+    folder.mkdir()
+    first, second = folder / "001.psd", folder / "002.psd"
+    PSDImage.frompil(Image.new("RGB", (4, 4))).save(first)
+    shutil.copy2(first, second)
+    next_task, _ = persistence.create_task_folder(folder, [first, second])
+    docs = {path.name: PSDDocument(path) for path in (first, second)}
+    ids = {name: [] for name in docs}
+    if invalid == "object":
+        docs[first.name] = object()
+    elif invalid == "wrong_path":
+        docs[first.name] = old_doc  # 同名、不同目录
+    elif invalid == "neighbor":
+        docs[second.name] = docs[first.name]
+    elif invalid == "unscanned":
+        del ids[second.name]
+
+    def confirm(box):
+        docs[second.name].path = first
+        return QMessageBox.StandardButton.Yes
+
+    worker = ControlledWorker()
+    opened.issue_panel.pass_btn.click()  # 仍在防抖期内，拒收候选不能触发切换保存。
+    with (
+        patch.object(task_loader, "TaskLoadWorker", return_value=worker),
+        patch.object(QMessageBox, "exec", confirm),
+        patch.object(QMessageBox, "critical") as error,
+        patch.object(QMessageBox, "warning"),
+    ):
+        opened.open_folder(folder)
+        worker.succeeded.emit(TaskLoadResult(
+            "ok", next_task, folder, ids, ids, docs, rebind=invalid == "rebind",
+        ))
+        worker.finish()
+        error.assert_called_once()
+        assert error.call_args.args[1] == "打开失败"
+    assert opened.task is old_task and opened.viewer.document is opened.current_doc is old_doc
+    assert old_task.status_of(*key) == PASSED
+    assert opened.progress_file_path() == old_progress and old_progress.read_bytes() == before
+    assert opened.recent_manager.paths == recent
+    assert not persistence.progress_path_for_folder(folder).exists()
+    assert opened.action_open_folder.isEnabled() and opened.save_task()
+    assert persistence.load_task(old_progress).status_of(*key) == PASSED
 
 
 def test_report_uses_one_off_options_if_settings_cannot_be_written(opened, tmp_path):
@@ -216,12 +642,44 @@ def test_progress_change_during_settings_warning_is_saved_before_exit(opened):
     assert persistence.load_task(progress).status_of(rel, layer) == PASSED
 
 
+@pytest.mark.parametrize("fail_retry", [False, True])
+def test_settings_commit_rechecks_progress_and_preserves_failed_retry(reviewed, fail_retry):
+    """保存设置时若发生同步编辑，即使设置写入成功，也要重存进度并核对结果。"""
+    task, path = reviewed.task, reviewed.progress_file_path()
+    save_settings = reviewed.settings_manager.save
+    persist = persistence.save_task
+
+    def save():
+        saved = save_settings()
+        reviewed.issue_panel.reset_btn.click()
+        return saved
+
+    def write(current, destination):
+        if fail_retry and current.status_of("001.psd", "1") == UNREVIEWED:
+            raise OSError("补存失败")
+        persist(current, destination)
+
+    with (
+        patch.object(reviewed.settings_manager, "save", save),
+        patch.object(persistence, "save_task", write),
+        patch.object(QMessageBox, "warning") as warning,
+    ):
+        assert reviewed.close() != fail_retry
+        assert warning.call_count == int(fail_retry)
+    assert task.status_of("001.psd", "1") == UNREVIEWED
+    if fail_retry:
+        assert reviewed.task is task and reviewed.isVisible()
+        assert persistence.load_task(path).status_of("001.psd", "1") == FAILED
+        assert reviewed.close()
+    assert persistence.load_task(path).status_of("001.psd", "1") == UNREVIEWED
+
+
 @pytest.mark.parametrize("worker_type", ["ReportWorker", "NumberingWorker", "TaskLoadWorker"])
 def test_task_close_timeout_keeps_document_until_retry(opened, worker_type, tmp_path):
     window = opened
     task, doc = window.task, window.viewer.document
     worker = ControlledWorker()
-    module = mw if worker_type == "TaskLoadWorker" else report_jobs
+    module = task_loader if worker_type == "TaskLoadWorker" else report_jobs
     with patch.object(module, worker_type, return_value=worker) as make:
         if worker_type == "ReportWorker":
             window.generate_report_dialog()
@@ -262,12 +720,12 @@ def test_close_discards_numbering_result_until_thread_has_stopped(opened, action
     assert window.save_task()
     progress = window.progress_file_path()
     before = progress.read_bytes()
-    plan = plan_numbering(task, {rel: [layer]})
+    plan = plan_numbering(task, {rel: [item.id for item in window.current_doc.layers]})
     assert plan.reset
     worker = ControlledWorker()
     with patch.object(report_jobs, "NumberingWorker", return_value=worker):
         window.check_issue_numbers()
-    with patch.object(QMessageBox, "information") as info, patch.object(QMessageBox, "warning"):
+    with patch.object(QMessageBox, "information") as info, patch.object(QMessageBox, "warning") as warning:
         worker.succeeded.emit(NumberingResult(kind="ok", plan=plan))
         if action == "close":
             assert not window.close()
@@ -277,6 +735,7 @@ def test_close_discards_numbering_result_until_thread_has_stopped(opened, action
         worker.finish()
         app.processEvents()
         info.assert_not_called()
+        assert warning.call_count == int(action == "close")
     assert window.action_renumber.isEnabled()
     assert task.status_of(rel, layer) == FAILED
     if action == "cancel":
@@ -307,6 +766,80 @@ def test_numbering_preserves_pending_autosave(opened, action):
     assert persistence.load_task(progress).status_of(rel, layer) == FAILED
 
 
+@pytest.mark.parametrize("change", ["add", "edit", "delete", "reset", "foreign", "layers"])
+def test_numbering_conflict_before_finished_preserves_edits_and_disk(reviewed, change):
+    task, path = reviewed.task, reviewed.progress_file_path()
+    if change in ("edit", "delete"):
+        issue = task.add_issue("001.psd", "1", "对白", "漏字", "旧批注", (0, 0, 1, 1))
+        issue.issue_no = 7
+    assert reviewed.save_task()
+    disk = path.read_bytes()
+    worker = ControlledWorker()
+    with patch.object(report_jobs, "NumberingWorker", return_value=worker):
+        reviewed.check_issue_numbers()
+    source = TaskState.from_dict(task.to_dict()) if change == "foreign" else task
+    plan = plan_numbering(source, {"001.psd": ["1", "2"] if change == "layers" else ["1"]})
+    worker.succeeded.emit(NumberingResult("ok", plan))
+    with (
+        patch.object(IssueDialog, "exec", return_value=IssueDialog.DialogCode.Accepted),
+        patch.object(IssueDialog, "result_values", return_value=("居中", "新批注")),
+        patch.object(QMessageBox, "information") as info,
+        patch.object(QMessageBox, "warning") as warning,
+    ):
+        panel = reviewed.issue_panel
+        if change == "add":
+            panel.custom_comment_requested.emit()
+        elif change == "edit":
+            panel.edit_issue_requested.emit(issue.issue_id)
+        elif change == "delete":
+            panel.delete_issue_requested.emit(issue.issue_id)
+        elif change == "reset":
+            panel.reset_btn.click()
+        expected = task.to_dict()
+        worker.finish()
+        assert task.to_dict() == expected and path.read_bytes() == disk
+        info.assert_not_called()
+        warning.assert_called_once()
+        assert "重新检查" in warning.call_args.args[2]
+    assert reviewed.action_renumber.isEnabled() and reviewed.action_report.isEnabled()
+    if change in ("foreign", "layers"):
+        return
+    assert reviewed.save_label.text() == "未保存"
+    _wait_until(lambda: reviewed.save_label.text().startswith("已保存"), timeout=5)
+    saved = persistence.load_task(path)
+    assert saved.issues == task.issues and saved.reviews == task.reviews
+    if change in ("add", "edit"):
+        assert saved.issues[0].comment == "新批注"
+    else:
+        assert not saved.issues
+        assert saved.status_of("001.psd", "1") == (FAILED if change == "delete" else UNREVIEWED)
+
+
+def test_numbering_after_save_and_navigation_preserves_latest_position(opened):
+    task, rel = opened.task, opened.task.current_file
+    old_layer = task.current_layer
+    scan = ControlledWorker()
+    with (
+        patch.object(report_jobs, "NumberingWorker", return_value=scan),
+        patch.object(QMessageBox, "information") as info,
+        patch.object(QMessageBox, "warning") as warning,
+    ):
+        opened.check_issue_numbers()
+        plan = plan_numbering(task, {rel: [layer.id for layer in opened.current_doc.layers]})
+        scan.succeeded.emit(NumberingResult("ok", plan))
+        opened.next_layer()
+        try:
+            _wait_until(lambda: task.current_layer != old_layer)
+            assert opened.save_task()
+        finally:
+            scan.finish()
+        info.assert_called_once()
+        warning.assert_not_called()
+    saved = persistence.load_task(opened.progress_file_path())
+    assert saved.current_layer == task.current_layer
+    assert saved.status_of(rel, old_layer) == UNREVIEWED
+
+
 def test_numbering_write_failure_keeps_pending_save_and_retries_corrected_status(opened):
     """编号完成后立即写进度失败，之前的防抖保存仍需写回已修正的状态。"""
     task = opened.task
@@ -315,7 +848,7 @@ def test_numbering_write_failure_keeps_pending_save_and_retries_corrected_status
     worker = ControlledWorker()
     with patch.object(report_jobs, "NumberingWorker", return_value=worker):
         opened.check_issue_numbers()
-    plan = plan_numbering(task, {rel: [layer]})
+    plan = plan_numbering(task, {rel: [item.id for item in opened.current_doc.layers]})
     with (
         patch.object(persistence, "save_task", side_effect=OSError("磁盘满")),
         patch.object(QMessageBox, "information") as info,
@@ -492,6 +1025,80 @@ def test_new_completion_waits_for_previous_report_exit(window, finishing_report,
         assert len(notes) == 1 and make.call_count == 2
 
 
+@pytest.mark.parametrize("service", [mw.PoprakoFlow, mw.UpdateFlow])
+@pytest.mark.parametrize("edited", [False, True])
+def test_network_close_warning_preserves_valid_confirmed_report(
+    window, finishing_report, tmp_path, service, edited,
+):
+    """网络未能关闭，旧报告在警告框中结束。按当前内容决定是否执行先前确认的导出。"""
+    old, new, make, _, _ = finishing_report
+    manual = ControlledWorker()
+    make.side_effect = [new, manual]
+
+    def choose(dialog):
+        dialog.name_edit.setText("已确认.pdf")
+        return ReportDialog.DialogCode.Accepted
+
+    def finish_in_warning(*args):
+        if edited:
+            window.issue_panel.reset_btn.click()
+        old.succeeded.emit(ReportResult("cancelled"))
+        old.finish()
+
+    with (
+        patch.object(ReportDialog, "exec", choose),
+        patch.object(service, "wait_for_close", return_value=False),
+        patch.object(QMessageBox, "warning", side_effect=finish_in_warning) as warning,
+    ):
+        window.issue_panel.pass_btn.click()
+        assert not window.close()
+        warning.assert_called_once()
+    assert window.isVisible()
+    assert new.running == (not edited)
+    if not edited:
+        assert make.call_args.args[2] == tmp_path / "已确认.pdf"
+        new.succeeded.emit(ReportResult("cancelled"))
+        new.finish()
+    window.settings.report_name = "手动.pdf"
+    window.settings.report_show_options = False
+    window.generate_report_dialog()
+    assert make.call_args.args[2] == tmp_path / "手动.pdf"
+    current = new if edited else manual
+    current.succeeded.emit(ReportResult("cancelled"))
+    current.finish()
+    assert window.action_report.isEnabled() and make.call_count == (2 if edited else 3)
+
+
+@pytest.mark.parametrize("kind", ["load", "numbering"])
+def test_network_close_warning_keeps_other_task_results(reviewed, tmp_path, kind):
+    worker = ControlledWorker()
+    task = reviewed.task
+    if kind == "load":
+        with patch.object(task_loader, "TaskLoadWorker", return_value=worker):
+            reviewed.open_folder(tmp_path)
+        result = TaskLoadResult("no_files")
+    else:
+        with patch.object(report_jobs, "NumberingWorker", return_value=worker):
+            reviewed.check_issue_numbers()
+        result = NumberingResult("ok", plan_numbering(task, {"001.psd": ["1"]}))
+
+    def finish_in_warning(*args):
+        worker.succeeded.emit(result)
+        worker.finish()
+
+    with (
+        patch.object(mw.UpdateFlow, "wait_for_close", return_value=False),
+        patch.object(QMessageBox, "warning", side_effect=finish_in_warning),
+        patch.object(QMessageBox, "information") as info,
+    ):
+        assert not reviewed.close()
+        assert not worker.cancelled and reviewed.task is task
+        info.assert_called_once()
+    if kind == "numbering":
+        assert persistence.load_task(reviewed.progress_file_path()).status_of("001.psd", "1") == UNREVIEWED
+    assert reviewed.action_open_folder.isEnabled() and reviewed.action_renumber.isEnabled()
+
+
 def test_multiple_rejudgments_export_only_the_latest_confirmation(window, finishing_report, tmp_path):
     old, new, make, info, _ = finishing_report
     with patch.object(ReportDialog, "exec", return_value=ReportDialog.DialogCode.Accepted) as options:
@@ -608,6 +1215,33 @@ def test_confirmed_report_waits_for_numbering_result(window, finishing_report, o
             assert window.action_report.isEnabled()
 
 
+def test_newer_report_confirmation_survives_stale_numbering(window, finishing_report):
+    old, new, make, info, error = finishing_report
+    scan = ControlledWorker()
+    with (
+        patch.object(report_jobs, "NumberingWorker", return_value=scan),
+        patch.object(ReportDialog, "exec", return_value=ReportDialog.DialogCode.Accepted) as options,
+        patch.object(QMessageBox, "warning") as warning,
+    ):
+        window.check_issue_numbers()
+        plan = plan_numbering(window.task, {"001.psd": ["1"]})
+        assert plan.reset
+        scan.succeeded.emit(NumberingResult("ok", plan))
+        window.issue_panel.pass_btn.click()
+        options.assert_called_once()
+        old.succeeded.emit(ReportResult("cancelled"))
+        old.finish()
+        assert not new.running
+        scan.finish()
+        warning.assert_called_once()
+        info.assert_not_called()
+        error.assert_not_called()
+        assert new.running and make.call_count == 2
+        assert make.call_args.args[0].status_of("001.psd", "1") == PASSED
+        new.succeeded.emit(ReportResult("cancelled"))
+        new.finish()
+
+
 def test_numbering_finishing_first_still_waits_for_pdf_exit(window, finishing_report):
     old, new, make, _, _ = finishing_report
     scan = ControlledWorker()
@@ -720,14 +1354,20 @@ def test_load_result_during_save_error_cannot_replace_unsaved_task(opened, tmp_p
     path = folder / "002.psd"
     shutil.copy2(tmp_path / "001.psd", path)
     next_task, _ = persistence.create_task_folder(folder, [path])
+    candidate = PSDDocument(path)
     worker = ControlledWorker()
     opened.issue_panel.pass_btn.click()
     assert task.status_of(rel, layer) == PASSED
-    with patch.object(mw, "TaskLoadWorker", return_value=worker):
+    with patch.object(task_loader, "TaskLoadWorker", return_value=worker):
         opened.open_folder(folder)
 
     def deliver():
-        worker.succeeded.emit(TaskLoadResult(kind="ok", task=next_task, base_dir=folder))
+        worker.succeeded.emit(TaskLoadResult(
+            kind="ok", task=next_task, base_dir=folder,
+            layer_ids_by_file={path.name: [layer.id for layer in candidate.layers]},
+            layer_names_by_file={path.name: [layer.name for layer in candidate.layers]},
+            docs={path.name: candidate},
+        ))
         worker.finish()
 
     def show_warning(*args):

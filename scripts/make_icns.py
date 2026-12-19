@@ -36,14 +36,8 @@ from __future__ import annotations
 import io
 import struct
 import sys
+from contextlib import suppress
 from pathlib import Path
-
-# Windows 控制台默认 cp1252，打印中文会 UnicodeEncodeError → 强制 UTF-8
-for _stream in (sys.stdout, sys.stderr):
-    try:
-        _stream.reconfigure(encoding="utf-8", errors="replace")
-    except Exception:
-        pass
 
 from PIL import Image, ImageChops, ImageDraw
 
@@ -138,4 +132,10 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    # 兼容无法直接输出中文的控制台。重定向的流可能不支持更改编码。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with suppress(OSError, ValueError):
+                reconfigure(encoding="utf-8", errors="replace")
     sys.exit(main())

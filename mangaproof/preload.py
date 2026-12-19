@@ -9,14 +9,13 @@ import logging
 import threading
 from collections import deque
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from mangaproof.position_modes import POSITION_FAST
 from mangaproof.psd.document import PSDDocument
 from mangaproof.psd.image_cache import LayerImageCache
 from mangaproof.psd.layer_model import LayerInfo
-from mangaproof.psd.loader import PSDReadError
 from mangaproof.review.session import Position, TaskSession
 from mangaproof.review.state import TaskState
 
@@ -58,7 +57,7 @@ class PreloadJob:
     """每次提交产生独立请求。后台原样交还，重试同一文件、图层也有不同身份。"""
 
     file: str
-    kind: Literal["open", "merged", "extra"]
+    kind: Literal["open", "layer", "merged", "extra"]
     document: PSDDocument
     layer_id: str = ""
 
@@ -76,10 +75,9 @@ class PreloadJob:
                 self._warm(info)
 
     def _warm(self, info: LayerInfo) -> None:
-        if info.bounds_loader is not None:
-            info.visual_bounds()
-        elif (image := self.document.layer_image(info.id)) is not None:
-            info.visual_bounds(image=image)
+        info.warm_bounds(
+            lambda: self.document.layer_image(info.id), retry=self.kind in ("open", "layer"),
+        )
 
 
 @dataclass(frozen=True)
@@ -88,6 +86,7 @@ class OpenRequest:
     target: Position
     document: PSDDocument
     job: PreloadJob | None  # 已就绪时同步提交
+    wait_for: PreloadJob | None = None  # 可复用的邻页首帧，和前台请求各有独立身份
 
 
 @dataclass(frozen=True)
@@ -106,7 +105,16 @@ class PreloadQueue:
         self._stopped = False
 
     def set_open(self, job: PreloadJob | None) -> None:
+        """共享的邻页作业还在排队时提到队首，已被取走时只等待它的回执。"""
         with self._condition:
+            if self._open is not None and self._open.kind == "merged":
+                # 取消或替换前台请求不应丢掉原来的邻页预热。
+                self._background.appendleft(self._open)
+            if job is not None and job.kind == "merged":
+                if job in self._background:
+                    self._background.remove(job)
+                else:
+                    job = None
             self._open = job
             self._condition.notify()
 
@@ -169,6 +177,8 @@ class PreloadCoordinator:
         self._keep: set[str] = set()
         self._pending: OpenRequest | None = None
         self._jobs: set[PreloadJob] = set()
+        # 解码像素在转换显示图之前就可用。只记尚未确认显示成功的页，不持有图像。
+        self._needs_display: set[str] = set()
         self._pinned: tuple[str, str] | None = None
         self._busy: set[str] = set()
         self._retries = 0
@@ -197,6 +207,7 @@ class PreloadCoordinator:
         self._docs.clear()
         self._keep.clear()
         self._jobs.clear()
+        self._needs_display.clear()
         self._busy.clear()
         self._retries = 0
 
@@ -210,7 +221,9 @@ class PreloadCoordinator:
 
     @property
     def retained(self) -> frozenset[str]:
-        """显示图保留范围。窗口外即使仍在解码，也不再保留其显示图。"""
+        """窗口外只保留正在打开的目标，包含复用在途首帧后仍需预热图层的页面。"""
+        if self._pending is not None:
+            return frozenset(self._keep | {self._pending.target.file})
         return frozenset(self._keep)
 
     @property
@@ -221,6 +234,16 @@ class PreloadCoordinator:
         pending = {(job.kind, job.file) for job in self._jobs if job.file in self._keep}
         merged = sum(kind == "merged" for kind, _ in pending)
         return PreloadProgress(merged, len(pending) - merged)
+
+    @property
+    def opening(self) -> bool:
+        """前台队列已用于翻页或切层，临时定位不得抢占它。"""
+        return self._pending is not None
+
+    def awaiting(self, job: PreloadJob) -> bool:
+        """当前前台请求可能在等待自己的作业，或与邻页预加载共用的首帧。"""
+        request = self._pending
+        return request is not None and (request.wait_for or request.job) is job
 
     @property
     def opening_file(self) -> bool:
@@ -249,7 +272,8 @@ class PreloadCoordinator:
         try:
             doc = PSDDocument(base / rel, layer_cache=self._cache)
             layers = doc.layers
-        except (PSDReadError, OSError):
+        except Exception:
+            # 仅隔离第三方文档打开和惰性图层树解析。前台重建失败保留原位置和索引。
             log.exception("无法读取该 PSD 文件：%s", rel)
             return None
         self._session.register_layers(
@@ -267,8 +291,12 @@ class PreloadCoordinator:
             return None
         layer_id = "" if mode == POSITION_FAST else target.layer_id
         info = doc.layer_by_id(layer_id) if layer_id else None
-        ready = doc.has_merged() and layer_ready(info, mode)
-        job = None if ready else PreloadJob(rel, "open", doc, layer_id)
+        job = None
+        if not doc.has_merged() or rel in self._needs_display:
+            self._needs_display.add(rel)
+            job = PreloadJob(rel, "open", doc, layer_id)
+        elif not layer_ready(info, mode):
+            job = PreloadJob(rel, "layer", doc, layer_id)
         return self._open(OpenRequest("file", target, doc, job))
 
     def request_layer(self, index: int, mode: str) -> OpenRequest | None:
@@ -278,7 +306,7 @@ class PreloadCoordinator:
             return None
         job = None
         if not layer_ready(doc.layers[index], mode):
-            job = PreloadJob(target.file, "open", doc, target.layer_id)
+            job = PreloadJob(target.file, "layer", doc, target.layer_id)
         return self._open(OpenRequest("layer", target, doc, job))
 
     def replan_open_file(self, mode: str) -> OpenRequest | None:
@@ -289,10 +317,18 @@ class PreloadCoordinator:
         layer_id = "" if mode == POSITION_FAST else request.target.layer_id
         if request.job.layer_id == layer_id:
             return None
-        job = PreloadJob(request.target.file, "open", request.document, layer_id)
+        job = PreloadJob(request.target.file, request.job.kind, request.document, layer_id)
         return self._open(OpenRequest("file", request.target, request.document, job))
 
     def _open(self, request: OpenRequest) -> OpenRequest:
+        if request.job is not None and request.job.kind == "open":
+            shared = next((
+                job for job in self._jobs
+                if job.kind == "merged" and job.document is request.document
+                and job.file == request.target.file
+            ), None)
+            if shared is not None:
+                request = replace(request, wait_for=shared)
         self._pending = request if request.job is not None else None
         return request
 
@@ -300,10 +336,39 @@ class PreloadCoordinator:
         request, self._pending = self._pending, None
         return request
 
-    def finish_open(self, job: PreloadJob) -> OpenRequest | None:
-        if self._pending is None or self._pending.job is not job:
+    def finish_open(self, job: PreloadJob, *, ok: bool = True) -> OpenRequest | None:
+        if (
+            self._pending is None or self._pending.job is not job
+            or self._pending.wait_for is not None
+        ):
             return None
+        if job.kind == "open":
+            if ok:
+                self._needs_display.discard(job.file)
+            else:
+                self._needs_display.add(job.file)
         return self.cancel()
+
+    def finish_shared_open(
+        self, job: PreloadJob, queue: PreloadQueue, *, ok: bool,
+    ) -> OpenRequest | None:
+        """邻页首帧已完成。只给仍在等待它的请求补做定位，失败由用户决定是否重试。"""
+        request = self._pending
+        if request is None or request.job is None or request.wait_for is not job:
+            return None
+        layer_id = request.job.layer_id
+        if ok and layer_id:
+            info = request.document.layer_by_id(layer_id)
+            if info is not None and not info.has_visual_bounds():
+                warm = PreloadJob(job.file, "layer", request.document, layer_id)
+                self._pending = replace(request, job=warm, wait_for=None)
+                queue.set_open(warm)
+                return None
+        return self.cancel()
+
+    def display_failed(self, rel: str) -> None:
+        """已有像素的页面再次展示时转换失败，下次选择交给后台重试。"""
+        self._needs_display.add(rel)
 
     def schedule(self, mode: str, queue: PreloadQueue) -> None:
         """提交位置后先铺合成图，再按相同顺序补背景和图层。"""
@@ -312,11 +377,13 @@ class PreloadCoordinator:
             return
         window = page_window(task, self._offsets)
         merged, extra = [], []
-        for rel in window:
+        # 历史任务可能有多个条目映射到同一页，只为同一文档排一次作业。
+        for rel in dict.fromkeys(window):
             doc = self._document(rel)
             if doc is None:
                 continue
             if not doc.has_merged():
+                self._needs_display.add(rel)
                 merged.append(PreloadJob(rel, "merged", doc))
             warm = _extra_work(doc, mode)
             if warm is not None:
@@ -328,12 +395,14 @@ class PreloadCoordinator:
         # 图层任务和在途背景可以并存。驱逐后即使同名页重开，也不再接收旧结果。
         self._jobs = {job for job in active if self._docs.get(job.file) is job.document}
 
-    def finish_preload(self, job: PreloadJob) -> bool:
+    def finish_preload(self, job: PreloadJob, *, ok: bool = True) -> bool:
         if job not in self._jobs:
             return False
         self._jobs.remove(job)
-        if job.file not in self._keep or self._docs.get(job.file) is not job.document:
+        if job.file not in self.retained or self._docs.get(job.file) is not job.document:
             return False
+        if job.kind == "merged" and ok:
+            self._needs_display.discard(job.file)
         if job.kind == "extra" and job.document is self.current:
             self._pin_background()
         return True
@@ -364,6 +433,7 @@ class PreloadCoordinator:
                 continue
             if self._docs[rel].try_evict():
                 del self._docs[rel]
+                self._needs_display.discard(rel)
             else:
                 self._busy.add(rel)
 

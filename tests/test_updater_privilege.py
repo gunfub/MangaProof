@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import os
-import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -282,11 +282,19 @@ def test_current_platform_is_known():
     assert privilege.current_platform() in ("windows", "linux", "macos")
 
 
-def test_default_runner_signature_is_subprocess_compatible():
-    """默认 runner 必须能把 argv/env 交给 subprocess（不真的执行提权命令）。"""
-    result = privilege._default_runner(["/bin/sh", "-c", "exit 7"], env=dict(os.environ))
-    assert isinstance(result, subprocess.CompletedProcess)
-    assert result.returncode == 7
+def test_run_direct_passes_arguments_and_environment_to_child():
+    """普通启动用本项目的解释器，跨平台验证子进程实际所见的参数和环境。"""
+    script = (
+        "import os, sys\n"
+        "assert sys.argv[1] == 'two words'\n"
+        "assert os.environ['MANGAPROOF_TEST'] == 'child'\n"
+        "assert '_PYI_ARCHIVE_FILE' not in os.environ\n"
+        "assert os.environ['PYINSTALLER_RESET_ENVIRONMENT'] == '1'\n"
+        "sys.exit(7)"
+    )
+    env = dict(os.environ, MANGAPROOF_TEST="child", _PYI_ARCHIVE_FILE="test")
+    with pytest.raises(privilege.PrivilegeError, match="退出码 7"):
+        privilege.run_direct([sys.executable, "-I", "-S", "-c", script, "two words"], env=env)
 
 
 # --------------------------------------------------------------------------- #

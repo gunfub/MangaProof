@@ -151,7 +151,7 @@ def test_make_reporter_cli_returns_console_backed_reporter():
 
 
 def test_run_with_ui_degrades_to_console_when_tkinter_missing(monkeypatch):
-    monkeypatch.setattr(ui, "tkinter_unavailable_reason", lambda: "测试：没有 tkinter")
+    monkeypatch.setitem(sys.modules, "tkinter", None)
 
     def work(reporter):
         reporter.phase("INIT")
@@ -171,7 +171,7 @@ def test_run_with_ui_cli_mode_returns_exit_code():
 
 
 def test_run_with_ui_finishes_when_work_forgets(monkeypatch):
-    monkeypatch.setattr(ui, "tkinter_unavailable_reason", lambda: "no tk")
+    monkeypatch.setitem(sys.modules, "tkinter", None)
     reporter_holder: list = []
 
     def work(reporter):
@@ -183,7 +183,7 @@ def test_run_with_ui_finishes_when_work_forgets(monkeypatch):
 
 
 def test_run_with_ui_handles_work_exception(monkeypatch):
-    monkeypatch.setattr(ui, "tkinter_unavailable_reason", lambda: "no tk")
+    monkeypatch.setitem(sys.modules, "tkinter", None)
 
     def work(reporter):
         raise RuntimeError("内核炸了")
@@ -219,7 +219,7 @@ def test_tkinter_availability_is_consistent():
 
 
 def test_missing_tkinter_reason_is_recorded(tmp_path):
-    """独立进程模拟 Python 未安装 tkinter，防止已有的可用性缓存影响降级测试。"""
+    """独立进程模拟 Python 未安装 tkinter，验证入口仍能执行工作并给出退出码。"""
     script = """
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -247,147 +247,91 @@ def test_launch_notice_text_keeps_the_fixed_wording():
     assert text.endswith("缺少启动参数：--package"), "诊断行追加在末尾"
 
 
-def test_show_launch_notice_uses_the_dark_window(monkeypatch):
-    """首选是深色提示窗（与安装器主窗口同一套视觉，§11.2），不是系统弹窗。"""
-    calls: list[str] = []
-    monkeypatch.setattr(ui, "tkinter_unavailable_reason", lambda: None)
-    monkeypatch.setattr(ui, "_show_dark_notice", lambda detail="": calls.append(detail))
-    monkeypatch.setattr(ui, "_show_native_message", pytest.fail)  # 不许走兜底
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_show_launch_notice_falls_back_to_the_native_dialog(fake_tk, unsupported, capsys):
+    """深色窗口创建失败时先销毁它，再用独立的隐藏窗口承载原生警告。"""
+    fake_tk.fail_dark = True
+    fake_tk.topmost_error = fake_tk.TclError if unsupported else None
+    detail = "缺少启动参数：--token"
+    assert ui.show_launch_notice(detail) is True
 
-    assert ui.show_launch_notice("缺少启动参数：--token") is True
-    assert calls == ["缺少启动参数：--token"]
-
-
-def test_show_launch_notice_falls_back_to_the_native_dialog(monkeypatch):
-    """深色窗建不起来（Tk 主题异常等）→ 退回系统提示框，仍然要提示到人。"""
-    def boom(detail: str = "") -> None:
-        raise RuntimeError("tcl error")
-
-    calls: list[tuple[str, str]] = []
-    monkeypatch.setattr(ui, "tkinter_unavailable_reason", lambda: None)
-    monkeypatch.setattr(ui, "_show_dark_notice", boom)
-    monkeypatch.setattr(ui, "_show_native_message",
-                        lambda title, text: calls.append((title, text)))
-
-    assert ui.show_launch_notice("缺少启动参数：--token") is True
-    assert calls and calls[0][0] == ui.LAUNCH_NOTICE_TITLE
-    assert "只能由 MangaProof 主程序的「更新」功能自动调用" in calls[0][1]
-    assert "缺少启动参数：--token" in calls[0][1]
+    dark, native = fake_tk.roots
+    assert fake_tk.events == ["title", "destroy", "withdraw", "warning", "destroy"]
+    assert dark.destroyed and native.destroyed
+    assert native.attributes_calls == [("-topmost", True)]
+    assert fake_tk.warnings == [(ui.LAUNCH_NOTICE_TITLE, ui.launch_notice_text(detail), native)]
+    assert "只能由 MangaProof 主程序的「更新」功能自动调用" in fake_tk.warnings[0][1]
+    assert detail in fake_tk.warnings[0][1]
+    assert not capsys.readouterr().err
 
 
-def test_show_launch_notice_degrades_without_a_graphical_session(monkeypatch, capsys):
-    monkeypatch.setattr(ui, "tkinter_unavailable_reason", lambda: "没有图形会话")
-    monkeypatch.setattr(ui, "_show_dark_notice", pytest.fail)    # 不许尝试开窗
-    monkeypatch.setattr(ui, "_show_native_message", pytest.fail)
+def test_show_launch_notice_degrades_without_a_graphical_session(fake_tk, monkeypatch, capsys):
+    assert ui.tkinter_available()
+    monkeypatch.delenv("DISPLAY")
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    if sys.platform in {"win32", "darwin"}:
+        # 这两个平台不依赖 X11 或 Wayland，改为模拟 Tk 不可用。
+        monkeypatch.setitem(sys.modules, "tkinter", None)
 
     assert ui.show_launch_notice() is False
+    assert not fake_tk.roots
     err = capsys.readouterr().err
     assert ui.LAUNCH_NOTICE_TITLE in err
     assert "只能由 MangaProof 主程序" in err
 
 
-def test_show_launch_notice_survives_a_failing_dialog(monkeypatch, capsys):
-    """两级窗口都炸了也不能把异常抛给调用方（宁可少一句提示，不能崩）。"""
-    def boom(*_args, **_kwargs) -> None:
-        raise RuntimeError("no window manager")
-
-    monkeypatch.setattr(ui, "tkinter_unavailable_reason", lambda: None)
-    monkeypatch.setattr(ui, "_show_dark_notice", boom)
-    monkeypatch.setattr(ui, "_show_native_message", boom)
-
+def test_show_launch_notice_survives_a_failing_dialog(fake_tk, capsys):
+    """两种窗口均失败时仍清理各自的窗口并在命令行输出诊断。"""
+    fake_tk.fail_dark = fake_tk.fail_native = True
     assert ui.show_launch_notice("细节") is False
-    assert "细节" in capsys.readouterr().err
+    assert fake_tk.events == ["title", "destroy", "withdraw", "warning", "destroy"]
+    assert len(fake_tk.roots) == 2 and all(root.destroyed for root in fake_tk.roots)
+    assert ui.launch_notice_text("细节") in capsys.readouterr().err
 
 
-def test_show_launch_notice_respects_cli(monkeypatch, capsys):
-    """``--cli`` = 显式不要 GUI：只写命令行，绝不弹窗。"""
-    monkeypatch.setattr(ui, "_show_dark_notice", pytest.fail)
-    monkeypatch.setattr(ui, "_show_native_message", pytest.fail)
+def test_display_disappears_before_window_creation(fake_tk, capsys):
+    """图形会话探测成功后，Tk 仍可能连不上显示器。"""
+    def unavailable():
+        raise fake_tk.TclError("无法连接显示器")
 
+    fake_tk.Tk = unavailable
+    assert ui.show_launch_notice("缺少参数") is False
+    assert ui.launch_notice_text("缺少参数") in capsys.readouterr().err
+    assert ui.run_with_ui(lambda reporter: 42) == 42
+    assert "退出码 42" in capsys.readouterr().out
+
+
+def test_show_launch_notice_respects_cli(fake_tk, capsys):
     assert ui.show_launch_notice("细节", gui=False) is False
-    assert "细节" in capsys.readouterr().err
+    assert not fake_tk.roots
+    assert ui.launch_notice_text("细节") in capsys.readouterr().err
 
 
 def test_show_launch_notice_tolerates_missing_stderr(monkeypatch):
-    """windowed onefile 下 stderr 可能是 None —— 降级路径也不得抛异常。"""
-    monkeypatch.setattr(ui, "tkinter_unavailable_reason", lambda: "没有图形会话")
-    monkeypatch.setattr(ui.sys, "stderr", None)
-
+    """windowed onefile 下 stderr 可能是 None，降级路径也不得抛异常。"""
+    monkeypatch.setitem(sys.modules, "tkinter", None)
+    monkeypatch.setattr(sys, "stderr", None)
     assert ui.show_launch_notice("细节") is False
 
 
-def test_native_message_creates_and_destroys_its_root(monkeypatch):
-    """必须用一次性 root 承载提示框，并在关闭后销毁（不留空白窗口）。"""
-    created: dict[str, object] = {}
-    shown: list[tuple[str, str, object]] = []
-
-    class FakeRoot:
-        def __init__(self) -> None:
-            self.destroyed = False
-            self.attributes_calls: list[tuple] = []
-            created["root"] = self
-
-        def withdraw(self) -> None:
-            created["withdrawn"] = True
-
-        def attributes(self, *args) -> None:
-            self.attributes_calls.append(args)
-
-        def destroy(self) -> None:
-            self.destroyed = True
-
-    fake_tk = types.ModuleType("tkinter")
-    fake_tk.Tk = FakeRoot
-    fake_mb = types.ModuleType("tkinter.messagebox")
-    fake_mb.showwarning = lambda title, text, parent=None: shown.append((title, text, parent))
-    fake_tk.messagebox = fake_mb                      # `from tkinter import messagebox`
-    monkeypatch.setitem(sys.modules, "tkinter", fake_tk)
-    monkeypatch.setitem(sys.modules, "tkinter.messagebox", fake_mb)
-
-    ui._show_native_message("标题", "正文")
-
-    root = created["root"]
-    assert created.get("withdrawn") is True, "装饰性的空白主窗口必须先隐藏"
-    assert shown and shown[0][0] == "标题" and shown[0][1] == "正文"
-    assert shown[0][2] is root, "提示框必须挂在我们的 root 上（模态）"
-    assert root.destroyed is True, "提示框关掉后必须销毁 root"
+@pytest.mark.parametrize(("families", "expected"), [
+    (("Microsoft YaHei UI", "MiSans"), "MiSans"),
+    (("Microsoft YaHei UI", "MiSans Medium"), "MiSans Medium"),
+    (("Microsoft YaHei", "Microsoft YaHei UI"), "Microsoft YaHei UI"),
+    (("PingFang SC", "Noto Sans CJK SC"), "Noto Sans CJK SC"),
+    ((), None),
+])
+def test_pick_font_family_prefers_misans_then_system_chain(fake_tk, families, expected):
+    fake_tk.font.families = lambda root: families
+    assert ui.pick_font_family(fake_tk.Tk()) == expected
 
 
-def test_pick_font_family_prefers_the_builtin_font(monkeypatch):
-    """调研报告 §11.2：内置 MiSans 优先（随包 + 进程内注册）。"""
-    monkeypatch.setattr(ui.fonts, "pick_family", lambda root: "MiSans")
-
-    assert ui.pick_font_family(object()) == "MiSans"
-
-
-def _fake_tkinter_font(monkeypatch, families) -> None:
-    """把 ``tkinter.font`` 换成替身（单测不要求本机有 tkinter、也不开窗口）。"""
-    module = types.ModuleType("tkinter.font")
-    module.families = families
-    tkinter = types.ModuleType("tkinter")
-    tkinter.font = module
-    monkeypatch.setitem(sys.modules, "tkinter", tkinter)
-    monkeypatch.setitem(sys.modules, "tkinter.font", module)
-
-
-def test_pick_font_family_falls_back_to_the_system_chain(monkeypatch):
-    """内置拿不到时，仍按§11.2 的系统链挑（不能因为加了内置就把回退弄丢）。"""
-    monkeypatch.setattr(ui.fonts, "pick_family", lambda root: None)
-    _fake_tkinter_font(monkeypatch, lambda root=None: ("Microsoft YaHei UI",))
-
-    assert ui.pick_font_family(object()) == "Microsoft YaHei UI"
-
-
-def test_pick_font_family_survives_a_failing_system_lookup(monkeypatch):
-    """系统字体也读不到（无图形会话）→ None（用 Tk 默认字体），不得抛异常。"""
-    monkeypatch.setattr(ui.fonts, "pick_family", lambda root: None)
-
-    def boom(root=None):
+def test_pick_font_family_survives_a_failing_system_lookup(fake_tk):
+    def boom(root):
         raise RuntimeError("no display")
 
-    _fake_tkinter_font(monkeypatch, boom)
-
-    assert ui.pick_font_family(object()) is None
+    fake_tk.font.families = boom
+    assert ui.pick_font_family(fake_tk.Tk()) is None
 
 
 class _FakeWidget:
@@ -397,12 +341,14 @@ class _FakeWidget:
     一律 no-op（下面集中列出），需要断言的方法才记录状态。
     """
 
-    def __init__(self, master=None, **kwargs) -> None:
+    def __init__(self, master=None, *, tk=None, **kwargs) -> None:
         self.master = master
         self.kwargs = dict(kwargs)
         self.pack_kwargs: dict = {}
         self.destroyed = False
-        WIDGETS.append(self)
+        self.tk = tk if master is None else master.tk
+        self.tk.widgets.append(self)
+        self.attributes_calls = []
 
     def pack(self, **kwargs) -> None:
         self.pack_kwargs = kwargs
@@ -421,6 +367,12 @@ class _FakeWidget:
 
     def title(self, text) -> None:
         self.title_text = text
+        self.tk.events.append("title")
+        if self.tk.fail_dark:
+            raise self.tk.TclError("无法创建深色窗口")
+
+    def withdraw(self) -> None:
+        self.tk.events.append("withdraw")
 
     # -- 与断言无关的 Tk API：no-op -------------------------------------- #
     def resizable(self, *_args) -> None: ...
@@ -441,7 +393,10 @@ class _FakeWidget:
         return "1.0"
 
     def attributes(self, *args) -> None:
-        self.attributes_calls = getattr(self, "attributes_calls", []) + [args]
+        self.attributes_calls.append(args)
+        if self.tk.topmost_error:
+            raise self.tk.topmost_error("不支持置顶")
+
     def geometry(self, spec) -> None:
         self.geometry_spec = spec
 
@@ -457,15 +412,17 @@ class _FakeWidget:
     def winfo_screenheight(self) -> int:
         return 1080
 
-    def mainloop(self) -> None:      # 立刻返回：单测不许真进事件循环
-        MAINLOOP.append(True)
+    def mainloop(self) -> None:
+        self.tk.events.append("mainloop")
+        button = next(w for w in self.tk.widgets if w.kwargs.get("text") == ui.LAUNCH_NOTICE_BUTTON)
+        button.kwargs["command"]()
+
+    def quit(self) -> None:
+        self.tk.events.append("quit")
 
     def destroy(self) -> None:
+        self.tk.events.append("destroy")
         self.destroyed = True
-
-
-WIDGETS: list[_FakeWidget] = []
-MAINLOOP: list[bool] = []
 
 
 class _FakeStyle:
@@ -474,127 +431,111 @@ class _FakeStyle:
     def configure(self, *_args, **_kwargs) -> None: ...
 
 
-def _install_fake_tk(monkeypatch) -> None:
-    WIDGETS.clear()
-    MAINLOOP.clear()
+@pytest.fixture
+def fake_tk(monkeypatch):
+    """所有窗口走真实 UI 的组装流程，仅替换 Tk 和随包资源的查找。"""
     module = types.ModuleType("tkinter")
     module.TclError = type("TclError", (Exception,), {})
-    module.Tk = _FakeWidget
-    module.Frame = _FakeWidget
-    module.Label = _FakeWidget
-    module.Button = _FakeWidget
-    module.Text = _FakeWidget
-    module.Scrollbar = _FakeWidget
-    monkeypatch.setitem(sys.modules, "tkinter", module)
-    ttk = types.ModuleType("tkinter.ttk")
-    ttk.Style = _FakeStyle
-    ttk.Progressbar = _FakeWidget
-    monkeypatch.setitem(sys.modules, "tkinter.ttk", ttk)
+    module.roots, module.widgets, module.events, module.warnings = [], [], [], []
+    module.fail_dark = module.fail_native = False
+    module.topmost_error = None
+
+    def create_root():
+        root = _FakeWidget(tk=module)
+        module.roots.append(root)
+        return root
+
+    def showwarning(title, text, parent=None):
+        module.events.append("warning")
+        module.warnings.append((title, text, parent))
+        if module.fail_native:
+            raise module.TclError("没有窗口管理器")
+
+    module.Tk = create_root
+    module.Frame = module.Label = module.Button = module.Text = module.Scrollbar = _FakeWidget
+    module.ttk = types.ModuleType("tkinter.ttk")
+    module.ttk.Style = _FakeStyle
+    module.ttk.Progressbar = _FakeWidget
+    module.messagebox = types.ModuleType("tkinter.messagebox")
+    module.messagebox.showwarning = showwarning
+    module.font = types.ModuleType("tkinter.font")
+    module.font.families = lambda root: ("MiSans",)
+    for submodule in (module, module.ttk, module.messagebox, module.font):
+        monkeypatch.setitem(sys.modules, submodule.__name__, submodule)
+    monkeypatch.setenv("DISPLAY", ":fake")
+    monkeypatch.setattr(ui.fonts, "font_candidates", lambda: [])
+    return module
 
 
-def test_dark_notice_builds_a_styled_window(monkeypatch):
-    """深色提示窗：§11.2 的调色板 + 右下角按钮 + 一次性销毁（不许留空白窗口）。"""
-    _install_fake_tk(monkeypatch)
-    monkeypatch.setattr(ui, "pick_font_family", lambda root: "MiSans")
+def test_dark_notice_builds_a_styled_window(fake_tk):
+    """深色提示窗使用安装器主题和右下角按钮，用户确认后只销毁一次。"""
+    assert ui.show_launch_notice("缺少启动参数：--package") is True
 
-    ui._show_dark_notice("缺少启动参数：--package")
-
-    root = WIDGETS[0]
+    root, = fake_tk.roots
+    assert fake_tk.events == ["title", "mainloop", "quit", "destroy"]
+    assert not fake_tk.warnings
     assert root.title_text == ui.LAUNCH_NOTICE_TITLE
     assert root.kwargs["bg"] == ui.COLOR_BG_MAIN, "窗口底色必须是主题主背景"
     assert root.geometry_spec.endswith("+800+") or "+" in root.geometry_spec
 
-    texts = [w.kwargs.get("text") for w in WIDGETS]
+    texts = [w.kwargs.get("text") for w in fake_tk.widgets]
     assert ui.LAUNCH_NOTICE_BODY in texts
     assert ui.LAUNCH_NOTICE_HINT in texts
     assert "缺少启动参数：--package" in texts
 
-    detail = next(w for w in WIDGETS if w.kwargs.get("text") == "缺少启动参数：--package")
+    detail = next(w for w in fake_tk.widgets if w.kwargs.get("text") == "缺少启动参数：--package")
     assert detail.kwargs["fg"] == ui.COLOR_WARN, "诊断行要用警告色"
 
-    button = next(w for w in WIDGETS if w.kwargs.get("text") == ui.LAUNCH_NOTICE_BUTTON)
+    button = next(w for w in fake_tk.widgets if w.kwargs.get("text") == ui.LAUNCH_NOTICE_BUTTON)
     assert button.kwargs["bg"] == ui.COLOR_BG_WIDGET
     assert button.kwargs["activebackground"] == ui.COLOR_BG_SELECTED
     assert button.pack_kwargs.get("side") == "right", "主按钮在右下角（§11.2 版式）"
     assert button.kwargs["font"] == ("MiSans", 10), "用与主窗口同一份字体"
 
-    header = next(w for w in WIDGETS if w.kwargs.get("text") == ui.LAUNCH_NOTICE_TITLE
+    header = next(w for w in fake_tk.widgets if w.kwargs.get("text") == ui.LAUNCH_NOTICE_TITLE
                   and w is not root)
     assert header.kwargs["font"] == ("MiSans", 14, "bold")
 
     assert root.protocols.get("WM_DELETE_WINDOW") is not None
     assert "<Escape>" in getattr(button, "bound", []) or root.bound == ["<Escape>", "<Return>"]
-    assert MAINLOOP == [True], "必须真的进事件循环等用户确认"
     assert root.destroyed is True, "确认后必须销毁窗口"
 
 
-def test_dark_notice_omits_the_diagnostic_line_without_a_detail(monkeypatch):
-    """没有诊断行时不留空标签（版式不许出现多余空隙）。"""
-    _install_fake_tk(monkeypatch)
-    monkeypatch.setattr(ui, "pick_font_family", lambda root: None)
+def test_dark_notice_omits_the_diagnostic_line_without_a_detail(fake_tk):
+    """没有诊断行时不留空标签，找不到字体则沿用 Tk 默认字体。"""
+    fake_tk.font.families = lambda root: ()
+    assert ui.show_launch_notice() is True
+    labels = [w.kwargs for w in fake_tk.widgets if "text" in w.kwargs]
+    assert [label["text"] for label in labels] == [
+        ui.LAUNCH_NOTICE_TITLE, ui.LAUNCH_NOTICE_BODY, ui.LAUNCH_NOTICE_HINT,
+        ui.LAUNCH_NOTICE_BUTTON,
+    ]
+    assert all("font" not in label for label in labels)
 
-    ui._show_dark_notice()
 
-    assert not any(
-        isinstance(w.kwargs.get("text"), str) and w.kwargs["text"].startswith("缺少")
-        for w in WIDGETS
+@pytest.mark.parametrize("unsupported", [False, True])
+def test_installer_window_requests_topmost_and_tolerates_rejection(fake_tk, unsupported):
+    fake_tk.topmost_error = fake_tk.TclError if unsupported else None
+    window = ui.InstallerWindow(
+        title="MangaProof 更新安装器", subtitle="正在更新", version="1.1.11.alpha"
     )
-    assert any(w.kwargs.get("text") == ui.LAUNCH_NOTICE_BUTTON for w in WIDGETS)
+    assert window.root.attributes_calls == [("-topmost", True)]
+    assert any(w.kwargs.get("text") == "正在更新" for w in fake_tk.widgets)
 
 
-# --------------------------------------------------------------------------- #
-# 窗口置顶（安装器是"必须被看见"的窗口）
-# --------------------------------------------------------------------------- #
-
-
-def test_set_topmost_is_best_effort():
-    """置顶成功返回 True；不支持该属性的 WM / Tk 只返回 False，绝不抛异常。"""
-    class Root:
-        def __init__(self) -> None:
-            self.calls: list[tuple] = []
-
-        def attributes(self, *args) -> None:
-            self.calls.append(args)
-
-    root = Root()
-    assert ui._set_topmost(root) is True
-    assert root.calls == [("-topmost", True)]
-
-    class Broken:
-        def attributes(self, *_args) -> None:
-            raise RuntimeError("wm attributes not supported")
-
-    assert ui._set_topmost(Broken()) is False      # 静默降级
-    assert ui._set_topmost(None) is False
-
-
-def test_installer_window_is_topmost(monkeypatch):
-    """主窗口全程置顶：更新期间切走也盖不住进度与失败原因。"""
-    _install_fake_tk(monkeypatch)
-    monkeypatch.setattr(ui, "pick_font_family", lambda root: "MiSans")
-
-    ui.InstallerWindow(title="MangaProof 更新安装器", subtitle="正在更新", version="1.1.11.alpha")
-
-    root = WIDGETS[0]
-    assert ("-topmost", True) in getattr(root, "attributes_calls", []), \
-        "安装器主窗口必须置顶"
-
-
-def test_dark_notice_uses_the_shared_topmost_helper(monkeypatch):
-    """提示窗与主窗口共用同一个置顶实现（行为一致，改一处即可）。"""
-    _install_fake_tk(monkeypatch)
-    monkeypatch.setattr(ui, "pick_font_family", lambda root: None)
-
-    ui._show_dark_notice("缺少启动参数：--package")
-
-    assert ("-topmost", True) in getattr(WIDGETS[0], "attributes_calls", [])
+@pytest.mark.parametrize("error", [None, RuntimeError, AttributeError])
+def test_dark_notice_requests_topmost_and_tolerates_rejection(fake_tk, error):
+    fake_tk.topmost_error = error
+    assert ui.show_launch_notice("缺少启动参数：--package") is True
+    root, = fake_tk.roots
+    assert root.attributes_calls == [("-topmost", True)]
+    assert fake_tk.events == ["title", "mainloop", "quit", "destroy"]
+    assert not fake_tk.warnings
 
 
 @pytest.mark.parametrize("stop", [KeyboardInterrupt(), SystemExit(46)])
 @pytest.mark.parametrize("reported", [False, True])
-def test_window_propagates_worker_exit_without_waiting_for_user(monkeypatch, stop, reported):
-    _install_fake_tk(monkeypatch)
-    monkeypatch.setattr(ui, "pick_font_family", lambda root: "MiSans")
+def test_window_propagates_worker_exit_without_waiting_for_user(fake_tk, stop, reported):
     window = ui.InstallerWindow(title="安装测试")
     pending = []
 
@@ -618,9 +559,8 @@ def test_window_propagates_worker_exit_without_waiting_for_user(monkeypatch, sto
     assert window.root.destroyed
 
 
-def test_failed_window_close_exits_loop_and_preserves_worker_exit(monkeypatch, caplog):
-    _install_fake_tk(monkeypatch)
-    monkeypatch.setattr(ui, "pick_font_family", lambda root: None)
+def test_failed_window_close_exits_loop_and_preserves_worker_exit(fake_tk, caplog):
+    fake_tk.font.families = lambda root: ()
     window = ui.InstallerWindow(title="安装测试")
     pending = []
     exited = []

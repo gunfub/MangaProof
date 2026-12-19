@@ -61,7 +61,9 @@ def offline_download(monkeypatch):
     """只替换 HTTP 传输，让线程真实执行写入、摘要计算和改名。"""
     body = b"downloaded"
     transport = httpx.MockTransport(lambda request: httpx.Response(200, content=body))
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", staticmethod(transport.handle_request))
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", staticmethod(transport.handle_async_request),
+    )
     return body
 
 

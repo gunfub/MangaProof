@@ -11,6 +11,11 @@
 from __future__ import annotations
 
 import logging
+import struct
+import zlib
+from collections.abc import Iterator
+from concurrent.futures import CancelledError
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import List
 
@@ -21,6 +26,10 @@ log = logging.getLogger("mangaproof.psd.loader")
 
 SUPPORTED_SUFFIXES = (".psd", ".psb")
 
+# Pillow、psd-tools 解析截断的数据、无效通道及不支持的格式时会抛出这些异常。
+# 仅在读取数据的边界使用。取消、内存不足和意外程序错误不能触发第二次解码。
+DECODE_ERRORS = (OSError, EOFError, ValueError, NotImplementedError, struct.error, zlib.error)
+
 
 class PSDReadError(Exception):
     """PSD 无法读取。"""
@@ -28,6 +37,22 @@ class PSDReadError(Exception):
 
 class NoCompositeError(Exception):
     """PSD 不包含可用的 merged/composite image（需求 §61，禁止 fallback 合成）。"""
+
+
+@contextmanager
+def reading_metadata(path: Path, message: str) -> Iterator[None]:
+    """仅包裹 psd-tools 打开和惰性元数据读取，统一报告损坏的文档。
+
+    组分隔符和形状边框等损坏可能分别表现为类型、索引或属性错误。
+    中断、资源不足和运行环境故障必须交给外层任务处理。
+    """
+    try:
+        yield
+    except (CancelledError, MemoryError, RuntimeError, ImportError, PSDReadError):
+        raise
+    except Exception as exc:
+        log.exception("%s：%s", message, path)
+        raise PSDReadError(f"{message}：{path.name}") from exc
 
 
 def is_psd_file(path: Path) -> bool:
@@ -60,26 +85,25 @@ def file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
     return _hashing.file_sha256(path, chunk_size)
 
 
-def ensure_decoder() -> None:
-    """仅在使用 psd-tools 解码时初始化可选加速，扫描和哈希无需此依赖。"""
-    try:
-        from mangaproof import psd_accel
+@contextmanager
+def decoding() -> Iterator[None]:
+    """按需启用可选加速。仅处理初始化失败，读取本身的错误由调用方处理。"""
+    with ExitStack() as stack:
+        try:
+            from mangaproof import psd_accel
 
-        psd_accel.patch_psd_tools()
-    except (ImportError, OSError, RuntimeError):
-        log.warning("无法启用 PSD 解码加速，继续使用原实现", exc_info=True)
+            stack.enter_context(psd_accel.prediction_scope())
+        except (ImportError, OSError, RuntimeError):
+            log.warning("无法启用 PSD 解码加速，继续使用原实现", exc_info=True)
+        yield
 
 
 def open_psd_tools(path: Path):
     """用 psd-tools 打开 PSD（惰性解析），失败抛 PSDReadError。"""
     from psd_tools import PSDImage
 
-    ensure_decoder()
-    try:
+    with reading_metadata(path, "无法读取该 PSD 文件"):
         return PSDImage.open(path)
-    except Exception as exc:
-        log.exception("无法读取该 PSD 文件：%s", path)
-        raise PSDReadError(f"无法读取该 PSD 文件：{path.name}") from exc
 
 
 def get_merged_pil(psd):
@@ -88,11 +112,11 @@ def get_merged_pil(psd):
     若 PSD 不含 merged image，抛 NoCompositeError。
     绝不调用 psd.composite() 重新合成（需求 §2.3）。
     """
-    ensure_decoder()
     try:
-        img = psd.topil()
-    except Exception as exc:
-        raise NoCompositeError(str(exc)) from exc
+        with decoding():
+            img = psd.topil()
+    except (*DECODE_ERRORS, IndexError, KeyError) as exc:
+        raise NoCompositeError(str(exc) or type(exc).__name__) from exc
     if img is None:
         raise NoCompositeError(
             "该 PSD 不包含可用的 merged/composite image，"
@@ -116,7 +140,12 @@ def get_merged_pil_fast(path: Path, expect_size=None):
     try:
         with Image.open(path) as img:
             if expect_size is not None and (img.width, img.height) != tuple(expect_size):
+                log.debug(
+                    "Pillow 合成图尺寸不符，回退 psd-tools：%s（%s，预期 %s）",
+                    path, img.size, expect_size,
+                )
                 return None
             return img.convert("RGBA")
-    except Exception:
+    except (*DECODE_ERRORS, SyntaxError):
+        log.debug("Pillow 无法读取合成图，回退 psd-tools：%s", path, exc_info=True)
         return None

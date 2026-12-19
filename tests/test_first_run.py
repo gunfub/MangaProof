@@ -31,7 +31,6 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from PySide6.QtWidgets import QApplication
 
-import mangaproof.ui.main_window as mw
 from mangaproof.config.settings import Settings, SettingsManager, first_run_banner
 from mangaproof.ui.main_window import FIRST_RUN_INTRO, MainWindow
 from mangaproof.ui.settings_dialog import SettingsDialog
@@ -71,6 +70,13 @@ def _write_json(path: Path, payload: dict) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
+def _close_window(window: MainWindow) -> None:
+    # 离屏测试没有运行 app.exec()，主动回收窗口及其等待 DeferredDelete 的子对话框。
+    assert window.close()
+    window.dispose()
+    app.processEvents()
+
+
 def test_first_use_opens_settings_dialog() -> None:
     """全新环境（无 settings.json / recent.json）：启动后直接打开设置页面。"""
     with tempfile.TemporaryDirectory() as tmp:
@@ -83,7 +89,7 @@ def test_first_use_opens_settings_dialog() -> None:
         try:
             # 横幅提示先在（不阻塞用户），设置页面由启动钩子拉起
             assert window.settings_banner.isHidden() is False
-            assert first_run_banner() in window.settings_banner_label.text()
+            assert first_run_banner() in window.settings_banner.label.text()
 
             spy = _DialogSpy(REJECTED)
             with patch.object(SettingsDialog, "exec", spy.exec_fn()):
@@ -96,8 +102,7 @@ def test_first_use_opens_settings_dialog() -> None:
             assert not (root / "settings.json").exists()
             assert window.settings_banner.isHidden() is False
         finally:
-            window.close()          # closeEvent 会保存设置（模拟正常退出）
-            app.processEvents()
+            _close_window(window)
 
     print("PASS test_first_use_opens_settings_dialog")
 
@@ -120,8 +125,7 @@ def test_no_prompt_for_existing_settings() -> None:
                 window.maybe_prompt_first_run_settings()
             assert spy.calls == 0, "老用户不该被首次使用引导打扰"
         finally:
-            window.close()
-            app.processEvents()
+            _close_window(window)
 
     print("PASS test_no_prompt_for_existing_settings")
 
@@ -148,8 +152,7 @@ def test_no_prompt_when_only_recent_exists() -> None:
             # 但设置还没确认过 → 横幅仍然提示入口（不打断操作）
             assert window.settings_banner.isHidden() is False
         finally:
-            window.close()
-            app.processEvents()
+            _close_window(window)
 
     print("PASS test_no_prompt_when_only_recent_exists")
 
@@ -165,7 +168,7 @@ def test_banner_open_settings_and_dismiss() -> None:
             assert window.settings_banner.isHidden() is False
 
             # 1) ✕：本次会话不再提示，且绝不凭空生成配置文件
-            window.settings_banner_close.click()
+            window.settings_banner.dismiss_button.click()
             assert window.settings_banner.isHidden() is True
             assert not settings_file.exists()
 
@@ -175,7 +178,7 @@ def test_banner_open_settings_and_dismiss() -> None:
             try:
                 spy = _DialogSpy(ACCEPTED)
                 with patch.object(SettingsDialog, "exec", spy.exec_fn()):
-                    window2.settings_banner_button.click()
+                    window2.settings_banner.open_button.click()
                 assert spy.calls == 1
                 assert spy.intro == FIRST_RUN_INTRO, spy.intro
                 # 用户点了确定 → 配置落盘 → 横幅永久收起
@@ -185,11 +188,9 @@ def test_banner_open_settings_and_dismiss() -> None:
                     "settings_version"
                 ] == 1
             finally:
-                window2.close()
-                app.processEvents()
+                _close_window(window2)
         finally:
-            window.close()
-            app.processEvents()
+            _close_window(window)
 
     print("PASS test_banner_open_settings_and_dismiss")
 
@@ -202,8 +203,7 @@ def test_normal_exit_counts_as_configured() -> None:
 
         window = MainWindow(SettingsManager(settings_file))
         assert window.settings_banner.isHidden() is False
-        window.close()                      # 正常退出：settings.json 落盘
-        app.processEvents()
+        _close_window(window)  # 正常退出：settings.json 落盘
         assert settings_file.exists()
 
         manager = SettingsManager(settings_file)
@@ -216,8 +216,7 @@ def test_normal_exit_counts_as_configured() -> None:
                 window2.maybe_prompt_first_run_settings()
             assert spy.calls == 0
         finally:
-            window2.close()
-            app.processEvents()
+            _close_window(window2)
 
     print("PASS test_normal_exit_counts_as_configured")
 
@@ -254,8 +253,7 @@ def test_banner_refreshes_after_settings_change() -> None:
             assert settings_file.exists()
             assert window.settings_banner.isHidden() is True
         finally:
-            window.close()
-            app.processEvents()
+            _close_window(window)
 
     print("PASS test_banner_refreshes_after_settings_change")
 

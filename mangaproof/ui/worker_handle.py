@@ -6,24 +6,53 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Callable
+from collections.abc import Callable
+from threading import Event
 
-from PySide6.QtCore import QDeadlineTimer, QObject, QThread, Qt, Slot
+from PySide6.QtCore import QDeadlineTimer, QObject, QThread, Qt, Signal, Slot
 from PySide6.QtWidgets import QProgressDialog, QWidget
 
-if TYPE_CHECKING:
-    from mangaproof.ui.numbering_worker import NumberingWorker
-    from mangaproof.ui.report_worker import ReportWorker
-    from mangaproof.ui.task_loader import TaskLoadWorker, TaskRecoveryWorker
+
+class TaskWorker(QThread):
+    """工作台的一次性操作。允许启动前请求取消，停止点由具体操作决定。"""
+
+    progress = Signal(int, int, str)
+    succeeded = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._cancel = Event()
+
+    def request_cancel(self) -> None:
+        self._cancel.set()
+
+    def cancel_requested(self) -> bool:
+        return self._cancel.is_set()
 
 
-def wait_or_detach(worker: QThread, deadline: QDeadlineTimer) -> bool:
+def wait_or_detach(
+    worker: QThread, deadline: QDeadlineTimer, *, on_reclaimed: Callable[[], None] | None = None,
+) -> bool:
     """外部退出已不可拒绝。超时的线程不能随窗口或 QApplication 一起析构。"""
     # 先订阅再等待，避免超时与 finished 同时发生时漏掉删除。QThread 对象本身
     # 属于创建它的 Qt 主线程，宿主恢复派发事件后即可回收已结束的线程。
-    worker.finished.connect(worker.deleteLater)
+    detached = False
+
+    def reclaim() -> None:
+        if not detached:
+            return  # 同步等待已成功，原父对象负责删除。
+        # 应用主线程的 Python 包装对象会保留通过 setParent 接管的子对象。
+        # 完成后先解除该关联，让 worker 中的任务和文档快照也能释放。
+        worker.setParent(None)
+        worker.deleteLater()
+        if on_reclaimed is not None:
+            on_reclaimed()
+
+    worker.finished.connect(reclaim, Qt.ConnectionType.QueuedConnection)
     if worker.wait(deadline.remainingTime()):
         return True
+    detached = True
     worker.setParent(worker.thread())
     logging.getLogger(__name__).warning("退出时仍在等待后台线程结束：%s", type(worker).__name__)
     return False
@@ -35,10 +64,11 @@ class WorkerHandle(QObject):
     def __init__(
         self,
         parent: QWidget,
-        worker: TaskLoadWorker | TaskRecoveryWorker | ReportWorker | NumberingWorker,
+        worker: TaskWorker,
         title: str,
         label: str,
         *,
+        is_current: Callable[[], bool],
         on_stopped: Callable[[], None],
         on_success: Callable,
         on_failure: Callable[[str], None],
@@ -50,6 +80,7 @@ class WorkerHandle(QObject):
         self.title = title
         self._worker = worker
         worker.setParent(self)
+        self._is_current = is_current
         self._on_stopped = on_stopped
         self._on_success = on_success
         self._on_failure = on_failure
@@ -77,8 +108,24 @@ class WorkerHandle(QObject):
         worker.finished.connect(self._finish)
 
     def start(self) -> None:
-        self._worker.start()
-        self._dialog.show()
+        if self._done:
+            return
+        if self._cancel_requested or not self._is_current():
+            self._finish()
+            return
+        try:
+            self._worker.start()
+        except (RuntimeError, OSError) as exc:
+            logging.getLogger(__name__).exception("%s线程启动失败", self.title)
+            self._failed(f"后台线程启动失败：{exc}")
+            # 启动调用抛错前可能已启动线程。此时仍须持有到 finished。
+            if self._worker.isRunning():
+                self._request_cancel()
+            else:
+                self._finish()
+            return
+        if not self._done:
+            self._dialog.show()
 
     def cancel_for_close(self) -> None:
         """关闭期间不再弹出本次操作的取消提示。"""
@@ -107,12 +154,22 @@ class WorkerHandle(QObject):
         self._finish()
         return True
 
-    def wait_on_exit(self, deadline: QDeadlineTimer) -> bool:
-        return wait_or_detach(self._worker, deadline)
+    def wait_on_exit(
+        self, deadline: QDeadlineTimer, *, on_reclaimed: Callable[[], None] | None = None,
+    ) -> bool:
+        if self._done:
+            return True
+        # 注册操作时禁用按钮会同步通知宿主。即使线程从未启动、wait 直接成功，
+        # 也必须让返回注册现场后的 start() 失效。退出后不再保留 worker 的文档快照。
+        self._done = True
+        worker, self._worker = self._worker, None
+        self._is_current = None
+        self._on_success = self._on_failure = self._on_stopped = None
+        return wait_or_detach(worker, deadline, on_reclaimed=on_reclaimed)
 
     @Slot(int, int, str)
     def _progress(self, done: int, total: int, message: str) -> None:
-        if self._cancel_requested or self._done:
+        if self._cancel_requested or self._done or self._outcome is not None:
             return
         self._dialog.setMaximum(max(total, 1))
         self._dialog.setValue(min(done, total))
@@ -122,12 +179,12 @@ class WorkerHandle(QObject):
 
     @Slot(object)
     def _succeeded(self, result: object) -> None:
-        if not self._discard_result and not self._done:
+        if not self._discard_result and not self._done and self._outcome is None:
             self._outcome = self._on_success, result
 
     @Slot(str)
     def _failed(self, message: str) -> None:
-        if not self._discard_result and not self._done:
+        if not self._discard_result and not self._done and self._outcome is None:
             self._outcome = self._on_failure, message
 
     @Slot()
@@ -150,6 +207,10 @@ class WorkerHandle(QObject):
             self._deliver_result()
 
     def _deliver_result(self) -> None:
+        # 释放操作名额会启用按钮。同步订阅者可能已关闭窗口、切换任务或结束事件循环。
+        if not self._is_current():
+            self._outcome = None
+            return
         if self._discard_result:
             if self._on_cancelled is not None:
                 self._on_cancelled()
@@ -157,3 +218,5 @@ class WorkerHandle(QObject):
             callback, value = self._outcome
             self._outcome = None
             callback(value)
+        else:
+            self._on_failure("后台线程提前结束，未返回操作结果。")

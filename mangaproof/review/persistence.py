@@ -18,6 +18,7 @@ import os
 import secrets
 import shutil
 from collections.abc import Callable
+from concurrent.futures import CancelledError
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -58,7 +59,7 @@ class VerificationReport:
     failures: List[FileFailure] = field(default_factory=list)
 
 
-class LoadCancelled(Exception):
+class LoadCancelled(CancelledError):
     """用户取消加载（由 progress_cb 抛出，逐级向上传播）。"""
 
 

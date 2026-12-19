@@ -107,12 +107,10 @@ def test_console_propagates_exit(stop):
 def test_main_propagates_exit_without_marking_crash(tmp_path, monkeypatch, stop):
     env = build_env(tmp_path)
 
-    def run(options):
+    def run(*args, **kwargs):
         raise stop
 
-    monkeypatch.setattr(main, "setup_logging", lambda args: None)
-    monkeypatch.setattr(main, "install_excepthooks", lambda: None)
-    monkeypatch.setattr(main, "run", run)
+    monkeypatch.setattr(ui, "run_with_ui", run)
     with pytest.raises(type(stop)) as info:
         main.main([
             "--install-dir", str(env.install), "--package", str(env.package),

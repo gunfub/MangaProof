@@ -3,12 +3,17 @@
 
 """注入 PSD，验证图层结构、候选解码和对比结果。"""
 
+import logging
+from concurrent.futures import CancelledError
 from pathlib import Path
+from unittest.mock import Mock
 
+import numpy as np
 import pytest
 from PIL import Image
 
 from mangaproof.psd.document import PSDDocument
+from mangaproof.psd.layer_model import LayerDecodeError
 from mangaproof.psd.loader import PSDReadError
 
 
@@ -64,6 +69,27 @@ def test_invalid_layer_bounds_fail_the_whole_scan_without_publishing_a_partial_t
     assert [layer.name for layer in doc.layers] == ["原稿", "损坏"]
 
 
+def test_malformed_shape_metadata_preserves_cause_and_can_be_repaired():
+    from psd_tools.api.shape import Origination
+    from psd_tools.psd.descriptor import Descriptor, Integer
+
+    bbox = Descriptor({b"Top ": Integer(1), b"Rght": Integer(6), b"Btom": Integer(7)})
+    metadata = Origination(Descriptor({b"keyOriginShapeBBox": bbox}))
+
+    class MalformedShape(Layer):
+        @property
+        def bbox(self):
+            return metadata.bbox
+
+    shape = MalformedShape("形状", kind="shape")
+    doc = document(Layer("原稿"), shape)
+    with pytest.raises(PSDReadError, match="sample.psd") as caught:
+        doc.layers
+    assert isinstance(caught.value.__cause__, AttributeError)
+    bbox[b"Left"] = Integer(2)
+    assert doc.layers[1].bounds == (2, 1, 6, 7)
+
+
 @pytest.mark.parametrize("name, visible", [("bg", True), ("bg", False), ("底图", True)])
 @pytest.mark.parametrize("rendered", [None, OSError("无法合成")])
 def test_failed_background_decode_never_uses_a_different_layer(name, visible, rendered):
@@ -101,6 +127,7 @@ def test_nested_hidden_groups_without_psd_tools_visibility_helper():
         ("shape", pixels(), pixels(9), 9, ["composite"]),
         ("shape", pixels(), None, 1, ["composite", "topil"]),
         ("shape", pixels(), OSError(), 1, ["composite", "topil"]),
+        ("shape", pixels(), ImportError("缺少可选合成组件"), 1, ["composite", "topil"]),
     ],
 )
 def test_layer_image_modes(kind, raster, rendered, red, calls):
@@ -114,6 +141,13 @@ def test_layer_image_modes(kind, raster, rendered, red, calls):
     else:
         assert image[0, 0].tolist() == [red, 2, 3, 255]
     assert layer.calls == calls
+
+
+def test_unrelated_import_error_never_triggers_composition():
+    layer = Layer("bg", raster=ImportError("读取器安装损坏"), rendered=pixels())
+    with pytest.raises(ImportError, match="读取器安装损坏"):
+        document(layer).layer_image("0.0")
+    assert layer.calls == ["topil"]
 
 
 def test_bg_copy_names_accept_chinese_and_english_spellings():
@@ -178,6 +212,54 @@ def test_transparent_pixels_still_have_a_raster_but_no_visual_bounds():
     assert doc.bg_layer_id() == "0.0"
     assert doc.bg_error is None
     assert doc.layers[0].visual_bounds() is None
+
+
+def test_failed_bounds_fallback_preserves_decode_cause_and_retries(caplog):
+    caplog.set_level(logging.DEBUG, logger="mangaproof.psd")
+    first = OSError("像素损坏")
+    layer = Layer("bg", raster=first, rendered=ValueError("合成失败"))
+    info, = document(layer).layers
+    with pytest.raises(LayerDecodeError) as caught:
+        info.decode_image()
+    assert caught.value.__cause__ is first
+    info.bounds_loader = Mock(side_effect=OSError("透明通道损坏"))
+    assert info.visual_bounds() is None and not info.has_visual_bounds()
+    assert "透明通道损坏" in caplog.text and "像素损坏" in caplog.text
+    layer.raster = layer.rendered = None
+    assert info.visual_bounds() is None and not info.has_visual_bounds()
+    layer.raster = pixels()
+    assert info.visual_bounds() == (0, 0, 4, 4) and info.has_visual_bounds()
+
+
+@pytest.mark.parametrize("error", [MemoryError, CancelledError, TypeError])
+def test_bounds_interruption_never_loads_full_layer_or_caches_transparency(error):
+    layer = Layer("bg", raster=pixels())
+    info, = document(layer).layers
+    info.bounds_loader = Mock(side_effect=[error("中断"), np.zeros((4, 4))])
+    with pytest.raises(error, match="中断"):
+        info.visual_bounds()
+    assert not info.has_visual_bounds() and not layer.calls
+    assert info.visual_bounds() is None and info.has_visual_bounds()
+    assert info.visual_bounds() is None and info.bounds_loader.call_count == 2
+    assert not layer.calls
+
+
+def test_native_alpha_memory_failure_never_retries_as_rgba(tmp_path, monkeypatch):
+    from psd_tools import PSDImage
+    from psd_tools.api.layers import PixelLayer
+    from psd_tools.psd.layer_and_mask import ChannelData
+
+    psd = PSDImage.frompil(pixels())
+    PixelLayer.frompil(pixels(), psd, name="bg")
+    info, = PSDDocument(tmp_path / "alpha.psd", psd).layers
+    channel = Mock(side_effect=MemoryError)
+    with monkeypatch.context() as patch:
+        patch.setattr(ChannelData, "get_data", channel)
+        with pytest.raises(MemoryError):
+            info.visual_bounds()
+    channel.assert_called_once()
+    assert not info.has_visual_bounds()
+    assert info.visual_bounds() == (0, 0, 4, 4)
 
 
 def test_no_background_is_distinct_from_failed_background():

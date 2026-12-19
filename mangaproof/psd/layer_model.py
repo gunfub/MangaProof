@@ -14,6 +14,8 @@ from typing import Callable, Optional, Tuple
 
 import numpy as np
 
+from mangaproof.psd.loader import DECODE_ERRORS
+
 log = logging.getLogger(__name__)
 PixelLoader = Callable[[], Optional[np.ndarray]]
 
@@ -52,6 +54,7 @@ class LayerInfo:
         default=None, repr=False, init=False
     )
     _visual_bounds_computed: bool = field(default=False, repr=False, init=False)
+    _bounds_warm_attempted: bool = field(default=False, repr=False, init=False)
 
     # -- 几何 --------------------------------------------------------------
 
@@ -78,7 +81,7 @@ class LayerInfo:
             return None
         try:
             return self.image_loader()
-        except Exception as exc:
+        except DECODE_ERRORS as exc:
             log.warning("图层 %s（%s）解码失败", self.id, self.name, exc_info=True)
             raise LayerDecodeError(f"图层“{self.name or self.id}”解码失败") from exc
 
@@ -90,6 +93,13 @@ class LayerInfo:
             return None
 
     def load_bounds_image(self) -> Optional[np.ndarray]:
+        """普通读取失败返回 None。计算边界时走严格读取，以免误缓存透明层。"""
+        try:
+            return self._decode_bounds_image()
+        except LayerDecodeError:
+            return None
+
+    def _decode_bounds_image(self) -> Optional[np.ndarray]:
         """视觉边界专用最小图像：alpha 快路径优先，回退完整像素提取。
 
         平坦图层的 bounds_loader 直接解码 alpha 通道（2D 数组），
@@ -98,11 +108,26 @@ class LayerInfo:
         if self.bounds_loader is not None:
             try:
                 img = self.bounds_loader()
-            except Exception:
-                img = None
+            except (*DECODE_ERRORS, LayerDecodeError) as exc:
+                log.debug("图层 %s 透明通道解码失败，回退完整像素提取", self.id, exc_info=True)
+                img = self.decode_image()
+                if img is None:
+                    raise LayerDecodeError(f"图层“{self.name or self.id}”透明通道解码失败") from exc
             if img is not None:
                 return img
-        return self.load_image()
+        return self.decode_image()
+
+    def warm_bounds(self, read_layer: PixelLoader, *, retry: bool) -> None:
+        """预热失败或仍在读取时，绘制、定位和全页预热不再重复解码。
+
+        主动重选可以重试。仅成功计算的边界（含透明层）会标成已就绪。
+        """
+        if self._visual_bounds_computed or (self._bounds_warm_attempted and not retry):
+            return
+        self._bounds_warm_attempted = True
+        image = self.load_bounds_image() if self.bounds_loader is not None else read_layer()
+        if image is not None:
+            self.visual_bounds(image=image)
 
     def visual_bounds(
         self, alpha_threshold: float = 0.0, image: Optional[np.ndarray] = None
@@ -117,7 +142,13 @@ class LayerInfo:
         """
         if not self._visual_bounds_computed:
             if image is None:
-                image = self.load_bounds_image()
+                if self._bounds_warm_attempted:
+                    return None
+                try:
+                    image = self._decode_bounds_image()
+                except LayerDecodeError:
+                    # 读取失败不能缓存成透明层，允许下次定位重试。
+                    return None
             self._visual_bounds = compute_visual_bounds(
                 image, alpha_threshold=alpha_threshold
             )

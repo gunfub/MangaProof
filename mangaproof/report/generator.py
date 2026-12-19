@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import logging
+from concurrent.futures import CancelledError
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
@@ -47,6 +48,7 @@ from reportlab.platypus import (
 from reportlab.platypus.tableofcontents import TableOfContents
 from reportlab.pdfgen import canvas as rl_canvas
 
+from mangaproof.psd.loader import NoCompositeError, PSDReadError
 from mangaproof.report import templates as T
 from mangaproof.report.detail_page import DetailPageFlowable
 from mangaproof.report.fonts import REPORTLAB_LOCK, resolve_report_font
@@ -59,7 +61,7 @@ log = logging.getLogger("mangaproof.report.generator")
 ProgressCb = Callable[[int, int, str], None]
 
 
-class ReportCancelled(Exception):
+class ReportCancelled(CancelledError):
     """用户在实际写入前取消生成返修单。"""
 
 
@@ -233,7 +235,8 @@ def generate_report(
 
     layer_ids_by_file: {相对路径: 图层 id 列表}（顺序即文档顺序）；
     image_provider(rel_path) -> PSDDocument 或 None（供提取 merged image），
-    由调用方注入，生成器不依赖 GUI；
+    缺图或读取时抛出 PSDReadError、NoCompositeError、OSError 会生成带提示的明细页。
+    编码失败及其他异常交给调用方处理。
     progress_cb(done, total, message)：页面级进度（耗时步骤见下），
     done < total 时回调可抛出 ReportCancelled 中断生成；
     image_format："png"（无损，默认）或 "jpeg"（有损压缩，体积小），
@@ -526,18 +529,17 @@ def _build_detail_flowable(
     """
     image_bytes: Optional[bytes] = None
     image_size = (0, 0)
-    doc_obj = None
+    # 缺图仍可输出带提示的明细页。仅将源文件读取失败视为缺图，
+    # 编码器错误和取消等由报告调用方处理，不覆盖上次成功的报告。
     try:
         doc_obj = image_provider(rel_path)
-    except Exception:
+        merged = doc_obj.merged_np() if doc_obj is not None else None
+    except (PSDReadError, NoCompositeError, OSError):
         log.exception("读取 PSD 图像失败：%s", rel_path)
-    if doc_obj is not None:
-        try:
-            merged = doc_obj.merged_np()
-            image_size = (int(merged.shape[1]), int(merged.shape[0]))
-            image_bytes = _encode_page_image(merged, image_format, image_quality)
-        except Exception:
-            log.exception("提取 merged image 失败：%s", rel_path)
+        merged = None
+    if merged is not None:
+        image_size = (int(merged.shape[1]), int(merged.shape[0]))
+        image_bytes = _encode_page_image(merged, image_format, image_quality)
 
     count = len(page_issues)
     return DetailPageFlowable(

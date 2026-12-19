@@ -132,6 +132,6 @@ class ReportController:
         task = self._session.task
         if task is None:
             raise RuntimeError("没有可写回编号的任务")
-        apply_numbering(task, plan)
+        apply_numbering(task, plan, layer_ids_by_file=self._session.layer_snapshot())
         if plan.changed:
             self.review_changed()

@@ -26,7 +26,7 @@ log = logging.getLogger("mangaproof.ui.update_worker")
 
 
 class _AbortableWorker(QThread):
-    """网络调用可能阻塞到超时，在各操作之间检查线程安全的取消标志。"""
+    """网络层在工作线程等待传输时也检查同一个取消标志。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -37,6 +37,10 @@ class _AbortableWorker(QThread):
 
     def _cancel_pending(self) -> bool:
         return self._cancel.is_set()
+
+    def _check_cancel(self) -> None:
+        if self._cancel_pending():
+            raise UpdateError("已取消更新请求")
 
     def disown(self) -> None:
         """兼容自行托管线程的调用方。解除与旧父对象的连接，保留 finished 通知。"""
@@ -92,7 +96,8 @@ class UpdateCheckWorker(_AbortableWorker):
 
             self.progress.emit("正在检查更新……")
             release, current = check_update(
-                target=target, channel=self._branch, current_version=__version__
+                target=target, channel=self._branch, current_version=__version__,
+                check_cancel=self._check_cancel,
             )
             if self._cancel_pending():
                 return
@@ -110,8 +115,8 @@ class UpdateCheckWorker(_AbortableWorker):
             if not self._cancel_pending():
                 self.succeeded.emit(outcome)
         except UpdateError as exc:
-            log.warning("检查更新失败：%s", exc)
             if not self._cancel_pending():
+                log.warning("检查更新失败：%s", exc)
                 self.failed.emit(exc)
         except Exception as exc:  # pragma: no cover - 兜底
             log.exception("检查更新出现未预期异常")
@@ -146,11 +151,14 @@ class UpdateCheckWorker(_AbortableWorker):
                     version=version, target=target, branch=self._branch,
                     proxy=self._proxy, with_sha256=False,
                 )
-                filesize = sources.probe_size(plan.url, proxy=self._proxy)
+                filesize = sources.probe_size(
+                    plan.url, proxy=self._proxy, check_cancel=self._check_cancel,
+                )
             else:
                 plan = sources.github_plan(
                     version=version, target=target, proxy=self._proxy,
                     with_sha256=True, token=self._github_token,
+                    check_cancel=self._check_cancel,
                 )
                 filesize = plan.filesize
                 # Token 被拒后回落匿名等提示：这里不显示的话，用户只会看到
@@ -158,6 +166,8 @@ class UpdateCheckWorker(_AbortableWorker):
                 if plan.notes:
                     notice = "；".join(plan.notes)
         except UpdateError as exc:
+            if self._cancel_pending():
+                raise
             log.info("补齐文件大小失败（可忽略）：%s", exc)
             size_note = "大小获取失败，将在下载时显示"
             # 探测失败不影响"有没有新版本"的结论，但原因要给用户看
@@ -184,9 +194,11 @@ class ProxyTestWorker(_AbortableWorker):
         if self._cancel_pending():
             return
         try:
-            ok, message = sources.probe_proxy(self._proxy)
-        except Exception as exc:  # pragma: no cover - probe_proxy 已兜底
-            ok, message = False, f"代理测试失败：{exc}"
+            ok, message = sources.probe_proxy(self._proxy, check_cancel=self._check_cancel)
+        except Exception as exc:
+            if self._cancel_pending():
+                return
+            ok, message = False, f"代理测试失败：{type(exc).__name__}"
         log.info("代理测试结果：%s（%s）", "成功" if ok else "失败", message)
         if not self._cancel_pending():
             self.finished_with.emit(ok, message)
@@ -315,7 +327,8 @@ class UpdateDownloadWorker(_AbortableWorker):
             # 需求 §18：CDK 只在这里、且只在用户点击「立即更新」之后使用
             self.progress.emit(0, None, None, "正在获取下载地址…")
             fresh = fetch_download_info(
-                target=self._target, channel=self._branch, cdk=self._cdk
+                target=self._target, channel=self._branch, cdk=self._cdk,
+                check_cancel=self._check_cancel,
             )
             self._check_cancel()
             # 初检后发布者可能撤回更新。按刷新后的版本复核 §3/§4，再接触本地包。
@@ -333,6 +346,7 @@ class UpdateDownloadWorker(_AbortableWorker):
             target=self._target,
             proxy=self._proxy,
             token=self._github_token,
+            check_cancel=self._check_cancel,
         )
 
     def _on_progress(

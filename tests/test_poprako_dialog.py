@@ -3,7 +3,7 @@
 
 """Poprako 同步对话框单测（需求 §10；设计文档 §13）。
 
-离屏 Qt、**全程不联网**：``load_token``/``keyring_available`` 一律打桩，
+离屏 Qt、**全程不联网**，隔离系统凭据库，
 客户端换成"一碰就报错"的假对象——只有显式注入数据的方法才被调用。
 
 钉住四类东西：
@@ -96,12 +96,7 @@ def qapp():
     app.processEvents()
 
 
-@pytest.fixture(autouse=True)
-def _no_keyring(monkeypatch):
-    """不碰真实系统凭据库（读它可能弹窗/阻塞）。"""
-    monkeypatch.setitem(sys.modules, "keyring", None)
-    monkeypatch.setattr(credentials, "load_token", lambda settings: "")
-    monkeypatch.setattr(credentials, "keyring_available", lambda: False)
+pytestmark = pytest.mark.usefixtures("no_keyring")
 
 
 # ---------------------------------------------------------------- 构造工具
@@ -1289,7 +1284,8 @@ def test_menu_handler_opens_dialog_without_task(qapp, tmp_path, monkeypatch):
     from mangaproof.ui import main_window as mw_module
 
     _RecordingBox.calls = []
-    monkeypatch.setattr(mw_module, "QMessageBox", _RecordingBox)
+    monkeypatch.setattr(QMessageBox, "critical", _RecordingBox.critical)
+    monkeypatch.setattr(QMessageBox, "information", _RecordingBox.information)
     manager = SettingsManager(tmp_path / "settings.json")
     manager.save()
     window = mw_module.MainWindow(manager)
@@ -1322,7 +1318,8 @@ def test_menu_handler_reports_constructor_failure(qapp, tmp_path, monkeypatch):
     from mangaproof.ui import main_window as mw_module
 
     _RecordingBox.calls = []
-    monkeypatch.setattr(mw_module, "QMessageBox", _RecordingBox)
+    monkeypatch.setattr(QMessageBox, "critical", _RecordingBox.critical)
+    monkeypatch.setattr(QMessageBox, "information", _RecordingBox.information)
 
     def boom(self, *args, **kwargs):
         raise RuntimeError("构造失败测试")
@@ -1343,6 +1340,116 @@ def test_menu_handler_reports_constructor_failure(qapp, tmp_path, monkeypatch):
         assert "RuntimeError" in text and "构造失败测试" in text
     finally:
         window.close()
+
+
+def test_sync_entry_rejects_nested_open_and_releases_failed_dialog(qapp, tmp_path, monkeypatch):
+    from mangaproof.ui.main_window import MainWindow
+
+    opened, closed, notices = [], [], []
+
+    class Client(_NoNetworkClient):
+        def close(self):
+            closed.append(True)
+
+    def edit(dialog):
+        opened.append(dialog)
+        if len(opened) == 1:
+            window.action_sync_poprako.trigger()
+            raise RuntimeError("窗口中断")
+        dialog.reject()
+        return dialog.result()
+
+    monkeypatch.setattr(dialog_module, "create_client", Client)
+    monkeypatch.setattr(PoprakoSyncDialog, "exec", edit)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: notices.append(args[1]))
+    window = MainWindow(SettingsManager(tmp_path / "settings.json"))
+    try:
+        window.action_sync_poprako.trigger()
+        assert len(opened) == len(closed) == 1
+        assert notices == ["监制数据同步"]
+        window.action_sync_poprako.trigger()
+        assert len(opened) == len(closed) == 2
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not window.findChildren(PoprakoSyncDialog)
+    finally:
+        assert window.close()
+
+
+def test_failed_client_does_not_retain_partial_dialog(qapp, tmp_path, monkeypatch):
+    from mangaproof.ui.main_window import MainWindow
+
+    def fail(*args):
+        raise RuntimeError("读取代理失败")
+
+    notices = []
+    monkeypatch.setattr(dialog_module, "create_client", fail)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: notices.append(args[2]))
+    window = MainWindow(SettingsManager(tmp_path / "settings.json"))
+    try:
+        window.action_sync_poprako.trigger()
+        qapp.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert len(notices) == 1 and "无法创建同步连接" in notices[0]
+        assert not window.findChildren(PoprakoSyncDialog)
+    finally:
+        assert window.close()
+
+
+def test_sync_binding_save_only_while_dialog_active(qapp, tmp_path, monkeypatch):
+    from mangaproof.review import persistence
+    from mangaproof.ui.main_window import MainWindow
+    from tests.task_ui import StubDocument, open_stub
+
+    opened, saved = [], []
+
+    def bind(dialog):
+        opened.append(dialog)
+        dialog.binding_changed.emit()
+        dialog.reject()
+        return dialog.result()
+
+    monkeypatch.setattr(dialog_module, "create_client", _NoNetworkClient)
+    monkeypatch.setattr(PoprakoSyncDialog, "exec", bind)
+    window = MainWindow(SettingsManager(tmp_path / "settings.json"))
+    try:
+        open_stub(window, StubDocument([]))
+        monkeypatch.setattr(persistence, "save_task", lambda *args, **kwargs: saved.append(1))
+        window.action_sync_poprako.trigger()
+        assert saved == [1]
+        opened[0].binding_changed.emit()  # deleteLater 尚未派发
+        assert saved == [1]
+    finally:
+        assert window.close()
+
+
+def test_sync_binding_signal_cannot_save_replacement_task(qapp, tmp_path, monkeypatch):
+    from mangaproof.review.persistence import progress_path_for_single
+    from mangaproof.ui.main_window import MainWindow
+    from tests.task_ui import StubDocument, open_stub
+
+    observed = []
+    replacement = progress_path_for_single(tmp_path / "B.psd")
+
+    def switch_task(dialog):
+        dialog.show()
+        open_stub(window, StubDocument([]), "B.psd")
+        observed.append((dialog.isVisible(), window.progress_file_path(), replacement.exists()))
+        dialog.binding_changed.emit()  # 来自仍在运行的 A 任务同步窗口
+        observed.append((dialog.isVisible(), window.progress_file_path(), replacement.exists()))
+        dialog.reject()
+        return dialog.result()
+
+    monkeypatch.setattr(dialog_module, "create_client", _NoNetworkClient)
+    monkeypatch.setattr(PoprakoSyncDialog, "exec", switch_task)
+    window = MainWindow(SettingsManager(tmp_path / "settings.json"))
+    try:
+        open_stub(window, StubDocument([]), "A.psd")
+        window.action_sync_poprako.trigger()
+        assert observed == [(True, replacement, False)] * 2
+        assert progress_path_for_single(tmp_path / "A.psd").is_file()
+        assert not replacement.exists()
+        assert window.save_task() and replacement.is_file()
+    finally:
+        assert window.close()
 
 
 # ---------------------------------------------------------------- 代理页

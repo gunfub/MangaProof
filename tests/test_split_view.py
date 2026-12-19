@@ -23,6 +23,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -227,6 +228,19 @@ def test_split_left_source_fallback_and_injection():
     v.set_document(FakeDoc(size=(200, 200), with_bg=True, bg_available=False))
     v.recenter_on_rect((0, 0, 200, 200), 1.0)
     assert pane_colors() == ["#00ff00", "#00ff00"]
+
+
+def test_interrupted_split_draw_keeps_merged_and_does_not_repeat_decoding():
+    doc = FakeDoc(size=(200, 200), with_bg=False)
+    doc.has_bg = lambda: True
+    doc.bg_image = Mock(side_effect=MemoryError("背景图过大"))
+    viewer = _viewer(doc)
+    viewer.set_split_mode(True)
+    viewer.recenter_on_rect((0, 0, *doc.size), 1.0)
+    for _ in range(2):
+        image = viewer.grab().toImage()
+        assert image.pixelColor(image.width() // 4, image.height() // 2).name() == "#00ff00"
+    doc.bg_image.assert_called_once()
 
 
 def test_split_exit_restores_merged():

@@ -40,9 +40,13 @@ import httpx
 
 from mangaproof.update.checksum import ChecksumMismatch, sha256_of, verify_file, verify_size
 from mangaproof.update.errors import DownloadError, UpdateError
+from mangaproof.update.http_client import CheckCancel, Transport, failure_detail, update_request
 from mangaproof.update.models import DownloadedPackage, DownloadPlan
 
 log = logging.getLogger("mangaproof.update.downloader")
+
+# 大包允许两次读到数据之间停顿 30 秒。
+DOWNLOAD_TIMEOUT = httpx.Timeout(connect=15.0, read=30.0, write=30.0, pool=15.0)
 
 #: 单块读取大小（256 KiB：进度刷新够细，系统调用不过多）
 CHUNK_SIZE = 256 * 1024
@@ -130,36 +134,15 @@ class _TokenBucket:
             self._stamp = now
 
 
-def _client(proxy: str, *, transport: httpx.BaseTransport | None) -> httpx.Client:
-    """构造下载 client。
-
-    - ``follow_redirects=True``：GitHub Release 资产会 302 到
-      ``release-assets.githubusercontent.com``（重定向后不再带 Authorization）；
-    - ``trust_env=False``：代理只认用户在本软件里显式填写的地址，
-      避免环境变量里的代理悄悄生效（与 MirrorChyan 侧一致的口径）；
-    - 读取超时给得很宽：大包下载期间可能长时间没有新字节到达，
-      但 read 超时是"两次读到数据之间"的上限，30 秒足够容忍网络抖动。
-    """
-    timeout = httpx.Timeout(connect=15.0, read=30.0, write=30.0, pool=15.0)
-    return httpx.Client(
-        timeout=timeout,
-        follow_redirects=True,
-        trust_env=False,
-        proxy=(proxy or None),
-        headers={"User-Agent": "MangaProof"},
-        transport=transport,
-    )
-
-
 def download_and_verify(
     plan: DownloadPlan,
     dest_dir: Path,
     *,
     proxy: str = "",
-    speed_limit_mbps: int = 0,
+    speed_limit_mbps: int | float | None = 0,
     on_progress: ProgressCallback | None = None,
     cancel: CancelCallback | None = None,
-    transport: httpx.BaseTransport | None = None,
+    transport: Transport | None = None,
 ) -> Path:
     """下载 + 校验 + 改名，返回最终文件路径。
 
@@ -178,10 +161,10 @@ def download_package(
     dest_dir: Path,
     *,
     proxy: str = "",
-    speed_limit_mbps: int = 0,
+    speed_limit_mbps: int | float | None = 0,
     on_progress: ProgressCallback | None = None,
     cancel: CancelCallback | None = None,
-    transport: httpx.BaseTransport | None = None,
+    transport: Transport | None = None,
 ) -> DownloadedPackage:
     """只在临时文件上读取一次摘要，替换正式包前完成校验和最后一次取消检查。"""
     dest_dir = Path(dest_dir)
@@ -217,8 +200,8 @@ def download_package(
     log.info(
         "开始下载：%s（渠道 %s，代理 %s，限速 %s）",
         plan.filename, plan.source,
-        effective_proxy or "无",
-        f"{effective_limit} MB/s" if effective_limit else "不限速",
+        "已启用" if effective_proxy else "无",
+        f"{effective_limit} MB/s" if limit_bps > 0 else "不限速",
     )
 
     committed = False
@@ -268,11 +251,12 @@ def _stream_to_part(
     proxy: str,
     limit_bps: float,
     on_progress: ProgressCallback,
-    check_cancel: Callable[[], None],
-    transport: httpx.BaseTransport | None,
+    check_cancel: CheckCancel,
+    transport: Transport | None,
 ) -> tuple[int, int | None]:
     """把响应体流式写进 ``.part``，返回 ``(已下载字节, 总字节或 None)``。"""
     written = 0
+    total: int | None = None
     started = time.monotonic()
     last_report = 0.0
     speed: float | None = None
@@ -288,42 +272,43 @@ def _stream_to_part(
                 return
             time.sleep(min(left, RATE_WAIT_SLICE))
 
+    async def write_response(response: httpx.Response) -> None:
+        nonlocal written, total, speed, last_report
+        response.raise_for_status()
+        total = _content_length(response)
+        if total is None:
+            # 需求 §34：无 Content-Length 时用不确定进度条
+            log.info("响应没有 Content-Length，进度将按不确定模式显示")
+            total = plan.filesize
+
+        with open(part_path, "wb") as fh:
+            async for chunk in response.aiter_bytes(CHUNK_SIZE):
+                check_cancel()
+                if not chunk:
+                    continue
+                # 限速：**先付账再落盘**。额度不够时这一块不写、下一块
+                # 也不会去读，背压才会传到网络侧 —— 只限住写盘等于假限速。
+                if limiter is not None:
+                    limiter.take(len(chunk), _wait)
+                fh.write(chunk)
+                written += len(chunk)
+
+                now = time.monotonic()
+                elapsed = now - started
+                speed = written / elapsed if elapsed > 0 else None
+
+                # 进度回调限频：每 100 ms 一次，避免刷爆事件循环
+                if now - last_report >= 0.1:
+                    last_report = now
+                    on_progress(written, total, speed, PHASE_DOWNLOADING)
+
     try:
-        with _client(proxy, transport=transport) as client:
-            with client.stream("GET", plan.url) as response:
-                response.raise_for_status()
-                total = _content_length(response)
-                if total is None:
-                    # 需求 §34：无 Content-Length 时用不确定进度条
-                    log.info("响应没有 Content-Length，进度将按不确定模式显示")
-                    total = plan.filesize
-
-                with open(part_path, "wb") as fh:
-                    for chunk in response.iter_bytes(CHUNK_SIZE):
-                        check_cancel()
-                        if not chunk:
-                            continue
-                        # 限速：**先付账再落盘**。额度不够时这一块不写、下一块
-                        # 也不会去读，背压才会传到网络侧 —— 只限住写盘等于假限速。
-                        if limiter is not None:
-                            limiter.take(len(chunk), _wait)
-                        fh.write(chunk)
-                        written += len(chunk)
-
-                        now = time.monotonic()
-                        elapsed = now - started
-                        speed = written / elapsed if elapsed > 0 else None
-
-                        # 进度回调限频：每 100 ms 一次，避免刷爆事件循环
-                        if now - last_report >= 0.1:
-                            last_report = now
-                            on_progress(written, total, speed, PHASE_DOWNLOADING)
-    except httpx.HTTPStatusError as exc:
-        raise DownloadError(
-            f"下载失败：HTTP {exc.response.status_code}（{plan.filename}）"
-        ) from exc
-    except httpx.HTTPError as exc:
-        raise DownloadError(f"下载失败：{type(exc).__name__}: {exc}") from exc
+        update_request(
+            "GET", plan.url, timeout=DOWNLOAD_TIMEOUT, proxy=proxy, transport=transport,
+            check_cancel=check_cancel, consume=write_response,
+        )
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise DownloadError(f"下载失败：{failure_detail(exc)}（{plan.filename}）") from None
     except OSError as exc:
         raise DownloadError(f"写入文件失败：{exc}") from exc
 

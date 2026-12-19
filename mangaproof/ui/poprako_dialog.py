@@ -77,18 +77,19 @@ class PoprakoSyncDialog(QDialog):
         self._finalized = False
         self._closing = False
 
-        base_dir = Path(base_dir) if base_dir is not None else None
-        self._sync = PoprakoSyncController(
-            task, base_dir, preserve_unmapped=settings.poprako.preserve_unmapped,
-        )
-        log.info(
-            "监制数据同步：开始构造对话框（任务=%s，文件 %d 个）",
-            self._sync.state.task_open, len(self._sync.files),
-        )
-        jobs = jobs or PoprakoJobs.for_application()
-        self._account = PoprakoAccount(settings, client_factory or create_client, jobs.login_session)
-        self._requests = jobs.open(self, self._account)
+        requests = None
         try:
+            base_dir = Path(base_dir) if base_dir is not None else None
+            self._sync = PoprakoSyncController(
+                task, base_dir, preserve_unmapped=settings.poprako.preserve_unmapped,
+            )
+            log.info(
+                "监制数据同步：开始构造对话框（任务=%s，文件 %d 个）",
+                self._sync.state.task_open, len(self._sync.files),
+            )
+            jobs = jobs or PoprakoJobs.for_application()
+            self._account = PoprakoAccount(settings, client_factory or create_client, jobs.login_session)
+            requests = self._requests = jobs.open(self, self._account)
             self._build_ui(base_dir, last_store or LastChoiceStore())
             self._connect_pages()
             self._requests.login_expired.connect(self._on_login_expired)
@@ -97,7 +98,10 @@ class PoprakoSyncDialog(QDialog):
             self._show_connection()
             self._render_chapter()
         except Exception:
-            self.stop_requests()
+            # 父窗口在 super().__init__ 后就已经持有此对象，调用方拿不到失败的实例。
+            self.deleteLater()
+            if requests is not None:
+                requests.close()
             raise
         log.info("监制数据同步：对话框构造完成")
 

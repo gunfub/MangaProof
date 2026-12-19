@@ -16,10 +16,14 @@ import time
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QWidget
 
 from mangaproof.config.settings import SettingsManager
+from mangaproof.review.session import TaskSession
+from mangaproof.review.state import FileRecord, TaskState
 from mangaproof.ui.main_window import MainWindow
+from mangaproof.ui.nav_pad import MARGIN_DP, NavPad
+from mangaproof.utils.platform import PlatformFacts, use_platform
 
 DATA_DIR = Path(__file__).parent / "data" / "chapter01"
 
@@ -35,14 +39,9 @@ def window(tmp_path):
 
 
 @pytest.fixture()
-def android(monkeypatch):
-    """把平台判定切成"在 Android 上"。
-
-    创建与否由 MainWindow._setup_nav_pad 判定，所以只需要改 main_window 里的引用
-    （NavPad 自身不做平台判定，见其模块文档）。
-    """
-    import mangaproof.ui.main_window as mw
-    monkeypatch.setattr(mw, "is_android_strict", lambda: True)
+def android():
+    with use_platform(PlatformFacts("android", "arm64")):
+        yield
 
 
 def _wait(predicate, timeout_s: float = 30.0) -> None:
@@ -92,6 +91,32 @@ def test_hidden_until_task_opened(android, window):
 
 # --------------------------------------------------------------------- 置灰规则
 
+@pytest.mark.parametrize("connected", [(), ("prev_file", "next_layer"), ("next_file", "prev_layer")])
+def test_refresh_never_enables_buttons_without_commands(tmp_path, connected):
+    """即使当前位置可以向四个方向移动，也只能启用已接通命令的按钮。"""
+    viewer = QWidget()
+    calls = []
+    callbacks = {key: lambda _checked=False, k=key: calls.append(k) for key in connected}
+    pad = NavPad(viewer, callbacks or None)
+    buttons = {
+        "prev_file": pad.btn_up, "next_file": pad.btn_down,
+        "prev_layer": pad.btn_left, "next_layer": pad.btn_right,
+    }
+    session = TaskSession()
+    pad.refresh(session)
+    assert not any(button.isEnabled() for button in buttons.values())
+    pages = {name: ["1", "2", "3"] for name in ("a.psd", "b.psd", "c.psd")}
+    task = TaskState(task_type="folder", files=[FileRecord(name, name, 1) for name in pages])
+    session.bind(task, tmp_path, pages, pages)
+    assert session.select(session.file_target("b.psd"))
+    assert session.select(session.layer_at(1))
+    pad.refresh(session)
+    for key, button in buttons.items():
+        assert button.isEnabled() == (key in connected)
+        button.click()
+    assert calls == list(connected)
+
+
 def test_edge_states_after_open(android, window, tmp_path):
     """第一个 PSD 的第一个图层：▲ 与 ◀ 必须置灰；内容存在时 ▼/▶ 可用。"""
     _open_task(window, tmp_path)
@@ -130,24 +155,37 @@ def test_disabled_after_close_task(android, window, tmp_path):
 
 # --------------------------------------------------------------------- 直连动作（①）
 
-def test_buttons_are_wired_to_the_four_actions(android, window, tmp_path):
-    """四个按钮必须**直接**指向四个动作方法（决策 ①：不伪造按键事件）。
+def test_buttons_are_wired_to_the_four_actions(android, tmp_path):
+    """直接点击并同步确认调用的公开命令，不依赖内部回调表或键盘事件。"""
+    calls = []
 
-    注意不能"先建窗口再 patch 实例方法"来断言 —— 回调是在创建时就绑定的，
-    事后替换实例属性不会影响已建立的绑定（这里踩过）。所以直接比对绑定来源：
-    回调背后必须就是 MainWindow 的那四个方法本身。
-    """
-    _open_task(window, tmp_path)
-    pad = window.nav_pad
-    expected = {
-        "prev_file": window.prev_psd,
-        "next_file": window.next_psd,
-        "prev_layer": window.prev_layer,
-        "next_layer": window.next_layer,
-    }
-    assert set(pad._callbacks) == set(expected)
-    for key, method in expected.items():
-        assert pad._callbacks[key] == method, key          # 同源即可（bound method 可比）
+    class Window(MainWindow):
+        def prev_psd(self):
+            calls.append("prev_psd")
+
+        def next_psd(self):
+            calls.append("next_psd")
+
+        def prev_layer(self):
+            calls.append("prev_layer")
+
+        def next_layer(self):
+            calls.append("next_layer")
+
+    win = Window(SettingsManager(tmp_path / "settings.json"))
+    try:
+        _open_task(win, tmp_path)
+        pad = win.nav_pad
+        pad.set_enabled_state(
+            can_prev_file=True, can_next_file=True, can_prev_layer=True, can_next_layer=True,
+        )
+        for button in (pad.btn_up, pad.btn_down, pad.btn_left, pad.btn_right):
+            button.click()
+        assert calls == ["prev_psd", "next_psd", "prev_layer", "next_layer"]
+    finally:
+        assert win.close()
+        win.deleteLater()
+        app.processEvents()
 
 
 def test_click_actually_navigates(android, window, tmp_path):
@@ -166,10 +204,15 @@ def test_pad_kept_inside_bottom_right(android, window, tmp_path):
     """贴在画布右下角，且随画布尺寸变化重新定位。"""
     _open_task(window, tmp_path)
     pad = window.nav_pad
-    window.resize(1200, 800)
+    window.show()
     app.processEvents()
-    pad.reposition()
     viewer = window.viewer
+    initial = viewer.size()
+    window.resize(window.width() + 200, window.height() + 100)
+    app.processEvents()
+    assert viewer.size() != initial
+    assert pad.x() + pad.width() + MARGIN_DP == viewer.width()
+    assert pad.y() + pad.height() + MARGIN_DP == viewer.height()
     assert pad.x() + pad.width() <= viewer.width()
     assert pad.y() + pad.height() <= viewer.height()
     assert pad.x() > viewer.width() / 2          # 右半边

@@ -63,15 +63,7 @@ def qapp():
     yield app
 
 
-@pytest.fixture(autouse=True)
-def _no_keyring_and_temp_cache(monkeypatch, isolated_update_cache):
-    """测试里不碰真实系统凭据库，也不往 ~/.cache 写东西。"""
-    from mangaproof.update import cdk_store
-
-    monkeypatch.setattr(cdk_store, "keyring_available", lambda: False)
-    # save_cdk() 走的是 _keyring_module()（不是 keyring_available），必须一起挡掉：
-    # 否则测试里填的假 CDK 会被真的写进开发机的系统凭据库
-    monkeypatch.setattr(cdk_store, "_keyring_module", lambda: None)
+pytestmark = pytest.mark.usefixtures("no_keyring", "isolated_update_cache")
 
 
 class _FakeWorker(QObject):
@@ -428,17 +420,14 @@ def test_failed_settings_commit_blocks_actions_and_keeps_draft(
 
 
 def test_failed_update_save_restores_credential_values(qapp, monkeypatch, fake_workers):
-    from types import SimpleNamespace
     from mangaproof.config.settings import Settings
     from mangaproof.update import cdk_store
+    from mangaproof.utils import credential_store
+    from tests.credential_backend import MemoryKeyring
 
-    credentials = {cdk_store.KEYRING_USERNAME: "old-cdk"}
-    keyring = SimpleNamespace(
-        get_password=lambda service, key: credentials.get(key),
-        set_password=lambda service, key, value: credentials.update({key: value}),
-        delete_password=lambda service, key: credentials.pop(key),
-    )
-    monkeypatch.setattr(cdk_store, "_keyring_module", lambda: keyring)
+    ring = MemoryKeyring()
+    ring.store[cdk_store.KEYRING_SERVICE, cdk_store.KEYRING_USERNAME] = "old-cdk"
+    monkeypatch.setattr(credential_store, "desktop_keyring", lambda: ring)
     settings = Settings()
     dialog = UpdateDialog(settings, commit_settings=lambda candidate: False)
     try:
@@ -452,6 +441,197 @@ def test_failed_update_save_restores_credential_values(qapp, monkeypatch, fake_w
         assert dialog.token_edit.text() == "new-github-token"
     finally:
         dialog.close()
+
+
+@pytest.mark.parametrize("failure", ["open", "commit"])
+@pytest.mark.parametrize("edit", ["proxy", "cdk", "token"])
+def test_unedited_secrets_survive_temporary_read_failure(
+    qapp, tmp_path, monkeypatch, fake_workers, failure, edit,
+):
+    from mangaproof.update import cdk_store
+    from mangaproof.utils import credential_store
+    from tests.credential_backend import MemoryKeyring
+
+    manager = SettingsManager(tmp_path / "settings.json")
+    assert manager.save()
+    ring = MemoryKeyring()
+    keys = {"cdk": cdk_store.KEYRING_USERNAME, "token": cdk_store.KEYRING_USERNAME_GITHUB_TOKEN}
+    expected = {"cdk": "original-cdk", "token": "original-token"}
+    for name, key in keys.items():
+        ring.store[cdk_store.KEYRING_SERVICE, key] = expected[name]
+    faults = {("get", key) for name, key in keys.items() if name != edit}
+    monkeypatch.setattr(credential_store, "desktop_keyring", lambda: ring)
+    if failure == "open":
+        ring.fail.update(faults)
+    dialog = UpdateDialog(manager.settings, commit_settings=manager.save)
+    try:
+        fields = {"cdk": dialog.cdk_edit, "token": dialog.token_edit}
+        for name, field in fields.items():
+            assert field.text() == ("" if failure == "open" and name != edit else expected[name])
+        ring.calls.clear()
+        if failure == "open":
+            ring.fail.clear()  # 打开时看不到，提交时已经恢复，不能据此清空。
+        else:
+            ring.fail.update(faults)
+        if edit in fields:
+            expected[edit] = f"changed-{edit}"
+            fields[edit].setText(expected[edit])
+        dialog.proxy_edit.setText("http://proxy.test")
+        dialog.check_btn.click()
+        assert len(fake_workers["check"]) == 1
+        for settings in (manager.settings, SettingsManager(manager.path).settings):
+            assert settings.update == UpdateSettings(proxy="http://proxy.test")
+        assert all(key == keys.get(edit) for _, _, key in ring.calls)
+        assert all(value not in manager.path.read_text(encoding="utf-8") for value in expected.values())
+        assert ring.store == {
+            (cdk_store.KEYRING_SERVICE, key): expected[name] for name, key in keys.items()
+        }
+        # 首次提交成功后，即使重试时全部读取失败也不能把刚才的编辑再次写成明文。
+        fake_workers["check"][-1].failed.emit(OSError("offline"))
+        ring.fail.add("get")
+        ring.calls.clear()
+        dialog.check_btn.click()
+        assert len(fake_workers["check"]) == 2
+        assert not ring.calls
+        assert SettingsManager(manager.path).settings.update == UpdateSettings(proxy="http://proxy.test")
+    finally:
+        dialog.close()
+    ring.fail.clear()
+    reopened = UpdateDialog(SettingsManager(manager.path).settings)
+    try:
+        assert (reopened.cdk_edit.text(), reopened.token_edit.text()) == (
+            expected["cdk"], expected["token"],
+        )
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_failed_persist_keeps_explicit_edits_for_retry_and_preserves_other_source(
+    qapp, tmp_path, monkeypatch, fake_workers, clear,
+):
+    from mangaproof.update import cdk_store
+    from mangaproof.utils import credential_store
+    from tests.credential_backend import MemoryKeyring
+
+    manager = SettingsManager(tmp_path / "settings.json")
+    manager.settings.update = UpdateSettings(github_token="file-token", github_token_from_settings=True)
+    assert manager.save()
+    before = manager.path.read_bytes()
+    ring = MemoryKeyring()
+    token = (cdk_store.KEYRING_SERVICE, cdk_store.KEYRING_USERNAME_GITHUB_TOKEN)
+    cdk = (cdk_store.KEYRING_SERVICE, cdk_store.KEYRING_USERNAME)
+    ring.store.update({token: "obsolete", cdk: "original"})
+    monkeypatch.setattr(credential_store, "desktop_keyring", lambda: ring)
+    ring.fail.add(("get", cdk_store.KEYRING_USERNAME))
+    attempts = []
+
+    def persist(candidate):
+        attempts.append(True)
+        return len(attempts) > 1 and manager.save(candidate)
+
+    dialog = UpdateDialog(manager.settings, commit_settings=persist)
+    try:
+        assert not dialog.cdk_edit.text() and dialog.token_edit.text() == "file-token"
+        ring.fail.clear()
+        # 主动输入再清空与保持初始空白不同，即使最终字符串相同也要提交。
+        QTest.keyClicks(dialog.cdk_edit, "changed")
+        if clear:
+            dialog.cdk_edit.selectAll()
+            QTest.keyClick(dialog.cdk_edit, Qt.Key.Key_Backspace)
+        dialog.check_btn.click()
+        assert not fake_workers["check"] and manager.path.read_bytes() == before
+        assert ring.store == {token: "obsolete", cdk: "original"}
+        dialog.check_btn.click()
+        assert len(fake_workers["check"]) == 1
+        assert ring.store == ({token: "obsolete"} if clear else {token: "obsolete", cdk: "changed"})
+        saved = SettingsManager(manager.path).settings.update
+        assert saved.github_token == "file-token" and saved.github_token_from_settings
+        assert cdk_store.load_cdk(saved) == ("" if clear else "changed")
+    finally:
+        dialog.close()
+
+
+@pytest.mark.parametrize("cdk, token", [("new-cdk", ""), ("", "new-token")])
+def test_failed_commit_with_silent_keyring_never_removes_either_original(
+    qapp, tmp_path, monkeypatch, fake_workers, cdk, token,
+):
+    from mangaproof.update import cdk_store
+    from mangaproof.utils import credential_store
+    from tests.credential_backend import MemoryKeyring
+
+    manager = SettingsManager(tmp_path / "settings.json")
+    assert manager.save()
+    ring = MemoryKeyring()
+    old = {
+        (cdk_store.KEYRING_SERVICE, cdk_store.KEYRING_USERNAME): "old-cdk",
+        (cdk_store.KEYRING_SERVICE, cdk_store.KEYRING_USERNAME_GITHUB_TOKEN): "old-token",
+    }
+    ring.store.update(old)
+    ring.ignore.add("set")
+    monkeypatch.setattr(credential_store, "desktop_keyring", lambda: ring)
+    during_commit = []
+
+    def deny_save(candidate):
+        during_commit.append(ring.store.copy())
+        return False
+
+    dialog = UpdateDialog(manager.settings, commit_settings=deny_save)
+    try:
+        dialog.cdk_edit.setText(cdk)
+        dialog.token_edit.setText(token)
+        dialog.check_btn.click()
+        assert not fake_workers["check"]
+        assert during_commit == [old]
+        assert ring.store == old
+        assert (dialog.cdk_edit.text(), dialog.token_edit.text()) == (cdk, token)
+    finally:
+        dialog.close()
+    reopened = UpdateDialog(SettingsManager(manager.path).settings)
+    try:
+        assert (reopened.cdk_edit.text(), reopened.token_edit.text()) == ("old-cdk", "old-token")
+    finally:
+        reopened.close()
+
+
+@pytest.mark.parametrize("cdk, token", [("new-cdk", ""), ("", "new-token")])
+@pytest.mark.parametrize("failure", ["raise", "ignore"])
+def test_committed_fallback_and_clear_survive_keyring_refusing_deletion(
+    qapp, tmp_path, monkeypatch, fake_workers, caplog, cdk, token, failure,
+):
+    from mangaproof.update import cdk_store
+    from mangaproof.utils import credential_store
+    from tests.credential_backend import MemoryKeyring
+
+    manager = SettingsManager(tmp_path / "settings.json")
+    ring = MemoryKeyring()
+    ring.store[cdk_store.KEYRING_SERVICE, cdk_store.KEYRING_USERNAME] = "old-cdk"
+    ring.store[cdk_store.KEYRING_SERVICE, cdk_store.KEYRING_USERNAME_GITHUB_TOKEN] = "old-token"
+    monkeypatch.setattr(credential_store, "desktop_keyring", lambda: ring)
+    dialog = UpdateDialog(manager.settings, commit_settings=manager.save)
+    try:
+        # 打开时探测成功，实际保存时系统凭据库变为只读。
+        (ring.fail if failure == "raise" else ring.ignore).update({"set", "delete"})
+        dialog.cdk_edit.setText(cdk)
+        dialog.token_edit.setText(token)
+        dialog.check_btn.click()
+        assert fake_workers["check"]
+        assert len(ring.store) == 2
+        for settings in (manager.settings, SettingsManager(manager.path).settings):
+            assert cdk_store.load_cdk(settings.update) == cdk
+            assert cdk_store.load_github_token(settings.update) == token
+        assert "清除" in dialog.hint_label.text() and "明文" in dialog.hint_label.text()
+        for secret in ("old-cdk", "old-token", "new-cdk", "new-token", "secret-backend-error"):
+            assert secret not in caplog.text + dialog.hint_label.text()
+    finally:
+        dialog.close()
+    ring.fail.clear()
+    ring.ignore.clear()
+    reopened = UpdateDialog(SettingsManager(manager.path).settings)
+    try:
+        assert (reopened.cdk_edit.text(), reopened.token_edit.text()) == (cdk, token)
+    finally:
+        reopened.close()
 
 
 def test_no_update_text_matches_requirement(qapp, tmp_path, fake_workers):
@@ -1571,7 +1751,9 @@ def _serve_update(monkeypatch, env, name, target):
         return httpx.Response(200, content=env.package.read_bytes())
 
     transport = httpx.MockTransport(respond)
-    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", staticmethod(transport.handle_request))
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", staticmethod(transport.handle_async_request),
+    )
     return requests
 
 
@@ -1631,7 +1813,7 @@ def _request_desktop_update(qapp, tmp_path, monkeypatch, fake_workers, channel):
         dlg.download_btn.click()
         return dlg.result()
 
-    monkeypatch.setattr(main_window, "__version__", "1.0.0")
+    monkeypatch.setattr(installer, "__version__", "1.0.0")
     monkeypatch.setattr(UpdateDialog, "exec", install)
     monkeypatch.setattr(installer, "launch", invocations.append)
     monkeypatch.setattr(QMessageBox, "critical", lambda *args: pytest.fail(str(args)))
@@ -1834,6 +2016,37 @@ def test_proxy_cannot_overwrite_a_check(dialog, fake_workers):
     assert "正在检查更新" in dlg.output_text() and not dlg.proxy_test_btn.isEnabled()
     fake_workers["check"][-1].succeeded.emit(_available_update())
     assert dlg.proxy_test_btn.isEnabled() and dlg.proxy_test_btn.text() == "测试代理"
+
+
+@pytest.mark.parametrize("kind", ["proxy", "check", "download", "cache"])
+def test_start_error_restores_update_dialog(dialog, fake_workers, cache_prompt, monkeypatch, kind):
+    dlg, _ = dialog
+    cache_prompt.confirm = True
+    if kind == "download":
+        _check(dlg, fake_workers)
+    button = {
+        "proxy": dlg.proxy_test_btn, "check": dlg.check_btn,
+        "download": dlg.download_btn, "cache": dlg.cache_btn,
+    }[kind]
+
+    def start(worker):
+        raise RuntimeError("private-value")
+
+    with monkeypatch.context() as m:
+        m.setattr(_FakeWorker, "start", start)
+        button.click()
+        assert button.isEnabled() and "启动" in dlg.output_text()
+        assert "private-value" not in dlg.output_text()
+    button.click()
+    first, second = fake_workers[kind]
+    assert second.started
+    before = dlg.output_text()
+    if kind == "proxy":
+        first.finished_with.emit(True, "迟到")
+    elif kind in ("check", "download"):
+        first.failed.emit(RuntimeError("迟到"))
+    first.finish()
+    assert dlg.output_text() == before
 
 
 def test_close_waits_for_each_detached_worker(qapp, tmp_path, monkeypatch, fake_workers):
@@ -2125,7 +2338,7 @@ def test_packaged_run_keeps_downloading(qapp, tmp_path, fake_workers):
 # Android（需求 §65 / §66，决策 A1 / B2 / E）
 #
 # 检查与下载**与桌面一致**，只有两处不同：更新包落到系统 Download；「清理升级缓存」
-# 置灰。安装本身不在这里 —— 见 MainWindow._install_apk_via_system。
+# 置灰。APK 交接见 ui.update_flow。
 # --------------------------------------------------------------------------- #
 
 

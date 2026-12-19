@@ -14,17 +14,15 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, Literal
-
-from PySide6.QtCore import QThread, Signal
+from typing import Final
 
 from mangaproof.config.settings import preload_window_offsets
 from mangaproof.preload import page_window
 from mangaproof.psd.document import PSDDocument
 from mangaproof.psd.image_cache import LayerImageCache
 from mangaproof.psd.loader import PSDReadError, scan_psd_files
+from mangaproof.review.opening import LoadKind, TaskLoadResult
 from mangaproof.review.persistence import (
     FileFailure,
     LoadCancelled,
@@ -42,38 +40,24 @@ from mangaproof.review.recovery import (
     ACTION_IGNORE_DIFFERENCES,
     rebuild_recovered_task,
 )
+from mangaproof.review.session import LoadMode
 from mangaproof.review.state import TaskState
+from mangaproof.ui.worker_handle import TaskWorker
 
 log = logging.getLogger("mangaproof.ui.task_loader")
 
-KIND_OK: Final = "ok"                 # 任务就绪（含恢复或新建）
-KIND_MISMATCH: Final = "mismatch"     # 进度文件验证失败，禁止恢复
-KIND_TASK_FILE_ERROR: Final = "task_file_error"  # 进度文件损坏/不可读/版本过高
-KIND_NO_FILES: Final = "no_files"     # 文件夹中没有 PSD
-KIND_CANCELLED: Final = "cancelled"   # 用户取消
+# 保留旧入口与字符串值，启动命令和结果在 review.opening 的边界分类。
+KIND_OK: Final = LoadKind.OK.value
+KIND_MISMATCH: Final = LoadKind.MISMATCH.value
+KIND_TASK_FILE_ERROR: Final = LoadKind.TASK_FILE_ERROR.value
+KIND_NO_FILES: Final = LoadKind.NO_FILES.value
+KIND_CANCELLED: Final = LoadKind.CANCELLED.value
 
 _ProgressCallback = Callable[[int, int, str], None]
 
 
-@dataclass
-class TaskLoadResult:
-    kind: Literal["ok", "mismatch", "task_file_error", "no_files", "cancelled"]
-    task: TaskState | None = None
-    base_dir: Path | None = None
-    layer_ids_by_file: dict[str, list[str]] = field(default_factory=dict)
-    layer_names_by_file: dict[str, list[str]] = field(default_factory=dict)
-    docs: dict[str, PSDDocument] = field(default_factory=dict)
-    reason: str = ""
-    rebind: bool = False        # 原路径与当前选择不同（需求 §7.7）
-    file_errors: list[str] = field(default_factory=list)
-    # 实验性恢复相关（开关关闭时保持为空）
-    failures: list[FileFailure] = field(default_factory=list)
-    recovery_action: str = ""
-    ignored_failures: list[FileFailure] = field(default_factory=list)
-
-
 def _selected_files(
-    mode: str, path: Path, recursive: bool, cb: _ProgressCallback
+    mode: LoadMode, path: Path, recursive: bool, cb: _ProgressCallback
 ) -> tuple[list[Path], Path]:
     """返回选中的文件及其相对路径基准目录。只有文件夹任务需要扫描。"""
     if mode == "single":
@@ -98,7 +82,7 @@ def _parse_task_files(
     *,
     rebind: bool,
     offsets: tuple[int, ...],
-) -> TaskLoadResult:
+) -> TaskLoadResult[PSDDocument]:
     """逐个解析 PSD 图层树（每个 PSD 只解析一次，需求 §59）。
 
     流式扫描：解析一页 → 存 ids/names → 窗口外页面立即释放，
@@ -143,7 +127,7 @@ def _parse_task_files(
     return result
 
 
-class TaskLoadWorker(QThread):
+class _LoadWorker(TaskWorker):
     """后台加载线程。
 
     progress(done, total, message)：阶段进度；
@@ -151,13 +135,21 @@ class TaskLoadWorker(QThread):
     failed(str)：致命错误。
     """
 
-    progress = Signal(int, int, str)
-    succeeded = Signal(object)
-    failed = Signal(str)
+    def _check_cancelled(self) -> None:
+        if self.cancel_requested():
+            raise LoadCancelled()
+
+    def _cb(self, done: int, total: int, message: str) -> None:
+        self.progress.emit(done, total, message)
+        self._check_cancelled()
+
+
+class TaskLoadWorker(_LoadWorker):
+    """验证进度文件并解析 PSD，或按请求新建任务。"""
 
     def __init__(
         self,
-        mode: str,                  # "single" | "folder"
+        mode: LoadMode,
         path: Path,
         recursive: bool = False,
         force_fresh: bool = False,  # 放弃旧进度，强制新建任务
@@ -176,32 +168,24 @@ class TaskLoadWorker(QThread):
         self._offsets = preload_window_offsets()
         self._collect_failures = collect_failures
         self._progress_source = progress_source
-        self._cancel = False
-
-    def request_cancel(self) -> None:
-        self._cancel = True
 
     # -- 线程入口 ----------------------------------------------------------
 
     def run(self) -> None:
         try:
+            self._check_cancelled()
             result = self._load()
+            self._check_cancelled()
         except LoadCancelled:
             self.succeeded.emit(TaskLoadResult(kind=KIND_CANCELLED))
             return
         except Exception as exc:
             log.exception("任务加载失败：%s", self._path)
-            self.failed.emit(str(exc))
+            self.failed.emit(str(exc) or type(exc).__name__)
             return
         self.succeeded.emit(result)
 
     # -- 内部 --------------------------------------------------------------
-
-    def _cb(self, done: int, total: int, message: str) -> None:
-        """进度回调：转发进度；用户取消时抛出 LoadCancelled 中断。"""
-        self.progress.emit(done, total, message)
-        if self._cancel:
-            raise LoadCancelled()
 
     def _verify(self, task: TaskState, path: Path, files: list[Path]) -> VerificationReport:
         # 单文件只验证一条记录。目录的普通模式需要在首错时停止读取。
@@ -212,7 +196,7 @@ class TaskLoadWorker(QThread):
         ok, reason = verify_folder(task, files, path, progress_cb=self._cb)
         return VerificationReport(ok, reason)
 
-    def _load(self) -> TaskLoadResult:
+    def _load(self) -> TaskLoadResult[PSDDocument]:
         single = self._mode == "single"
         path = self._path.resolve() if single else self._path
         files, base_dir = _selected_files(self._mode, path, self._recursive, self._cb)
@@ -264,20 +248,16 @@ class TaskLoadWorker(QThread):
         )
 
 
-class TaskRecoveryWorker(QThread):
+class TaskRecoveryWorker(_LoadWorker):
     """在后台执行实验性恢复：重建文件记录并解析 PSD。
 
     本线程**不创建备份、不写任务文件**：备份由主线程先完成，恢复后的任务文件
     由主线程在用户确认（含重新绑定提醒）后原子写入。取消/失败时原进度文件不变。
     """
 
-    progress = Signal(int, int, str)
-    succeeded = Signal(object)
-    failed = Signal(str)
-
     def __init__(
         self,
-        mode: str,
+        mode: LoadMode,
         path: Path,
         action: str,
         task: TaskState,
@@ -295,25 +275,18 @@ class TaskRecoveryWorker(QThread):
         self._recursive = recursive
         self._layer_cache = layer_cache
         self._offsets = preload_window_offsets()
-        self._cancel = False
-
-    def request_cancel(self) -> None:
-        self._cancel = True
-
-    def _cb(self, done: int, total: int, message: str) -> None:
-        self.progress.emit(done, total, message)
-        if self._cancel:
-            raise LoadCancelled()
 
     def run(self) -> None:
         try:
+            self._check_cancelled()
             result = self._recover()
+            self._check_cancelled()
         except LoadCancelled:
             self.succeeded.emit(TaskLoadResult(kind=KIND_CANCELLED))
             return
         except OSError as exc:
             log.exception("恢复任务时无法读取文件：%s", self._path)
-            self.failed.emit(f"无法读取文件：{exc}")
+            self.failed.emit(f"无法读取文件：{str(exc) or type(exc).__name__}")
             return
         except Exception as exc:  # noqa: BLE001
             log.exception("恢复任务失败：%s", self._path)
@@ -321,7 +294,7 @@ class TaskRecoveryWorker(QThread):
             return
         self.succeeded.emit(result)
 
-    def _recover(self) -> TaskLoadResult:
+    def _recover(self) -> TaskLoadResult[PSDDocument]:
         source_path = self._path.resolve()
         rebind = _needs_rebind(self._task, source_path)
         files, base_dir = _selected_files(self._mode, source_path, self._recursive, self._cb)

@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from urllib.parse import quote
 
 from mangaproof.utils.platform import (
     OS_ANDROID, OS_LINUX, OS_MACOS, OS_WINDOWS, PlatformFacts, current_platform,
@@ -154,7 +155,8 @@ def download_url_from_check(check: str, cdk: str, user_agent: str) -> str:
     """
     if not cdk:
         raise ValueError("CDK 为空：不得发起 MirrorChyan 下载信息请求")
-    return f"{check}&cdk={cdk}&user_agent={user_agent}"
+    # 保证空格、& 等字符仍然只属于一个参数，日志脱敏也能覆盖整个值。
+    return f"{check}&cdk={quote(cdk, safe='')}&user_agent={user_agent}"
 
 
 def r2_url(base: str, channel: str, filename: str) -> str:

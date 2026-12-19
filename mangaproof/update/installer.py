@@ -23,13 +23,17 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from mangaproof import __version__
 from mangaproof.update import platform, platform_dirs
 from mangaproof.update.errors import InstallerError
+from mangaproof.update.models import DownloadedPackage
+from mangaproof.update.version import AppVersion
 from mangaproof.utils.platform import OS_LINUX, OS_MACOS, PlatformFacts, current_platform
 
 log = logging.getLogger("mangaproof.update.installer")
@@ -186,6 +190,20 @@ def launch(invocation: InstallerInvocation) -> int:
     return int(pid or 0)
 
 
+def launch_package(package: DownloadedPackage) -> None:
+    """主进程完成收尾后，按下载时确定的版本启动桌面安装器。"""
+    if not package.path.is_file():
+        raise InstallerError(f"更新包不存在或不是普通文件，请重新下载：\n{package.path}")
+    invocation = prepare_invocation(
+        package=package.path,
+        # 旧信号缺版本时沿用旧握手。重启恢复仍要求记录匹配实际运行版本。
+        version=str(AppVersion.parse(package.version or __version__)),
+        sha256=package.sha256,
+        parent_pid=os.getpid(),
+    )
+    launch(invocation)
+
+
 def write_success_marker(
     *, token: str, version: str, pid: int | None = None
 ) -> Path:
@@ -198,7 +216,6 @@ def write_success_marker(
       （只判文件存在是不幂等的）。
     """
     import json
-    import os
     import time
 
     marker = platform_dirs.success_marker_path()
@@ -233,6 +250,7 @@ __all__ = [
     "find_installer",
     "prepare_invocation",
     "launch",
+    "launch_package",
     "write_success_marker",
     "read_success_marker",
 ]

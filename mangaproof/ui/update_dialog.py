@@ -55,8 +55,7 @@
       因为 APK 要交给系统包管理器；
    ② 「清理升级缓存」**恒置灰**：那两个目录是桌面安装器体系的东西，安卓既没有
       独立安装器，更新包也不在里面，清它无事可做（需求方决策）。
-   安装本身不在本页面：由主窗口把 APK 交给系统安装器（见
-   `MainWindow._install_apk_via_system`）。
+   安装请求由 `ui.update_flow` 接收并把 APK 交给系统安装器。
    注意 `utils.platform.is_source_run()` 已把 Android 排除在"源码运行"之外 ——
    APK 是打包发行版，若被误判成源码运行，这一页会连下载都禁掉。
 6. **GitHub Token（2026-10-20 追加）与 CDK 同一套语义**：改完**不立即生效**，
@@ -99,7 +98,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QCoreApplication, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QDialog,
     QFormLayout,
@@ -132,7 +131,7 @@ from mangaproof.ui.update_worker import (
 )
 from mangaproof.ui.theme import COLOR_BORDER, COLOR_TEXT_DIM
 from mangaproof.update import cdk_store
-from mangaproof.update.cache import CacheClearReport
+from mangaproof.update.cache import CacheClearReport, failed_report
 from mangaproof.update.humanize import human_size, human_speed
 from mangaproof.update.models import CheckOutcome, DownloadedPackage
 from mangaproof.update.session import (
@@ -259,7 +258,7 @@ class UpdateDialog(QDialog):
 
     #: 提交成功后通知观察者。主窗口通过同步回调决定是否可以继续检查或下载。
     settings_committed = Signal()
-    #: 关闭对话框前把已校验的路径、摘要与本次下载的目标版本一并交给主窗口。
+    #: 关闭对话框前把已校验的路径、摘要与本次下载的目标版本一并交给更新流程。
     package_install_requested = Signal(object)  # DownloadedPackage
     #: 兼容已有的二元组订阅者，两个信号只需订阅其一。
     install_requested = Signal(object)      # (Path, str)
@@ -298,9 +297,15 @@ class UpdateDialog(QDialog):
         self._draft = UpdateSettings.from_dict(settings.update.to_dict())
         self._jobs = jobs if jobs is not None else UpdateJobs()
         self._closed = False
+        QCoreApplication.instance().aboutToQuit.connect(self._on_host_quit)
 
-        self._build_ui()
-        self._load_draft()
+        try:
+            self._build_ui()
+            self._load_draft()
+        except Exception:
+            # 读取凭据或构建控件失败时，父窗口仍持有未完成的对话框。
+            self.deleteLater()
+            raise
 
     # -- 构建界面 ----------------------------------------------------------
 
@@ -347,8 +352,7 @@ class UpdateDialog(QDialog):
 
         # GitHub Token（2026-10-20）：与 CDK 并排放在一起——两者都是凭据，
         # 都是"改完不立即生效、点动作按钮才落盘"。Password 回显同为防肩窥。
-        # 注意这里**不接** textChanged：按需求，改此项不得置灰「下载更新」、
-        # 也不得让已查到的结果失效（置灰策略只认分支/渠道，保持原状）。
+        # 文本更改只记录编辑意图，不影响结果有效性和下载按钮状态。
         self.token_edit = QLineEdit()
         self.token_edit.setPlaceholderText(GITHUB_TOKEN_PLACEHOLDER)
         self.token_edit.setEchoMode(QLineEdit.EchoMode.Password)
@@ -652,13 +656,25 @@ class UpdateDialog(QDialog):
         self.proxy_edit.setText(self._draft.proxy)
         self.cdk_edit.setText(cdk_store.load_cdk(self._draft))
         self.token_edit.setText(cdk_store.load_github_token(self._draft))
+        # 填表后再跟踪编辑。系统凭据库读失败也会显示空白，不能当成主动清空。
+        self._cdk_edited = self._token_edited = False
+        self.cdk_edit.textChanged.connect(self._on_cdk_edited)
+        self.token_edit.textChanged.connect(self._on_token_edited)
+
+    @Slot()
+    def _on_cdk_edited(self) -> None:
+        self._cdk_edited = True
+
+    @Slot()
+    def _on_token_edited(self) -> None:
+        self._token_edited = True
 
     @staticmethod
     def _select(combo, value) -> None:
         index = combo.findData(value)
         combo.setCurrentIndex(index if index >= 0 else 0)
 
-    def _update_hint(self) -> None:
+    def _update_hint(self, *, committed: bool = False, cleanup_failed: bool = False) -> None:
         """说明行（规范 §3 的"灰色说明"）：两句话，不再是一大段。
 
         2026-10-20 按设置页规范简化：第一行讲凭证存哪 + 代理/限速的适用范围，
@@ -669,12 +685,27 @@ class UpdateDialog(QDialog):
         """
         # 用构造时定下的 self._session.android，而不是再调一次 is_android_strict()：
         # 同一页里的运行形态判据只应有一个来源（也便于测试注入）。
+        plaintext = []
+        if self._draft.cdk:
+            plaintext.append("CDK")
+        if self._draft.github_token:
+            plaintext.append("GitHub Token")
         if self._session.android:
             storage = "凭证保存在应用私有目录（受安卓沙箱保护）"
+        elif plaintext:
+            storage = "、".join(plaintext) + " 以明文保存在 settings.json"
+        elif committed:
+            storage = (
+                "凭证已保存到系统凭据库（keyring）"
+                if self.cdk_edit.text().strip() or self.token_edit.text().strip()
+                else "本次没有写入新凭证"
+            )
         elif cdk_store.keyring_available():
             storage = "凭证保存在系统凭据库（keyring），不写入配置文件"
         else:
             storage = "系统凭据库不可用，凭证将明文保存在 settings.json"
+        if cleanup_failed:
+            storage += "。无法确认系统凭据库中的旧凭证已清除，请手动核对"
         self.hint_label.setText(
             f"{storage}；代理与限速仅对 R2 / GitHub 生效。<br>"
             "GitHub Token 申请："
@@ -684,12 +715,14 @@ class UpdateDialog(QDialog):
     # -- 表单 ↔ draft ------------------------------------------------------
 
     def _collect_draft(self) -> UpdateSettings:
-        self._draft.branch = self.branch_combo.currentData()
-        self._draft.channel = self.channel_combo.currentData()
-        self._draft.speed_limit = int(self.speed_combo.currentData())
-        self._draft.proxy = self.proxy_edit.text().strip()
-        self._draft.github_token = self.token_edit.text().strip()
-        return self._draft
+        # 每次从当前生效设置开始。上次提交失败的回退标记或明文不能混入重试。
+        return replace(
+            self._settings.update,
+            branch=self.branch_combo.currentData(),
+            channel=self.channel_combo.currentData(),
+            speed_limit=self.speed_combo.currentData(),
+            proxy=self.proxy_edit.text().strip(),
+        )
 
     def _commit(self) -> bool:
         """把 draft 提交到真实设置并发信号（需求 §13：保存由两个动作按钮触发）。
@@ -701,21 +734,31 @@ class UpdateDialog(QDialog):
         见 :mod:`mangaproof.update.cdk_store`。
         """
         draft = self._collect_draft()
-        restore = cdk_store.credential_rollback() if self._commit_settings is not None else None
-        # 写入 keyring 成功时 draft.cdk / draft.github_token 会被清空（需求 §14）
-        cdk_store.save_cdk(draft, self.cdk_edit.text().strip())
-        cdk_store.save_github_token(draft, self.token_edit.text().strip())
-        # 下一次收集表单时会改动 draft，不要让它与已生效配置共用引用。
-        candidate = replace(self._settings, update=replace(draft))
-        if self._commit_settings is not None:
-            if not self._commit_settings(candidate):
-                if restore is not None and not restore():
-                    self._show_hint("设置保存失败，无法确认系统凭据库已恢复，请核对 CDK 和 Token。")
-                else:
-                    self._show_hint("设置保存失败，请重试。")
-                return False
-        else:
-            self._settings.update = candidate.update
+        cdk = self.cdk_edit.text() if self._cdk_edited else None
+        token = self.token_edit.text() if self._token_edited else None
+
+        def persist() -> bool:
+            if self._commit_settings is not None:
+                return self._commit_settings(replace(self._settings, update=draft))
+            self._settings.update = draft
+            return True
+
+        status = cdk_store.commit_credentials(draft, cdk, token, persist)
+        if status == cdk_store.CommitStatus.ROLLBACK_FAILED:
+            self._show_hint("设置保存失败，无法确认系统凭据库已恢复，请核对 CDK 和 Token。")
+            return False
+        if status == cdk_store.CommitStatus.SAVE_FAILED:
+            self._show_hint("设置保存失败，请重试。")
+            return False
+        self._draft = replace(draft)
+        if cdk == self.cdk_edit.text():
+            self._cdk_edited = False
+        if token == self.token_edit.text():
+            self._token_edited = False
+        if cdk is not None or token is not None:
+            self._update_hint(
+                committed=True, cleanup_failed=status == cdk_store.CommitStatus.CLEANUP_FAILED,
+            )
         self.settings_committed.emit()
         return True
 
@@ -780,6 +823,7 @@ class UpdateDialog(QDialog):
 
         self._jobs.start(
             self, CacheClearWorker(), success=self._on_cache_cleared, writes_files=True,
+            failure=lambda exc: self._on_cache_cleared(failed_report(str(exc))),
         )
 
     def _confirm_cache_clear(self) -> bool:
@@ -887,6 +931,15 @@ class UpdateDialog(QDialog):
         elif self.detail_label.text() == STALE_SELECTION_HINT:
             self.detail_label.clear()
             self.detail_label.setVisible(False)
+
+    @Slot()
+    def _on_host_quit(self) -> None:
+        # 独立使用时宿主可能重启事件循环。退出模态状态并封住迟到的按钮事件，
+        # 等待或脱离仍由线程所有者负责。
+        if not self._closed:
+            self._closed = True
+            self._jobs.cancel_for_exit()
+            super().done(QDialog.DialogCode.Rejected)
 
     def done(self, result: int) -> None:
         # Esc、取消、标题栏关闭和安装后的 accept 都经过这里。
@@ -1134,7 +1187,10 @@ class UpdateDialog(QDialog):
         # 输出区只留本次结果：把上一轮的结论/进度先清掉
         self._clear_output()
         self.status_label.setText("正在测试代理……")
-        self._jobs.start(self, ProxyTestWorker(proxy=proxy), success=self._on_proxy_result)
+        self._jobs.start(
+            self, ProxyTestWorker(proxy=proxy), success=self._on_proxy_result,
+            failure=lambda exc: self._on_proxy_result(False, str(exc)),
+        )
 
     def _on_proxy_result(self, ok: bool, message: str) -> None:
         self.proxy_test_btn.setEnabled(True)

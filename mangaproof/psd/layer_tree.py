@@ -10,6 +10,7 @@ from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from mangaproof.psd.layer_model import LayerInfo, PixelLoader
+from mangaproof.psd.loader import DECODE_ERRORS
 
 log = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ def _visible(node: Any) -> bool:
     if callable(checker):
         try:
             return bool(checker())
-        except Exception:
+        except DECODE_ERRORS:
             log.debug("无法查询可见性，使用组及图层开关", exc_info=True)
     return bool(getattr(node, "visible", True))
 

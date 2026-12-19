@@ -14,8 +14,10 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import httpx
@@ -58,7 +60,8 @@ def body_transport(*, status: int = 200, body: bytes = BODY,
     def handler(request: httpx.Request) -> httpx.Response:
         if status != 200:
             return httpx.Response(status, text="nope")
-        return httpx.Response(200, content=body, headers=headers)
+        # 传 content=bytes 时 httpx 会自动补上 Content-Length。
+        return httpx.Response(200, stream=httpx.ByteStream(body), headers=headers)
 
     return httpx.MockTransport(handler)
 
@@ -97,7 +100,8 @@ def test_download_without_content_length(tmp_path: Path):
         transport=body_transport(content_length=False),
     )
     assert final.read_bytes() == BODY
-    assert any(e[1] is None for e in events), "应出现 total=None 的不确定进度事件"
+    totals = [total for _, total, _, phase in events if phase == downloader.PHASE_DOWNLOADING]
+    assert totals and all(total is None for total in totals)
 
 
 def test_checksum_mismatch_leaves_nothing_behind(tmp_path: Path):
@@ -124,6 +128,7 @@ def test_missing_sha256_still_installs_but_warns(tmp_path: Path, caplog):
         make_plan(sha256=None), tmp_path, transport=body_transport()
     )
     assert final.exists()
+    assert "跳过远端摘要校验" in caplog.text
 
 
 def test_cancel_removes_part_file(tmp_path: Path):
@@ -227,23 +232,63 @@ def test_stale_part_file_is_replaced(tmp_path: Path):
     assert not stale.exists()
 
 
-def test_mirrorchyan_plan_ignores_proxy_and_speed_limit(tmp_path: Path, monkeypatch):
-    """需求 §29/§30：MirrorChyan 不使用用户代理与限速。"""
-    captured: dict = {}
+@pytest.mark.parametrize("source", ["mirrorchyan", "r2", "github"])
+def test_download_ignores_env_and_only_uses_allowed_proxy(tmp_path, monkeypatch, source):
+    """让 httpx 正常解析配置，若误用代理，非法协议会在发送前报错。"""
+    for key in ("HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(key, "invalid://env-proxy")
+    seen = []
 
-    real_client = downloader._client
+    def respond(request):
+        seen.append(request)
+        if len(seen) == 1:
+            return httpx.Response(302, headers={"Location": "https://cdn.invalid/pkg"})
+        return httpx.Response(200, content=BODY)
 
-    def spy(proxy: str, *, transport=None):
-        captured["proxy"] = proxy
-        return real_client(proxy, transport=transport)
-
-    monkeypatch.setattr(downloader, "_client", spy)
-    plan = make_plan(use_proxy=False, use_speed_limit=False, source="mirrorchyan")
-    download_and_verify(
-        plan, tmp_path, proxy="http://127.0.0.1:1080", speed_limit_mbps=10,
-        transport=body_transport(),
+    # 指定 transport 会让 httpx 自动忽略环境代理。仅替换最底层发包操作。
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", staticmethod(transport.handle_async_request),
     )
-    assert captured["proxy"] == "", "MirrorChyan 渠道不得把用户代理传下去"
+    direct = source == "mirrorchyan"
+    plan = make_plan(source=source, use_proxy=not direct, use_speed_limit=not direct)
+    bad_proxy = "invalid://user:secret@proxy"
+    if not direct:
+        with pytest.raises(DownloadError, match="代理") as exc:
+            download_and_verify(plan, tmp_path, proxy=bad_proxy)
+        assert "secret" not in "".join(traceback.format_exception(exc.value))
+        assert not seen
+    path = download_and_verify(plan, tmp_path, proxy=bad_proxy if direct else "")
+    assert path.read_bytes() == BODY
+    assert [str(request.url) for request in seen] == [plan.url, "https://cdn.invalid/pkg"]
+    assert all(request.headers["User-Agent"] == "MangaProof" for request in seen)
+    assert seen[0].extensions["timeout"] == dict(connect=15, read=30, write=30, pool=15)
+
+
+@pytest.mark.parametrize("status", [200, 503, None])
+def test_proxy_and_signed_url_never_reach_diagnostics(tmp_path, monkeypatch, caplog, status):
+    caplog.set_level(logging.DEBUG)
+    proxy = "http://login:proxy-secret@proxy.invalid:8080"
+    plan = make_plan(url="https://cdn.invalid/path-secret?sig=signature-secret")
+
+    def respond(request):
+        if status is None:
+            raise httpx.ReadTimeout(f"{proxy} {request.url}", request=request)
+        return httpx.Response(status, content=BODY)
+
+    transport = httpx.MockTransport(respond)
+    monkeypatch.setattr(
+        httpx.AsyncHTTPTransport, "handle_async_request", staticmethod(transport.handle_async_request),
+    )
+    diagnostics = ""
+    if status == 200:
+        assert download_and_verify(plan, tmp_path, proxy=proxy).read_bytes() == BODY
+    else:
+        with pytest.raises(DownloadError, match="503" if status else "ReadTimeout") as exc:
+            download_and_verify(plan, tmp_path, proxy=proxy)
+        assert not list(tmp_path.iterdir())
+        diagnostics = "".join(traceback.format_exception(exc.value))
+    assert "secret" not in diagnostics + caplog.text
 
 
 def test_speed_limit_actually_waits(tmp_path: Path):
@@ -259,18 +304,83 @@ def test_speed_limit_actually_waits(tmp_path: Path):
     assert elapsed >= 0.05, f"限速没有生效（耗时 {elapsed:.3f}s）"
 
 
-def test_no_speed_limit_is_fast(tmp_path: Path):
-    started = time.monotonic()
-    download_and_verify(
-        make_plan(), tmp_path, speed_limit_mbps=0, transport=body_transport()
+@pytest.mark.parametrize("limit", [0, None, -1, 1, 10])
+@pytest.mark.parametrize("source", ["mirrorchyan", "r2", "github"])
+def test_rate_is_mib_per_second_from_first_byte(tmp_path, monkeypatch, limit, source):
+    """使用真实限速器，模拟握手等待和时钟前进，精确检查字节和时间单位。"""
+    body = b"x" * (160 * 1024)
+    now = 0.0
+    waits = []
+
+    def respond(request):
+        nonlocal now
+        now += 3.0
+        return httpx.Response(200, content=body)
+
+    def sleep(seconds):
+        nonlocal now
+        assert 0 < seconds <= 0.1 and len(waits) < 10
+        waits.append(seconds)
+        now += seconds
+
+    limited = source != "mirrorchyan"
+    plan = make_plan(
+        source=source, use_proxy=limited, use_speed_limit=limited,
+        sha256=hashlib.sha256(body).hexdigest(), filesize=len(body),
     )
-    assert time.monotonic() - started < 2.0
+    with monkeypatch.context() as clock:
+        clock.setattr(time, "monotonic", lambda: now)
+        clock.setattr(time, "sleep", sleep)
+        path = download_and_verify(
+            plan, tmp_path, speed_limit_mbps=limit, transport=httpx.MockTransport(respond),
+        )
+    assert path.read_bytes() == body
+    if limited and limit and limit > 0:
+        assert sum(waits) == pytest.approx(len(body) / (limit * 1024 * 1024))
+    else:
+        assert not waits
 
 
-def test_bps_conversion():
-    assert downloader._bps_from_mbps(0) == 0.0
-    assert downloader._bps_from_mbps(None) == 0.0
-    assert downloader._bps_from_mbps(10) == 10 * 1024 * 1024
+def test_cancel_during_throttle_before_first_write(tmp_path, monkeypatch):
+    waits = []
+    with monkeypatch.context() as clock:
+        clock.setattr(time, "monotonic", lambda: sum(waits))
+        clock.setattr(time, "sleep", waits.append)
+        with pytest.raises(DownloadCancelled):
+            download_and_verify(
+                make_plan(), tmp_path, speed_limit_mbps=1, transport=body_transport(),
+                cancel=lambda: bool(waits),
+            )
+    assert waits == [0.1]
+    assert not list(tmp_path.iterdir())
+
+
+def test_throttle_applies_backpressure_and_caps_credit_after_stall(tmp_path, monkeypatch):
+    chunk = b"x" * (256 * 1024)
+    body = chunk * 3
+    reads = []
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def chunks():
+        for index in range(3):
+            reads.append(now)
+            if index == 1:
+                advance(2.0)
+            yield chunk
+
+    plan = make_plan(filesize=len(body), sha256=hashlib.sha256(body).hexdigest())
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, content=chunks()))
+    with monkeypatch.context() as clock:
+        clock.setattr(time, "monotonic", lambda: now)
+        clock.setattr(time, "sleep", advance)
+        download_and_verify(plan, tmp_path, speed_limit_mbps=1, transport=transport)
+    # 第一块付费后才读第二块。两秒停顿只攒下一块额度，第三块仍需等待。
+    assert reads == pytest.approx([0, 0.25, 2.25])
+    assert now == pytest.approx(2.5)
 
 
 def test_unwritable_dest_dir_is_reported_actionably(tmp_path: Path, monkeypatch):

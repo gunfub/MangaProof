@@ -54,6 +54,7 @@ from mangaproof.update.errors import (
     NetworkError,
     UpdateError,
 )
+from mangaproof.update.http_client import CheckCancel, Transport, failure_detail, update_request
 from mangaproof.update.models import DownloadPlan, ReleaseInfo
 
 log = logging.getLogger("mangaproof.update.sources")
@@ -64,17 +65,6 @@ GITHUB_REPO = "MangaProof"
 
 #: 轻量请求（HEAD / manifest / release API）的超时
 _PROBE_TIMEOUT = httpx.Timeout(connect=10.0, read=20.0, write=10.0, pool=10.0)
-
-
-def _probe_client(proxy: str, *, transport: httpx.BaseTransport | None = None) -> httpx.Client:
-    return httpx.Client(
-        timeout=_PROBE_TIMEOUT,
-        follow_redirects=True,
-        trust_env=False,
-        proxy=(proxy or None),
-        headers={"User-Agent": "MangaProof", "Accept": "*/*"},
-        transport=transport,
-    )
 
 
 def release_tag(version: str) -> str:
@@ -90,7 +80,8 @@ def r2_plan(
     target: detector.Target,
     branch: str,
     proxy: str = "",
-    transport: httpx.BaseTransport | None = None,
+    transport: Transport | None = None,
+    check_cancel: CheckCancel | None = None,
     with_sha256: bool = True,
 ) -> DownloadPlan:
     """R2 渠道的下载计划（需求 §23/§24/§26）。
@@ -107,7 +98,7 @@ def r2_plan(
     if with_sha256:
         sha256 = _r2_manifest_sha256(
             version=version, branch=branch, filename=filename,
-            proxy=proxy, transport=transport,
+            proxy=proxy, transport=transport, check_cancel=check_cancel,
         )
         if sha256 is None:
             notes.append("R2 manifest 中没有该文件的 SHA-256，将跳过校验")
@@ -123,7 +114,8 @@ def _r2_manifest_sha256(
     branch: str,
     filename: str,
     proxy: str,
-    transport: httpx.BaseTransport | None,
+    transport: Transport | None,
+    check_cancel: CheckCancel | None,
 ) -> str | None:
     """读取 R2 上的 manifest 并取出目标文件的 SHA-256。
 
@@ -135,12 +127,14 @@ def _r2_manifest_sha256(
     url = detector.r2_url(R2_PUBLIC_BASE, branch, name)
     bust = f"{url}?t={int(time.time())}"
     try:
-        with _probe_client(proxy, transport=transport) as client:
-            response = client.get(bust)
-            response.raise_for_status()
-            payload = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        log.warning("读取 R2 manifest 失败（%s）：%s", name, exc)
+        response = update_request(
+            "GET", bust, timeout=_PROBE_TIMEOUT, proxy=proxy,
+            transport=transport, check_cancel=check_cancel,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        log.warning("读取 R2 manifest 失败（%s）：%s", name, failure_detail(exc))
         return None
 
     if not isinstance(payload, dict):
@@ -152,26 +146,29 @@ def _r2_manifest_sha256(
         return None
     try:
         return normalize_sha256(str(raw))
-    except ValueError as exc:
-        log.warning("R2 manifest 中的 SHA-256 非法（%s）：%s", filename, exc)
+    except ValueError:
+        log.warning("R2 manifest 中的 SHA-256 非法（%s）", filename)
         return None
 
 
 def probe_size(
-    url: str, *, proxy: str = "", transport: httpx.BaseTransport | None = None
+    url: str, *, proxy: str = "", transport: Transport | None = None,
+    check_cancel: CheckCancel | None = None,
 ) -> int | None:
     """用 HEAD 取目标大小（需求 §33 的"大小"在 R2/GitHub 渠道要提前显示）。
 
     取不到就返回 ``None`` —— UI 显示"—"，**不得因此阻断更新流程**。
     """
     try:
-        with _probe_client(proxy, transport=transport) as client:
-            response = client.head(url)
-            response.raise_for_status()
-            raw = response.headers.get("Content-Length")
-            return int(raw) if raw and raw.isdigit() and int(raw) > 0 else None
-    except (httpx.HTTPError, ValueError) as exc:
-        log.info("HEAD 取大小失败（可忽略）：%s", exc)
+        response = update_request(
+            "HEAD", url, timeout=_PROBE_TIMEOUT, proxy=proxy,
+            transport=transport, check_cancel=check_cancel,
+        )
+        response.raise_for_status()
+        raw = response.headers.get("Content-Length")
+        return int(raw) if raw and raw.isdigit() and int(raw) > 0 else None
+    except (httpx.HTTPError, httpx.InvalidURL, ValueError) as exc:
+        log.info("HEAD 取大小失败（可忽略）：%s", failure_detail(exc))
         return None
 
 
@@ -180,7 +177,8 @@ PROXY_TEST_URL = "https://github.com/"
 
 
 def probe_proxy(
-    proxy: str, *, timeout: float = 10.0, transport: httpx.BaseTransport | None = None
+    proxy: str, *, timeout: float = 10.0, transport: Transport | None = None,
+    check_cancel: CheckCancel | None = None,
 ) -> tuple[bool, str]:
     """测试代理是否可用（需求 §29：必须明确显示成功/失败及错误原因）。
 
@@ -192,22 +190,13 @@ def probe_proxy(
     if not proxy.strip():
         return False, "请先填写代理地址（例如 http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）"
     try:
-        with httpx.Client(
-            timeout=httpx.Timeout(
-                connect=timeout, read=timeout, write=timeout, pool=timeout
-            ),
-            follow_redirects=True,
-            trust_env=False,
-            proxy=proxy.strip(),
-            headers={"User-Agent": "MangaProof"},
-            transport=transport,
-        ) as client:
-            response = client.head(PROXY_TEST_URL)
+        response = update_request(
+            "HEAD", PROXY_TEST_URL, timeout=httpx.Timeout(timeout), proxy=proxy.strip(),
+            transport=transport, check_cancel=check_cancel,
+        )
         return True, f"代理可用（{PROXY_TEST_URL} → HTTP {response.status_code}）"
-    except httpx.HTTPError as exc:
-        return False, f"代理不可用：{type(exc).__name__}: {exc}"
-    except Exception as exc:  # pragma: no cover - 代理串非法等
-        return False, f"代理不可用：{exc}"
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        return False, f"代理不可用：{failure_detail(exc)}"
 
 
 # --- 渠道：GitHub Release ----------------------------------------------------
@@ -231,7 +220,8 @@ def github_plan(
     version: str,
     target: detector.Target,
     proxy: str = "",
-    transport: httpx.BaseTransport | None = None,
+    transport: Transport | None = None,
+    check_cancel: CheckCancel | None = None,
     with_sha256: bool = True,
     token: str = "",
 ) -> DownloadPlan:
@@ -250,7 +240,8 @@ def github_plan(
 
     if with_sha256:
         asset = _github_asset_with_fallback(
-            tag, filename, token=token, proxy=proxy, transport=transport, notes=notes
+            tag, filename, token=token, proxy=proxy, notes=notes,
+            transport=transport, check_cancel=check_cancel,
         )
         url = str(asset.get("browser_download_url") or "")
         sha256 = _digest_to_sha256(asset.get("digest"), filename, notes)
@@ -278,7 +269,8 @@ def _github_asset_with_fallback(
     *,
     token: str,
     proxy: str,
-    transport: httpx.BaseTransport | None,
+    transport: Transport | None,
+    check_cancel: CheckCancel | None,
     notes: list[str],
 ) -> dict:
     """按文件名查资产；Token 被拒时**回落匿名请求一次**。
@@ -293,7 +285,8 @@ def _github_asset_with_fallback(
     if token:
         try:
             return _github_asset(
-                tag, filename, proxy=proxy, transport=transport, token=token
+                tag, filename, proxy=proxy, token=token,
+                transport=transport, check_cancel=check_cancel,
             )
         except GitHubTokenError as exc:
             fallback_reason = exc.reason()
@@ -302,7 +295,9 @@ def _github_asset_with_fallback(
             notes.append(TOKEN_FALLBACK_NOTE.format(reason=fallback_reason))
 
     try:
-        return _github_asset(tag, filename, proxy=proxy, transport=transport, token="")
+        return _github_asset(
+            tag, filename, proxy=proxy, transport=transport, check_cancel=check_cancel,
+        )
     except NetworkError as exc:
         if not fallback_reason:
             raise
@@ -317,7 +312,8 @@ def _github_asset(
     filename: str,
     *,
     proxy: str,
-    transport: httpx.BaseTransport | None,
+    transport: Transport | None,
+    check_cancel: CheckCancel | None,
     token: str = "",
 ) -> dict:
     """按文件名在 Release 资产里查一个 asset（返回原始 dict）。
@@ -329,18 +325,23 @@ def _github_asset(
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        with _probe_client(proxy, transport=transport) as client:
-            response = client.get(api, headers=headers)
-            _raise_for_github_status(response, token=bool(token))
-            payload = response.json()
-    except httpx.HTTPError as exc:
-        # 注意：这里不能把 request 对象塞进日志 —— httpx 的 repr 会带请求头，
-        # 而请求头里可能有 Authorization。
-        raise NetworkError("查询 GitHub Release", f"{type(exc).__name__}: {exc}") from exc
-    except ValueError as exc:
-        raise NetworkError("查询 GitHub Release", f"响应不是合法 JSON：{exc}") from exc
+        response = update_request(
+            "GET", api, headers=headers, timeout=_PROBE_TIMEOUT, proxy=proxy,
+            transport=transport, check_cancel=check_cancel,
+        )
+        _raise_for_github_status(response, token=bool(token))
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError) as exc:
+        raise NetworkError("查询 GitHub Release", failure_detail(exc)) from None
 
-    for asset in payload.get("assets", []) or []:
+    try:
+        payload = response.json()
+    except ValueError:
+        raise NetworkError("查询 GitHub Release", "响应不是合法 JSON") from None
+
+    assets = payload.get("assets", []) if isinstance(payload, dict) else None
+    if not isinstance(assets, list) or not all(isinstance(asset, dict) for asset in assets):
+        raise NetworkError("查询 GitHub Release", "响应结构异常（assets 格式错误）")
+    for asset in assets:
         if str(asset.get("name")) == filename:
             return asset
     # 查不到资产与"token 好不好"无关（token 被拒在上面就分流了），照旧直接报错。
@@ -390,7 +391,7 @@ def _digest_to_sha256(digest: object, filename: str, notes: list[str]) -> str | 
         return normalize_sha256(str(digest))
     except ValueError:
         notes.append("GitHub 提供的 digest 格式异常，将跳过校验")
-        log.warning("GitHub 资产 %s 的 digest 非法：%r", filename, digest)
+        log.warning("GitHub 资产 %s 的 digest 非法", filename)
         return None
 
 
@@ -452,7 +453,8 @@ def build_plan(
     target: detector.Target,
     release: ReleaseInfo | None = None,
     proxy: str = "",
-    transport: httpx.BaseTransport | None = None,
+    transport: Transport | None = None,
+    check_cancel: CheckCancel | None = None,
     token: str = "",
 ) -> DownloadPlan:
     """构造下载计划（三渠道统一入口）。
@@ -464,12 +466,12 @@ def build_plan(
     if source == "r2":
         return r2_plan(
             version=version, target=target, branch=branch,
-            proxy=proxy, transport=transport,
+            proxy=proxy, transport=transport, check_cancel=check_cancel,
         )
     if source == "github":
         return github_plan(
             version=version, target=target, proxy=proxy,
-            transport=transport, token=token,
+            transport=transport, check_cancel=check_cancel, token=token,
         )
     if source == "mirrorchyan":
         if release is None or not release.url:

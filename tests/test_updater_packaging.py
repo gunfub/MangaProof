@@ -19,6 +19,8 @@ import runpy
 import shutil
 import subprocess
 import sys
+import textwrap
+import threading
 import tomllib
 from pathlib import Path
 from unittest.mock import Mock
@@ -40,6 +42,7 @@ SHARED_MODULES = {
 
 from mangaproof.update.platform import PLATFORM_MODULES  # noqa: E402
 from updater import main as updater_main  # noqa: E402
+from updater import state, ui  # noqa: E402
 from updater.installer import ExitCode  # noqa: E402
 
 
@@ -83,23 +86,42 @@ def test_android_includes_application_and_shared_sources_only():
     assert "updater" in excluded
 
 
-def test_cli_flags_match_the_cross_process_contract():
-    parser = updater_main.build_parser()
-    actions = {opt: action for action in parser._actions for opt in action.option_strings}
-    for flag in ("--install-dir", "--package", "--data-backup", "--success-marker",
-                 "--version", "--sha256", "--parent-pid", "--token", "--platform",
-                 "--cli", "--status-file", updater_main.ALLOW_DIRECT_FLAG):
-        assert flag in actions, f"缺少参数 {flag}（需求 §45 / 接口契约）"
-    for flag in ("--install-dir", "--package", "--data-backup", "--success-marker",
-                 "--version", "--token", "--platform"):
-        assert actions[flag].required is True
-    # 可选参数必须有不报错的默认值
-    assert actions["--sha256"].default == ""
-    assert actions["--parent-pid"].default == 0
-    assert actions["--status-file"].default is None
-    # §83 的调试逃生参数：可选、默认关（默认必须严格）
-    assert actions[updater_main.ALLOW_DIRECT_FLAG].required is False
-    assert actions[updater_main.ALLOW_DIRECT_FLAG].default is False
+def _required_args(directory: Path) -> list[str]:
+    return [
+        "--install-dir", str(directory / "app"), "--package", str(directory / "pkg"),
+        "--data-backup", str(directory / "backup"), "--success-marker", str(directory / "marker"),
+        "--version", "1.1.0", "--token", "tok", "--platform", "linux",
+    ]
+
+
+def test_cli_flags_match_the_cross_process_contract(tmp_path):
+    args = _required_args(tmp_path)
+    options = updater_main.parse_options(args)
+    assert options.sha256 == "" and options.parent_pid == 0
+    assert options.status_file is None and options.cli is False
+    assert options.allow_direct_launch is False
+    status = tmp_path / "installer-state.json"
+    explicit = updater_main.parse_options([
+        *args, "--sha256", "a" * 64, "--parent-pid", "25", "--cli",
+        "--status-file", str(status), "--allow-direct-launch",
+    ])
+    assert explicit.sha256 == "a" * 64 and explicit.parent_pid == 25
+    assert explicit.status_file == status and explicit.cli is True
+    assert explicit.allow_direct_launch is True
+
+
+@pytest.mark.parametrize("missing", [
+    "--install-dir", "--package", "--data-backup", "--success-marker",
+    "--version", "--token", "--platform",
+])
+def test_each_required_flag_is_enforced(tmp_path, capsys, missing):
+    args = _required_args(tmp_path)
+    index = args.index(missing)
+    del args[index:index + 2]
+    with pytest.raises(SystemExit) as exc:
+        updater_main.parse_options(args)
+    assert exc.value.code == ExitCode.USAGE
+    assert missing in capsys.readouterr().err.splitlines()[-1]
 
 
 def test_marker_argv_contract_constants():
@@ -165,18 +187,19 @@ def test_cli_invalid_invocation_with_detached_stream(
 ):
     args = ["--cli", "--status-file", str(tmp_path / "installer-state.json")]
     if already_configured:
-        updater_main.setup_logging(args)
+        assert updater_main.main(args) == ExitCode.USAGE
     stream = io.TextIOWrapper(io.BytesIO())
     stream.detach()
     with monkeypatch.context() as patch:
         patch.setattr(sys, stream_name, stream)
         code = updater_main.main(args)
-        print("redirected stream", file=getattr(sys, stream_name), flush=True)
+        assert getattr(sys, stream_name) is stream
+        if stream_name == "stdout":
+            assert updater_main.main([*args, "--help"]) == 0
+            assert sys.stdout is stream
     assert code == ExitCode.USAGE
     log = (tmp_path / "installer-notoken.log").read_text(encoding="utf-8")
-    assert "redirected stream" in log
-    if stream_name == "stderr":
-        assert "--install-dir" in log
+    assert "--install-dir" in log
 
 
 def test_main_returns_usage_code_on_bad_arguments(tmp_path: Path):
@@ -213,81 +236,268 @@ def test_main_reports_failure_with_nonzero_code(tmp_path: Path):
 
 
 @pytest.mark.parametrize("closed", [True, False])
-def test_setup_logging_redirects_missing_streams(tmp_path: Path, monkeypatch, closed):
+def test_cli_temporarily_redirects_missing_streams(tmp_path: Path, monkeypatch, closed):
     stream = None
     if closed:
         stream = io.StringIO()
         stream.close()
     monkeypatch.setattr(sys, "stdout", stream)
     monkeypatch.setattr(sys, "stderr", stream)
-    argv = ["--status-file", str(tmp_path / "state" / "installer-state.json"),
-            "--token", "tok-log"]
-    log_path = updater_main.setup_logging(argv)
-    assert log_path is not None and log_path.is_file()
-    assert sys.stdout is not None and sys.stderr is not None
-    print("hello")  # 不得 AttributeError
-    sys.stdout.flush()
-    assert "hello" in log_path.read_text(encoding="utf-8")
+    for name in ("first", "next"):
+        status = tmp_path / name / "installer-state.json"
+        argv = ["--status-file", str(status), "--token", "tok-log", "--cli"]
+        assert updater_main.main([*argv, "--help"]) == 0
+        assert sys.stdout is stream and sys.stderr is stream
+        assert updater_main.main(argv) == ExitCode.USAGE
+        assert sys.stdout is stream and sys.stderr is stream
+    for name in ("first", "next"):
+        log = (tmp_path / name / "installer-tok-log.log").read_text(encoding="utf-8")
+        assert log.count("更新安装器（独立程序") == 1
+        assert log.count("安装器日志") == 2
+        assert "--platform" in log
 
 
-def test_scan_value_supports_both_forms():
-    assert updater_main._scan_value(["--token", "abc"], "--token") == "abc"
-    assert updater_main._scan_value(["--token=abc"], "--token") == "abc"
-    assert updater_main._scan_value([], "--token") is None
-    assert updater_main._safe_token("../../etc/passwd") == ".._.._etc_passwd"[:24]
+@pytest.mark.parametrize("joined", [True, False])
+def test_log_file_uses_safe_token_and_status_dir_for_either_argument_form(tmp_path, joined):
+    status = tmp_path / "state" / "installer-state.json"
+    token = "../../etc/passwd-1234567890"
+    args = [f"--token={token}", f"--status-file={status}"] if joined else [
+        "--token", token, "--status-file", str(status),
+    ]
+    marker = tmp_path / "other" / "marker"
+    assert updater_main.main([*args, "--success-marker", str(marker), "--cli"]) == ExitCode.USAGE
+    assert list(tmp_path.rglob("*.log")) == [status.parent / "installer-.._.._etc_passwd-1234567.log"]
+
+
+def test_log_directory_and_token_follow_last_argument(tmp_path, monkeypatch):
+    old = tmp_path / "old" / "installer-state.json"
+    current = tmp_path / "current" / "installer-state.json"
+    monkeypatch.setattr(ui, "run_with_ui", Mock(return_value=ExitCode.OK))
+    args = [
+        *_required_args(tmp_path), "--status-file", str(old), "--cli",
+        "--token=second", f"--status-file={current}",
+    ]
+    assert updater_main.main(args) == ExitCode.OK
+    assert list(tmp_path.rglob("*.log")) == [current.parent / "installer-second.log"]
+
+
+def test_log_open_failure_with_missing_streams_preserves_exit_codes(tmp_path, monkeypatch):
+    (tmp_path / "installer-notoken.log").mkdir()
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    args = ["--status-file", str(tmp_path / "installer-state.json"), "--cli"]
+    assert updater_main.main([*args, "--help"]) == 0
+    assert sys.stdout is None and sys.stderr is None
+    assert updater_main.main(args) == ExitCode.USAGE
+    assert sys.stdout is None and sys.stderr is None
+
+
+@pytest.mark.parametrize("result", [ExitCode.OK, ExitCode.VALIDATION, KeyboardInterrupt(), SystemExit(37)])
+def test_log_close_error_cannot_replace_result_or_interrupt(tmp_path, monkeypatch, result):
+    # 使用真实临时文件，模拟文件系统把写入错误推迟到 close 才报告。
+    log_path = tmp_path / "installer-tok.log"
+    original_open = Path.open
+    opened = []
+
+    class FailingClose(io.TextIOWrapper):
+        def close(self):
+            super().close()
+            raise OSError("关闭时的敏感内容")
+
+    def open_log(path, mode="r", **kwargs):
+        if path == log_path and mode == "a":
+            stream = FailingClose(original_open(path, "ab"), encoding="utf-8", line_buffering=True)
+            opened.append(stream)
+            return stream
+        return original_open(path, mode, **kwargs)
+
+    def finish(*args, **kwargs):
+        if isinstance(result, BaseException):
+            raise result
+        return result
+
+    stderr = io.StringIO()
+    monkeypatch.setattr(sys, "stderr", stderr)
+    monkeypatch.setattr(Path, "open", open_log)
+    monkeypatch.setattr(ui, "run_with_ui", finish)
+    argv = [*_required_args(tmp_path), "--cli"]
+    if isinstance(result, BaseException):
+        with pytest.raises(type(result)) as caught:
+            updater_main.main(argv)
+        assert caught.value is result
+    else:
+        assert updater_main.main(argv) == result
+    assert len(opened) == 1 and opened[0].closed
+    assert "安装器启动" in log_path.read_text(encoding="utf-8")
+    assert "关闭时的敏感内容" not in stderr.getvalue()
+
+
+def test_explicit_logging_can_be_reconfigured_and_survives_scoped_main(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    first, second, nested = (tmp_path / name for name in ("first", "second", "nested"))
+    previous = logging.getLogger("mangaproof.updater")
+    before = previous.level, previous.propagate, list(previous.handlers)
+    try:
+        path = updater_main.setup_logging(_required_args(first))
+        assert path == first / "installer-tok.log"
+        print("第一次")
+        first_stream = sys.stdout
+        path = updater_main.setup_logging(_required_args(second))
+        assert path == second / "installer-tok.log"
+        assert first_stream.closed
+        redirected = sys.stdout
+        assert updater_main.main([*_required_args(nested), "--help"]) == 0
+        assert sys.stdout is redirected and sys.stderr is redirected
+        logging.getLogger("mangaproof.updater.ui").info("第二次")
+    finally:
+        updater_main.close_diagnostics()
+    assert sys.stdout is None and sys.stderr is None
+    assert redirected.closed
+    assert (previous.level, previous.propagate, previous.handlers) == before
+    a, b, c = ((p / "installer-tok.log").read_text(encoding="utf-8")
+               for p in (first, second, nested))
+    assert "第一次" in a and "第一次" not in b + c
+    assert b.count("第二次") == 1 and "第二次" not in a + c
+    assert "--install-dir" in c and "--install-dir" not in a + b
+    assert str(nested) not in a + b
+
+
+def test_explicit_exception_hooks_record_crashes_and_restore_host(tmp_path, monkeypatch):
+    original = Mock()
+    monkeypatch.setattr(sys, "excepthook", original)
+    previous_thread = threading.excepthook
+    try:
+        path = updater_main.setup_logging(_required_args(tmp_path))
+        updater_main.install_excepthooks()
+        updater_main.install_excepthooks()
+        sys.excepthook(RuntimeError, RuntimeError("主线程出错"), None)
+        error = ValueError("后台出错")
+        threading.excepthook(threading.ExceptHookArgs(
+            (type(error), error, None, threading.current_thread())
+        ))
+        stop = KeyboardInterrupt()
+        sys.excepthook(KeyboardInterrupt, stop, None)
+        original.assert_called_once_with(KeyboardInterrupt, stop, None)
+    finally:
+        updater_main.close_diagnostics()
+    assert sys.excepthook is original and threading.excepthook is previous_thread
+    log = path.read_text(encoding="utf-8")
+    assert log.count("主线程出错") == 1 and log.count("后台出错") == 1
+    assert not (tmp_path / state.STATE_FILE_NAME).exists()
+
+
+def test_cli_restores_host_logging_and_exception_hooks_on_every_exit(tmp_path, monkeypatch):
+    root = logging.getLogger()
+    installer = logging.getLogger("mangaproof.updater")
+    previous = (installer.level, installer.propagate, list(installer.handlers))
+    host_output = tmp_path / "host.log"
+    handler = logging.FileHandler(host_output, mode="w", encoding="utf-8")
+    root.addHandler(handler)
+    monkeypatch.setattr(sys, "excepthook", Mock())
+    monkeypatch.setattr(threading, "excepthook", Mock())
+    hooks = (sys.excepthook, threading.excepthook)
+    root_config = root.level, list(root.handlers)
+    observed = []
+
+    def success(*args, **kwargs):
+        observed.append((sys.excepthook, threading.excepthook))
+        return ExitCode.OK
+
+    monkeypatch.setattr(ui, "run_with_ui", success)
+    try:
+        args = [*_required_args(tmp_path), "--cli"]
+        for extra, expected in ((["--help"], 0), (["--bad-flag"], 2), ([], 0)):
+            assert updater_main.main([*args, *extra]) == expected
+            assert (sys.excepthook, threading.excepthook) == hooks
+            assert (root.level, root.handlers) == root_config
+            assert (installer.level, installer.propagate, installer.handlers) == previous
+            root.warning("host message")
+    finally:
+        root.removeHandler(handler)
+        handler.close()
+    assert observed == [hooks]
+    assert host_output.read_text(encoding="utf-8").splitlines() == ["host message"] * 3
+    assert "host message" not in (tmp_path / "installer-tok.log").read_text(encoding="utf-8")
+
+
+def test_cli_closes_only_its_own_stream_after_interrupt(tmp_path, monkeypatch):
+    host = io.StringIO()
+    captured = []
+
+    def stop(*args, **kwargs):
+        captured.append(sys.stderr)
+        sys.stdout = host
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sys, "stdout", None)
+    monkeypatch.setattr(sys, "stderr", None)
+    monkeypatch.setattr(ui, "run_with_ui", stop)
+    with pytest.raises(KeyboardInterrupt):
+        updater_main.main([*_required_args(tmp_path), "--cli"])
+    assert sys.stderr is None
+    assert sys.stdout is host and not host.closed
+    assert captured[0].closed
+    assert not (tmp_path / state.STATE_FILE_NAME).exists()
 
 
 @pytest.mark.parametrize("storage", ["ok", "denied", "unreadable"])
-def test_main_reports_crash_even_if_state_is_unavailable(tmp_path, monkeypatch, caplog, storage):
+def test_main_reports_crash_even_if_state_is_unavailable(tmp_path, monkeypatch, capsys, storage):
     status = tmp_path / "installer-state.json"
 
-    def crashed(options):
+    def crashed(*args, **kwargs):
         raise RuntimeError("原始故障")
 
     def denied(*args):
-        raise PermissionError("状态不可写")
-
-    def too_deep(path):
-        raise RecursionError("状态 JSON 嵌套过深")
+        raise PermissionError("秘密内容")
 
     if storage == "denied":
-        monkeypatch.setattr(updater_main.state_mod, "atomic_write_json", denied)
+        monkeypatch.setattr(state, "atomic_write_json", denied)
     elif storage == "unreadable":
-        monkeypatch.setattr(updater_main.state_mod, "read_json", too_deep)
-    monkeypatch.setattr(updater_main, "run", crashed)
-    monkeypatch.setattr(updater_main, "setup_logging", lambda argv: None)
-    monkeypatch.setattr(updater_main, "install_excepthooks", lambda: None)
-    monkeypatch.setattr(logging, "shutdown", lambda: None)
-    code = updater_main.main([
-        "--install-dir", str(tmp_path / "app"), "--package", str(tmp_path / "pkg"),
-        "--data-backup", str(tmp_path / "backup"), "--success-marker", str(tmp_path / "marker"),
-        "--version", "1.1.0", "--token", "tok", "--platform", "linux", "--cli",
-        "--status-file", str(status),
-    ])
-    assert code == ExitCode.INTERNAL and "原始故障" in caplog.text
+        monkeypatch.setattr(state, "read_json", Mock(side_effect=RecursionError("秘密内容")))
+    monkeypatch.setattr(ui, "run_with_ui", crashed)
+    code = updater_main.main([*_required_args(tmp_path), "--cli", "--status-file", str(status)])
+    log = (tmp_path / "installer-tok.log").read_text(encoding="utf-8")
+    assert code == ExitCode.INTERNAL and "原始故障" in log
+    assert "秘密内容" not in log + capsys.readouterr().err
     if storage == "ok":
-        payload = updater_main.state_mod.read_json(status)
+        payload = state.read_json(status)
         assert payload["phase"] == "FAILED" and payload["crashed"] is True
         assert "原始故障" in payload["error"]
     elif storage == "denied":
-        assert not status.exists() and "PermissionError" in caplog.text
+        assert not status.exists() and "PermissionError" in log
     else:
-        assert "RecursionError" in caplog.text
+        assert "RecursionError" in log
 
 
-def test_invalid_path_keeps_usage_code_with_closed_error_stream(tmp_path, monkeypatch, caplog):
+@pytest.mark.parametrize("prior", [
+    {"phase": "SUCCESS", "token": "previous", "message": "上次更新已完成"},
+    {"phase": "FAILED", "token": "tok", "error": {"cdk": "秘密内容"}},
+])
+def test_crash_preserves_unrelated_or_sensitive_state(tmp_path, monkeypatch, capsys, prior):
+    status = tmp_path / state.STATE_FILE_NAME
+    state.atomic_write_json(status, prior)
+    monkeypatch.setattr(ui, "run_with_ui", Mock(side_effect=RuntimeError("原始故障")))
+    assert updater_main.main([*_required_args(tmp_path), "--cli"]) == ExitCode.INTERNAL
+    assert state.read_json(status) == prior
+    log = (tmp_path / "installer-tok.log").read_text(encoding="utf-8")
+    diagnostics = log + capsys.readouterr().err
+    assert "原始故障" in diagnostics
+    assert "上次更新已完成" not in diagnostics and "秘密内容" not in diagnostics
+
+
+def test_invalid_path_keeps_usage_code_with_closed_error_stream(tmp_path, monkeypatch):
     stream = io.StringIO()
     stream.close()
     monkeypatch.setattr(sys, "stderr", stream)
-    monkeypatch.setattr(updater_main, "setup_logging", lambda argv: None)
-    monkeypatch.setattr(updater_main, "install_excepthooks", lambda: None)
     code = updater_main.main([
         "--install-dir", "relative", "--package", str(tmp_path / "pkg"),
         "--data-backup", str(tmp_path / "backup"), "--success-marker", str(tmp_path / "marker"),
         "--version", "1.1.0", "--token", "tok", "--platform", "linux", "--cli",
     ])
     assert code == ExitCode.USAGE
-    assert "绝对路径" in caplog.text
+    assert sys.stderr is stream
+    assert "绝对路径" in (tmp_path / "installer-tok.log").read_text(encoding="utf-8")
 
 
 def test_rerun_argv_and_elevated_argv(tmp_path: Path):
@@ -516,43 +726,37 @@ class _NoticeSpy:
         return self.calls[-1][0] if self.calls else ""
 
 
-def _spy_notice(monkeypatch, tmp_path: Path) -> _NoticeSpy:
-    """把提示函数换成替身，并把日志固定写进 tmp_path（不污染真实临时目录）。"""
+@pytest.fixture
+def packaged_notice(monkeypatch, isolated_update_cache) -> _NoticeSpy:
+    """模拟 PyInstaller 的公开运行环境，沿用安装器的真实目录选择规则。"""
+    (isolated_update_cache / "MangaProof-update-installer").mkdir()
     spy = _NoticeSpy()
-    monkeypatch.setattr(updater_main.ui, "show_launch_notice", spy)
-    monkeypatch.setattr(updater_main, "_LOGGER_READY", False)
-    monkeypatch.setattr(updater_main, "_LOG_PATH", None)
-    monkeypatch.setattr(updater_main, "_log_directory", lambda argv: tmp_path)
+    monkeypatch.setattr(ui, "show_launch_notice", spy)
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
     return spy
 
 
-def test_frozen_direct_launch_shows_notice_and_exits_usage(tmp_path: Path, monkeypatch):
+def test_frozen_direct_launch_shows_notice_and_exits_usage(packaged_notice):
     """打包后的安装器被直接双击（零参数）→ 必须弹提示 + 退出码 2（§83）。"""
-    spy = _spy_notice(monkeypatch, tmp_path)
-    monkeypatch.setattr(updater_main, "_is_frozen", lambda: True)
-
     assert updater_main.main([]) == int(ExitCode.USAGE)
+    assert packaged_notice.calls == [(packaged_notice.detail, True)]
+    assert "--install-dir" in packaged_notice.detail and "--platform" in packaged_notice.detail
 
-    assert spy.called, "打包后缺参启动必须给出可见提示（§83：不许静默退出）"
-    assert "--install-dir" in spy.detail and "--platform" in spy.detail
 
-
-def test_frozen_partial_arguments_also_show_the_notice(tmp_path: Path, monkeypatch):
+def test_frozen_partial_arguments_also_show_the_notice(tmp_path: Path, packaged_notice):
     """只给了一部分参数（或缺必填项）同样算直接启动 → 提示里列出缺的参数。"""
-    spy = _spy_notice(monkeypatch, tmp_path)
-    monkeypatch.setattr(updater_main, "_is_frozen", lambda: True)
-
     code = updater_main.main(["--install-dir", str(tmp_path)])
 
     assert code == int(ExitCode.USAGE)
-    assert spy.called and "--install-dir" not in spy.detail, "已给的参数不该出现在缺失清单里"
-    assert "--package" in spy.detail
+    assert "--install-dir" not in packaged_notice.detail, "已给的参数不该出现在缺失清单里"
+    assert "--package" in packaged_notice.detail
 
 
 def test_source_run_never_shows_the_notice(tmp_path: Path, monkeypatch):
     """源码运行（非打包）保持命令行行为：usage 文本 + 退出码 2，不弹窗（§83）。"""
-    spy = _spy_notice(monkeypatch, tmp_path)
-    monkeypatch.setattr(updater_main, "_is_frozen", lambda: False)
+    spy = _NoticeSpy()
+    monkeypatch.setattr(ui, "show_launch_notice", spy)
+    monkeypatch.delattr(sys, "frozen", raising=False)
 
     code = updater_main.main(["--status-file", str(tmp_path / "installer-state.json")])
 
@@ -560,44 +764,32 @@ def test_source_run_never_shows_the_notice(tmp_path: Path, monkeypatch):
     assert not spy.called, "源码运行时弹窗会挡住开发、排障与单测"
 
 
-def test_allow_direct_launch_suppresses_the_notice(tmp_path: Path, monkeypatch):
+def test_allow_direct_launch_suppresses_the_notice(packaged_notice):
     """``--allow-direct-launch``（调试）不弹窗，退出码仍是用法错误（§45/§83）。"""
-    spy = _spy_notice(monkeypatch, tmp_path)
-    monkeypatch.setattr(updater_main, "_is_frozen", lambda: True)
-
     code = updater_main.main([updater_main.ALLOW_DIRECT_FLAG])
 
     assert code == int(ExitCode.USAGE)
-    assert not spy.called
+    assert not packaged_notice.called
 
 
-def test_cli_direct_launch_degrades_to_the_command_line(tmp_path: Path, monkeypatch):
+def test_cli_direct_launch_degrades_to_the_command_line(packaged_notice):
     """``--cli`` 是显式"不要 GUI"：提示降级为 stderr，不许弹窗（§83）。"""
-    spy = _spy_notice(monkeypatch, tmp_path)
-    monkeypatch.setattr(updater_main, "_is_frozen", lambda: True)
-
     assert updater_main.main(["--cli"]) == int(ExitCode.USAGE)
+    assert packaged_notice.calls == [(packaged_notice.detail, False)]
 
-    assert spy.called and spy.calls[-1][1] is False, "必须以 gui=False 调用"
 
-
-def test_help_never_shows_the_notice(tmp_path: Path, monkeypatch, capsys):
-    spy = _spy_notice(monkeypatch, tmp_path)
-    monkeypatch.setattr(updater_main, "_is_frozen", lambda: True)
-
+def test_help_never_shows_the_notice(packaged_notice, capsys):
     assert updater_main.main(["--help"]) == 0
-    assert not spy.called
+    assert not packaged_notice.called
     assert "--install-dir" in capsys.readouterr().out
 
 
-def test_frozen_run_outside_the_installer_temp_dir_is_not_refused(tmp_path: Path, monkeypatch):
+def test_frozen_run_outside_the_installer_temp_dir_is_not_refused(tmp_path: Path, packaged_notice):
     """**不做**运行目录（来源）自检：参数合法就照常进入安装器流程（§83）。
 
     这条同时是回归护栏：若以后有人加上"必须在 MangaProof-update-installer 目录里"
     的检查，这里会立刻失败（那会挡住单测、开发与排障）。
     """
-    spy = _spy_notice(monkeypatch, tmp_path)
-    monkeypatch.setattr(updater_main, "_is_frozen", lambda: True)
     package = tmp_path / "pkg.tar.gz"
     package.write_bytes(b"not a real package")
 
@@ -614,7 +806,7 @@ def test_frozen_run_outside_the_installer_temp_dir_is_not_refused(tmp_path: Path
     ])
 
     assert code == int(ExitCode.VALIDATION), "参数合法 → 该进状态机（安装目录不存在 → 10）"
-    assert not spy.called, "不得因为运行目录不是临时目录就拒绝执行"
+    assert not packaged_notice.called, "不得因为运行目录不是临时目录就拒绝执行"
 
 
 @pytest.mark.parametrize("prepared", [True, False])
@@ -625,7 +817,8 @@ def test_standalone_cli_writes_log_without_creating_installer_dir(tmp_path: Path
     installer_dir = tmp_path / "MangaProof-update-installer"
     if prepared:
         installer_dir.mkdir()
-    env = dict(os.environ, XDG_CACHE_HOME=str(tmp_path), TEMP=str(tmp_path), TMPDIR=str(tmp_path))
+    env = dict(os.environ, XDG_CACHE_HOME=str(tmp_path), TEMP=str(tmp_path),
+               TMP=str(tmp_path), TMPDIR=str(tmp_path))
     result = subprocess.run(
         [sys.executable, "-I", "-X", "utf8", "-S", str(tmp_path / "updater" / "main.py"), "--help"],
         cwd=tmp_path, env=env, stdout=subprocess.PIPE, encoding="utf-8", timeout=10, check=True,
@@ -636,14 +829,48 @@ def test_standalone_cli_writes_log_without_creating_installer_dir(tmp_path: Path
     assert ((installer_dir if prepared else tmp_path) / "installer-notoken.log").is_file()
 
 
-def test_allow_direct_launch_is_recorded_in_the_log(tmp_path: Path, monkeypatch):
-    """调试参数必须留痕（§83）：日志文件里要能查到"这次是谁绕过了防护"。
+def test_standalone_thread_failure_is_recorded_with_windowed_streams(tmp_path):
+    """独立脚本模式由解释器实际分发未捕获的线程异常，替换 UI 以免执行安装。"""
+    script = textwrap.dedent("""
+        import runpy, sys, threading
+        sys.path.insert(0, sys.argv.pop(1))
+        from updater import ui
 
-    断言读日志文件而不是 caplog：``setup_logging`` 用 ``basicConfig(force=True)``
-    重建了 root handler，caplog 的捕获器会被它顶掉。
-    """
-    _spy_notice(monkeypatch, tmp_path)
-    monkeypatch.setattr(updater_main, "_is_frozen", lambda: True)
+        def crash():
+            raise RuntimeError("后台故障")
+
+        def run(*args, **kwargs):
+            worker = threading.Thread(target=crash, name="test-worker")
+            worker.start()
+            worker.join()
+            return 90
+
+        ui.run_with_ui = run
+        original = threading.excepthook
+        sys.stdout = sys.stderr = None
+        try:
+            runpy.run_module("updater.main", run_name="__main__")
+        except SystemExit as exc:
+            assert exc.code == 90
+        else:
+            raise AssertionError("脚本未返回退出码")
+        assert sys.stdout is None and sys.stderr is None
+        assert threading.excepthook is original
+    """)
+    subprocess.run(
+        [sys.executable, "-I", "-X", "utf8", "-S", "-c", script, str(ROOT),
+         *_required_args(tmp_path), "--cli"],
+        cwd=tmp_path, check=True, timeout=10,
+    )
+    payload = state.read_json(tmp_path / state.STATE_FILE_NAME)
+    assert payload["crashed"] is True and payload["phase"] == "FAILED"
+    assert payload["token"] == "tok" and "后台故障" in payload["error"]
+    log = (tmp_path / "installer-tok.log").read_text(encoding="utf-8")
+    assert "test-worker" in log and "RuntimeError: 后台故障" in log
+
+
+def test_allow_direct_launch_is_recorded_in_the_log(tmp_path: Path, packaged_notice):
+    """调试参数必须留痕（§83），日志文件里要能查到放宽检查的记录。"""
     package = tmp_path / "pkg.tar.gz"
     package.write_bytes(b"nope")
 
@@ -661,6 +888,7 @@ def test_allow_direct_launch_is_recorded_in_the_log(tmp_path: Path, monkeypatch)
     ])
 
     assert code == int(ExitCode.VALIDATION)
+    assert not packaged_notice.called
     log_text = (tmp_path / "installer-tok-audit.log").read_text(encoding="utf-8")
     assert updater_main.ALLOW_DIRECT_FLAG in log_text
     assert "已放宽" in log_text

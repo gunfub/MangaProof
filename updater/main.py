@@ -12,8 +12,8 @@
    任何 ``print`` 都会 ``AttributeError``。因此先手工扫描 argv 拿到
    ``--status-file``（或 ``--success-marker``）的目录，把日志文件
    ``installer-<token>.log`` 建好，必要时**把 stdout/stderr 重定向到它**；
-2. 后台线程与主线程的未捕获异常都要有记录：装 ``sys.excepthook`` 与
-   ``threading.excepthook``，并把失败写进状态文件（§64）。
+2. 主线程异常在入口记录。独立进程运行期间另捕获后台线程异常，按本次
+   参数写入状态文件（§64）。嵌入调用沿用宿主的异常钩子。
 
 直接双击的防护见 §83：打包后的安装器缺参启动时**必须弹提示框并优雅退出**，
 而不是像以前那样只写一行日志、退出码 2、用户什么都看不到。
@@ -34,13 +34,12 @@ from __future__ import annotations
 import argparse
 import logging
 import os
-import re
 import sys
 import tempfile
 import threading
-import traceback
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
-from typing import Sequence
+from typing import Iterator, Sequence, TextIO
 
 # 允许 `python updater/main.py` 直接运行（PyInstaller spec 的入口就是本文件）
 if __package__ in (None, ""):  # pragma: no cover - 只在直接执行时进入
@@ -55,6 +54,7 @@ from updater.installer import (  # noqa: E402
     InstallerOptions,
     Runtime,
     rerun_argv_from_process,
+    safe_token,
 )
 from updater.processes import max_process_id  # noqa: E402
 
@@ -76,12 +76,6 @@ REQUIRED_FLAGS: tuple[str, ...] = (
     "--token",
     "--platform",
 )
-
-_LOGGER_READY = False
-_LOGGER_KEY: tuple | None = None
-_LOG_PATH: Path | None = None
-_STATUS_PATH: Path | None = None
-
 
 # --------------------------------------------------------------------------- #
 # 参数
@@ -158,7 +152,9 @@ def parse_options(argv: Sequence[str], parser: argparse.ArgumentParser | None = 
 def _scan_value(argv: Sequence[str], flag: str) -> str | None:
     """不用 argparse 手工扫 ``--flag value`` / ``--flag=value``（解析失败也要能建日志）。"""
     prefix = flag + "="
-    for index, arg in enumerate(argv):
+    # 与 argparse 一致，重复传参时最后一次生效。
+    for index in reversed(range(len(argv))):
+        arg = argv[index]
         if arg == flag and index + 1 < len(argv):
             return argv[index + 1]
         if arg.startswith(prefix):
@@ -170,11 +166,6 @@ def _flag_present(argv: Sequence[str], flag: str) -> bool:
     """命令行里是否出现了 ``--flag`` / ``--flag=…``（argparse 之前的粗判）。"""
     prefix = flag + "="
     return any(arg == flag or arg.startswith(prefix) for arg in argv)
-
-
-def _safe_token(token: str | None) -> str:
-    text = re.sub(r"[^A-Za-z0-9._-]", "_", (token or "").strip())
-    return (text[:24] or "notoken")
 
 
 def _direct_launch_log_dir() -> Path | None:
@@ -224,92 +215,162 @@ def _needs_redirect(stream) -> bool:
         return True
 
 
-def setup_logging(argv: Sequence[str]) -> Path | None:
-    """建 ``installer-<token>.log`` 并（必要时）把 stdout/stderr 接到它上面。
-
-    同一次进程里被调用多次（单测/嵌入调用）时按 argv 重新配置：否则第二次
-    调用会把日志继续写到上一次的文件里，排查时对不上号。
-    """
-    global _LOGGER_READY, _LOGGER_KEY, _LOG_PATH
-    token = _scan_value(argv, "--token")
-    key = (tuple(argv), token)
-    missing_out = _needs_redirect(sys.stdout)
-    missing_err = _needs_redirect(sys.stderr)
-    if _LOGGER_READY and _LOGGER_KEY == key and not (missing_out or missing_err):
-        return _LOG_PATH
-
-    stream = None
+@contextmanager
+def _temporary_attribute(owner, name: str, value) -> Iterator[None]:
+    """仅恢复自己接管的标准流或钩子，保留宿主在运行期间的新设置。"""
+    original = getattr(owner, name)
+    setattr(owner, name, value)
     try:
-        target = _log_directory(argv) / f"{LOG_PREFIX}{_safe_token(token)}.log"
-        target.parent.mkdir(parents=True, exist_ok=True)
-        stream = open(target, "a", encoding="utf-8", errors="replace", buffering=1)
-        _LOG_PATH = target
-    except OSError:
-        _LOG_PATH = None
-
-    handlers: list[logging.Handler] = []
-    if stream is not None:
-        handlers.append(logging.StreamHandler(stream))
-    # argparse 也会直接写标准流，缺失或已关闭时先接到日志文件。
-    if missing_out or missing_err:
-        sink = stream or open(os.devnull, "w", encoding="utf-8")
-        if missing_out:
-            sys.stdout = sink
-        if missing_err:
-            sys.stderr = sink
-    if sys.stderr is not stream:
-        handlers.append(logging.StreamHandler(sys.stderr))
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        handlers=handlers,
-        force=True,
-    )
-    _LOGGER_READY = True
-    _LOGGER_KEY = key
-    if _LOG_PATH is not None:
-        log.info("安装器日志：%s", _LOG_PATH)
-    return _LOG_PATH
+        yield
+    finally:
+        if getattr(owner, name) is value:
+            setattr(owner, name, original)
 
 
-def _record_crash(message: str) -> None:
+def _close_output(stream: TextIO) -> None:
+    """延迟到关闭才上报的写入失败不能覆盖安装结果或中断。"""
+    try:
+        stream.close()
+    except OSError as exc:
+        ui.write_stderr(f"关闭安装器日志失败（{type(exc).__name__}）")
+
+
+class _InstallerOutput(logging.StreamHandler):
+    """识别安装器自己的输出，方便嵌套调用时暂时分离外层输出。"""
+
+    def __init__(self, stream: TextIO, redirected: TextIO | None):
+        super().__init__(stream)
+        self.redirected = redirected
+
+
+@contextmanager
+def _use_logging(argv: Sequence[str]) -> Iterator[Path | None]:
+    """按调用管理日志文件和输出，连同用法错误、中断等提前返回路径一起清理。"""
+    token = safe_token(_scan_value(argv, "--token"))
+    with ExitStack() as stack:
+        try:
+            target = _log_directory(argv) / f"{LOG_PREFIX}{token}.log"
+            stream = target.open("a", encoding="utf-8", errors="replace", buffering=1)
+            stack.callback(_close_output, stream)
+        except (OSError, ValueError):
+            target = stream = None
+
+        # 显式调用 setup_logging 后仍可嵌入 main，临时分离之前的输出。
+        logger = logging.getLogger("mangaproof.updater")
+        outer = [h for h in logger.handlers if isinstance(h, _InstallerOutput)]
+        for handler in outer:
+            logger.removeHandler(handler)
+            stack.callback(logger.addHandler, handler)
+
+        # argparse 在参数校验之前就可能输出帮助或错误。
+        missing = [
+            name for name in ("stdout", "stderr")
+            if _needs_redirect(getattr(sys, name))
+            or any(getattr(sys, name) is h.redirected for h in outer)
+        ]
+        sink = None
+        if missing:
+            sink = stream
+            if sink is None:
+                sink = open(os.devnull, "w", encoding="utf-8")
+                stack.callback(_close_output, sink)
+            for name in missing:
+                stack.enter_context(_temporary_attribute(sys, name, sink))
+
+        # 所有安装器模块都在该命名空间下。不要重配根 logger 或关闭宿主的 handler。
+        stack.callback(logger.setLevel, logger.level)
+        stack.callback(setattr, logger, "propagate", logger.propagate)
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+        outputs = [sys.stderr]
+        if stream is not None and sys.stderr is not stream:
+            outputs.append(stream)
+        for output in outputs:
+            handler = _InstallerOutput(output, sink)
+            stack.callback(handler.close)
+            handler.setFormatter(formatter)
+            logger.addHandler(handler)
+            stack.callback(logger.removeHandler, handler)
+        if target is not None:
+            log.info("安装器日志：%s", target)
+        yield target
+
+
+def _record_crash(status: Path, token: str, error: BaseException) -> None:
     """把未捕获异常写进状态文件（§64：异常中断后要能判断更新未完成）。"""
-    if _STATUS_PATH is None:
-        return
     try:
-        payload = state_mod.read_json(_STATUS_PATH) or {}
-        payload.update({"phase": "FAILED", "error": message, "crashed": True})
-        payload.pop("history", None)
+        payload = state_mod.read_json(status) or {}
+        if payload.get("token", token) != token:
+            # 尚未进入本次安装流程时，文件可能是上次清理/恢复仍需使用的记录。
+            log.warning("保留其他更新的状态文件：%s", status)
+            return
         state_mod.assert_no_secrets(payload)
-        state_mod.atomic_write_json(_STATUS_PATH, payload)
+        message = f"{type(error).__name__}: {error}"
+        payload.update({"token": token, "phase": "FAILED", "error": message, "crashed": True})
+        payload.pop("history", None)
+        state_mod.atomic_write_json(status, payload)
     except Exception as exc:
         # 异常钩子的最后一道防线。保留原始故障，避免把状态内容或敏感字段写入日志。
-        log.error("记录异常状态失败：%s（%s）", _STATUS_PATH, type(exc).__name__)
+        log.error("记录异常状态失败：%s（%s）", status, type(exc).__name__)
+
+
+@contextmanager
+def _thread_errors(status: Path | None = None, token: str = "") -> Iterator[None]:
+    """只有独立运行且已验证参数时，才把未捕获的线程异常写入状态。"""
+    previous = threading.excepthook
+
+    def report(args: threading.ExceptHookArgs) -> None:
+        if issubclass(args.exc_type, (KeyboardInterrupt, SystemExit)):
+            previous(args)
+            return
+        log.error("后台线程未捕获异常（%s）", args.thread.name if args.thread else "?",
+                  exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+        if status is not None:
+            _record_crash(status, token, args.exc_value)
+
+    with _temporary_attribute(threading, "excepthook", report):
+        yield
+
+
+# 仅显式兼容入口持有长期资源。main 不读取或修改这两组清理操作。
+_explicit_logging = ExitStack()
+_explicit_hooks = ExitStack()
+
+
+def setup_logging(argv: Sequence[str]) -> Path | None:
+    """显式配置安装器日志与缺失的标准流，返回日志路径，失败时返回 None。
+
+    保留给自行组织安装流程的调用方。配置持续到下一次 setup_logging 或
+    close_diagnostics。常规入口直接用 main，调用结束时会自动恢复原输出。
+    """
+    _explicit_logging.close()
+    return _explicit_logging.enter_context(_use_logging(argv))
 
 
 def install_excepthooks() -> None:
-    """主线程 + 后台线程的兜底（安装器任何时候被杀/崩溃都要留痕）。"""
+    """显式接管进程和线程异常，持续到 close_diagnostics，重复调用会替换旧配置。
 
-    def _hook(exc_type, exc_value, exc_tb):
+    该兼容入口只记录异常日志，不能推断异常对应哪个安装任务。要按任务
+    写入失败状态，请直接使用 main。
+    """
+    _explicit_hooks.close()
+    previous = sys.excepthook
+
+    def report(exc_type, exc_value, exc_tb):
         if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
-            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            previous(exc_type, exc_value, exc_tb)
             return
-        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-        log.error("未捕获异常：\n%s", text)
-        _record_crash(f"{exc_type.__name__}: {exc_value}")
+        log.error("未捕获异常", exc_info=(exc_type, exc_value, exc_tb))
 
-    def _thread_hook(args):  # pragma: no cover - 后台线程异常
-        if issubclass(args.exc_type, (KeyboardInterrupt, SystemExit)):
-            threading.__excepthook__(args)
-            return
-        text = "".join(
-            traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
-        )
-        log.error("后台线程未捕获异常（%s）：\n%s", args.thread.name if args.thread else "?", text)
-        _record_crash(f"{args.exc_type.__name__}: {args.exc_value}")
+    _explicit_hooks.enter_context(_temporary_attribute(sys, "excepthook", report))
+    _explicit_hooks.enter_context(_thread_errors())
 
-    sys.excepthook = _hook
-    threading.excepthook = _thread_hook
+
+def close_diagnostics() -> None:
+    """释放 setup_logging 和 install_excepthooks 显式接管的资源，可重复调用。"""
+    _explicit_hooks.close()
+    _explicit_logging.close()
 
 
 # --------------------------------------------------------------------------- #
@@ -362,14 +423,14 @@ def notify_direct_launch(
 # --------------------------------------------------------------------------- #
 
 
-def run(options: InstallerOptions) -> int:
+def run(options: InstallerOptions, *, log_path: Path | None = None) -> int:
     """按是否需要 GUI 选择 UI，并执行安装。"""
 
     def work(reporter) -> int:
         runtime = Runtime(
             reporter=reporter,
             user_kwargs=privilege.child_user_kwargs(),
-            log_path=_LOG_PATH,          # 收尾时复制进程序目录 logs/（见 _preserve_installer_log）
+            log_path=log_path,  # 收尾时复制进程序目录 logs/
         )
         return Installer(options, runtime).run()
 
@@ -386,16 +447,36 @@ def run(options: InstallerOptions) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """入口：返回退出码（0 = 成功）。"""
-    global _STATUS_PATH
     args = list(sys.argv[1:] if argv is None else argv)
+    with _use_logging(args) as log_path:
+        try:
+            return _start(args, log_path)
+        except Exception:
+            # 在日志作用域内记录启动阶段的异常，不能等到 sys.excepthook。
+            log.exception("安装器启动异常")
+            return int(ExitCode.INTERNAL)
+
+
+def _failure_reason(status: Path, token: str) -> str:
+    """只显示当前更新的失败信息。诊断失败不影响退出码，也不回显状态文件内容。"""
+    try:
+        payload = state_mod.read_json(status)
+        # 上次成功更新的 .old 若仍被占用，状态文件会保留上次记录供重试。
+        if payload and payload.get("token") == token and payload.get("phase") == "FAILED":
+            state_mod.assert_no_secrets(payload)
+            text = payload.get("error") or payload.get("message")
+            if isinstance(text, str):
+                return text
+    except (OSError, ValueError, RecursionError, state_mod.StateError) as exc:
+        log.warning("无法读取失败原因：%s（%s）", status, type(exc).__name__)
+    return ""
+
+
+def _start(args: Sequence[str], log_path: Path | None) -> int:
     allow_direct = _flag_present(args, ALLOW_DIRECT_FLAG)
     cli_requested = _flag_present(args, "--cli")
-    log_path = setup_logging(args)
-    install_excepthooks()
-
-    parser = build_parser()
     try:
-        options = parse_options(args, parser)
+        options = parse_options(args)
     except SystemExit as exc:  # argparse：--help（0）或用法错误（2）
         code = int(exc.code or 0)
         if code != 0:
@@ -410,43 +491,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         ui.write_stderr(message)
         return int(ExitCode.USAGE)
 
-    _STATUS_PATH = options.state_path
+    status = options.state_path
     if options.allow_direct_launch:
         # 放宽了检查就必须留痕：出问题时能一眼看出"这次是谁绕过了防护"（§83）
         log.warning("调试参数 %s：已放宽「只能由主程序调用」检查（需求 §83）", ALLOW_DIRECT_FLAG)
-    # Windows：cwd 若在安装目录里，第一步"安装目录改名"就会 WinError 32
-    # （见 privilege.ensure_safe_cwd 的说明）。早于任何文件操作执行。
-    if options.platform == "windows":
-        privilege.ensure_safe_cwd(options.install_dir)
-    log.info(
-        "安装器启动：版本=%s 平台=%s 安装目录=%s 包=%s pid=%s",
-        options.version, options.platform, options.install_dir,
-        options.package.name, options.parent_pid,
-    )
     try:
-        code = int(run(options))
+        # Windows 下 cwd 在安装目录里会阻止改名（WinError 32）。
+        if options.platform == "windows":
+            privilege.ensure_safe_cwd(options.install_dir)
+        log.info(
+            "安装器启动：版本=%s 平台=%s 安装目录=%s 包=%s pid=%s",
+            options.version, options.platform, options.install_dir,
+            options.package.name, options.parent_pid,
+        )
+        # 嵌入时沿用宿主钩子，避免把宿主线程异常记为安装失败。
+        with _thread_errors(status, options.token) if __name__ == "__main__" else nullcontext():
+            code = int(run(options, log_path=log_path))
     except Exception as exc:  # UI 层之外的兜底，进程退出请求原样传递
-        log.error("安装器异常：%s\n%s", exc, traceback.format_exc())
-        _record_crash(f"{type(exc).__name__}: {exc}")
+        log.exception("安装器异常")
+        _record_crash(status, options.token, exc)
         code = int(ExitCode.INTERNAL)
     log.info("安装器结束：退出码 %s", code)
     if code != 0:
-        reason = ""
-        try:
-            payload = state_mod.read_json(_STATUS_PATH) if _STATUS_PATH else None
-        except RecursionError:
-            # 损坏的 JSON 也可能超出解析器的嵌套深度，诊断失败不改变安装退出码。
-            log.warning("无法读取失败原因，状态文件嵌套过深：%s", _STATUS_PATH)
-            payload = None
-        # 上次成功更新的 .old 若仍被占用，状态文件会保留上次记录供重试。
-        if payload and payload.get("token") == options.token and payload.get("phase") == "FAILED":
-            reason = str(payload.get("error") or payload.get("message") or "")
+        reason = _failure_reason(status, options.token)
         detail = f"：{reason}" if reason else ""
         message = f"{PROGRAM} 更新失败（退出码 {code}）{detail}"
         if log_path is not None:
             message = f"{message}；详见日志 {log_path}"
         ui.write_stderr(message)
-    logging.shutdown()
     return code
 
 

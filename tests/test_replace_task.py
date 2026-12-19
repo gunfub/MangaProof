@@ -226,6 +226,9 @@ def test_replace_with_recovery_respects_save_and_preload_results(opened, tmp_pat
     wait = PreloadWorker.wait
 
     def save(task, path):
+        if path == progress:
+            # 写恢复结果时旧任务已经保存，不能让回调再改判旧页。
+            opened.issue_panel.pass_btn.click()
         if (failure == "old_save" and path == old_progress) or (
             failure == "recovery_save" and path == progress
         ):
@@ -246,6 +249,7 @@ def test_replace_with_recovery_respects_save_and_preload_results(opened, tmp_pat
         _wait_for(opened.action_open_folder.isEnabled)
     backup, = tmp_path.glob(".mangaproof.json.bak-*")
     assert backup.read_bytes() == before
+    assert old_task.status_of(*key) == FAILED
     if failure:
         message = error if failure == "recovery_save" else warning
         reason = "预加载" if failure == "preload_timeout" else "磁盘只读"

@@ -1554,7 +1554,7 @@ def test_psd_accel_prediction_correctness():
     import psd_tools.compression as comp
     from mangaproof import psd_accel
 
-    assert psd_accel.patch_psd_tools() == psd_accel.is_accel_available()
+    original = comp.decode_prediction
     rng = np.random.default_rng(7)
 
     for (w, h, depth) in [
@@ -1563,7 +1563,9 @@ def test_psd_accel_prediction_correctness():
     ]:
         raw = rng.integers(0, 256, w * h * (depth // 8), dtype=np.uint8).tobytes()
         enc = comp.encode_prediction(raw, w, h, depth)
-        got = comp.decode_prediction(enc, w, h, depth)
+        with psd_accel.prediction_scope():
+            got = comp.decode_prediction(enc, w, h, depth)
+        assert comp.decode_prediction is original
         assert got == raw, f"预测解码不一致: {w}x{h} d{depth}"
 
 
