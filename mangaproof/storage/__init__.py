@@ -18,7 +18,7 @@ Android 上用的是**真实路径**，因此访问 `/storage/emulated/0/...` �
 
 历史方案（均已放弃，勿再引入）：自建 Java 原生选择器 + 共享文件协议；
 清单注入 `extractNativeLibs`。详见
-`docs/Android端适配设计_原生文件读写_横屏全屏_分层图标_内存策略.md` §2.13。
+`docs/归档/旧版本需求与功能设计/Android端适配设计_原生文件读写_横屏全屏_分层图标_内存策略.md` §2.13。
 """
 
 from __future__ import annotations

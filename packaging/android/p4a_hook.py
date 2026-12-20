@@ -25,7 +25,7 @@ qtbase:src/android/jar/src/org/qtproject/qt/android/QtAccessibilityDelegate.java
 那一刻 PySide6 拿不到屏幕信息（没有 QJniObject，QScreen 也还不存在），所以由
 Java 侧用 `DisplayMetrics` 算好 `min(宽,高) / density` 写进环境变量；Python 侧
 据此把默认缩放分成"手机 0.55 / 折叠屏内屏与平板 0.75"（见
-docs/Android端界面适配_缩放与菜单栏.md §2.1）。
+docs/归档/旧版本需求与功能设计/Android端界面适配_缩放与菜单栏.md §2.1）。
 
 而这个环境变量必须**在任何 Activity 之前**写入进程（该监听的注册与首次触发都在
 QtLayout/Activity 初始化时）。Android 的生命周期保证 ContentProvider 早于所有

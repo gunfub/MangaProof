@@ -33,7 +33,7 @@ Android 端（只多一个选项）
 历史方案（均已放弃，勿再引入）：自建 Java 原生选择器 + 共享文件协议（不稳定），
 以及靠清单注入 `android:extractNativeLibs` 修"so 不解压"（该属性压不过 AGP 的
 `useLegacyPackaging`，实测无效）。详见
-`docs/Android端适配设计_原生文件读写_横屏全屏_分层图标_内存策略.md` §2.13。
+`docs/归档/旧版本需求与功能设计/Android端适配设计_原生文件读写_横屏全屏_分层图标_内存策略.md` §2.13。
 """
 
 from __future__ import annotations
